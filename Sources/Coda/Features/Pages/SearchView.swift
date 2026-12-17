@@ -373,8 +373,16 @@ struct SearchView: View {
                 }
             }
             #if os(iOS)
-            // Dragging the page up or down dismisses the keyboard with the drag.
-            .scrollDismissesKeyboard(.interactively)
+            // Keyboard dismissal is owned by the passive pan observer
+            // below (any vertical drag, anywhere on the page); the
+            // scroll views themselves must not also fight it with
+            // the interactive half-drag animation.
+            .scrollDismissesKeyboard(.never)
+            .background {
+                SearchKeyboardDismissObserver(isEnabled: searchFocused) {
+                    searchFocused = false
+                }
+            }
             #endif
         }
         .onSubmit(of: .search) {
@@ -908,3 +916,127 @@ private enum SearchLayout {
     static let songRows = 5
     static let artistSize: CGFloat = 128
 }
+
+#if os(iOS)
+import UIKit
+
+/// Dismisses the search keyboard on any vertical drag anywhere on
+/// the search page — blank areas, short content that cannot scroll,
+/// keyword chips, shelves and controls included. `.scrollDismissesKeyboard`
+/// could not do this: `.interactively` only follows a downward drag,
+/// and both modes need a scroll gesture to actually begin.
+///
+/// A passive pan recognizer on the window, modeled on the tab-swipe
+/// observer: it never cancels or delays touches, so scrolling, taps,
+/// long presses, horizontal shelf swipes and blank-area tab swipes
+/// behave exactly as before. It only reports once a touch has
+/// travelled clearly vertically (the tab swipe requires the opposite
+/// ratio, so the two can never both fire on one touch).
+private struct SearchKeyboardDismissObserver: UIViewRepresentable {
+    var isEnabled: Bool
+    var onDismiss: () -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> HostView {
+        let view = HostView()
+        view.isUserInteractionEnabled = false
+        view.backgroundColor = .clear
+        let coordinator = context.coordinator
+        view.onWindowChange = { [weak view] window in
+            coordinator.attach(to: window, container: view?.superview?.superview ?? view?.superview)
+        }
+        return view
+    }
+
+    func updateUIView(_ view: HostView, context: Context) {
+        context.coordinator.isEnabled = isEnabled
+        context.coordinator.onDismiss = onDismiss
+        if let window = view.window {
+            context.coordinator.attach(to: window, container: view.superview?.superview ?? view.superview)
+        }
+    }
+
+    static func dismantleUIView(_ view: HostView, coordinator: Coordinator) {
+        coordinator.detach()
+    }
+
+    final class HostView: UIView {
+        var onWindowChange: ((UIWindow?) -> Void)?
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            onWindowChange?(window)
+        }
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var isEnabled = false
+        var onDismiss: (() -> Void)?
+        private weak var container: UIView?
+        private var recognizer: UIPanGestureRecognizer?
+        private var fired = false
+
+        func attach(to window: UIWindow?, container: UIView?) {
+            self.container = container
+            guard let window else { return }
+            if let recognizer {
+                if recognizer.view === window { return }
+                recognizer.view?.removeGestureRecognizer(recognizer)
+            }
+            let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
+            pan.delegate = self
+            pan.maximumNumberOfTouches = 1
+            pan.cancelsTouchesInView = false
+            pan.delaysTouchesBegan = false
+            pan.delaysTouchesEnded = false
+            recognizer = pan
+            window.addGestureRecognizer(pan)
+        }
+
+        func detach() {
+            if let recognizer { recognizer.view?.removeGestureRecognizer(recognizer) }
+            recognizer = nil
+            fired = false
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                               shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+            true
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                               shouldReceive touch: UITouch) -> Bool {
+            // Only while the keyboard is up, only touches landing on
+            // the search page, and never over a presented sheet.
+            // Shelves and controls are deliberately not rejected:
+            // dragging from them is exactly what must dismiss.
+            guard isEnabled, let container, let hit = touch.view,
+                  hit.isDescendant(of: container), let window = hit.window,
+                  window.rootViewController?.presentedViewController == nil else { return false }
+            return true
+        }
+
+        @objc private func handlePan(_ pan: UIPanGestureRecognizer) {
+            switch pan.state {
+            case .began:
+                fired = false
+            case .changed:
+                guard isEnabled, !fired, pan.numberOfTouches == 1,
+                      let view = pan.view else { return }
+                let translation = pan.translation(in: view)
+                // Clearly vertical travel, either direction, once
+                // per touch. Horizontal shelf/tab swipes have the
+                // opposite ratio and never reach this.
+                if abs(translation.y) >= 16, abs(translation.y) >= abs(translation.x) {
+                    fired = true
+                    DispatchQueue.main.async { [weak self] in self?.onDismiss?() }
+                }
+            case .ended, .cancelled, .failed:
+                fired = false
+            default:
+                break
+            }
+        }
+    }
+}
+#endif
