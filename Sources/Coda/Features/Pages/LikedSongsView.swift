@@ -42,6 +42,10 @@ struct LikedSongsView: View {
     private var trackLayout = MusicLibraryTrackLayout()
     private let player = PlayerService.shared
 
+    init(aggregatePlaylist: Bool = false) {
+        self.aggregatePlaylist = aggregatePlaylist
+    }
+
     private struct Source {
         let provider: MusicProvider
         let summary: PlaylistSummary
