@@ -363,21 +363,52 @@ struct AggregateLibrarySections: View {
 
     private var hiddenIDs: Set<String> { LibraryHiddenPlaylists.decode(storedHidden) }
 
+    /// The merged 「我喜欢的音乐」 across enabled, signed-in platforms, or nil
+    /// when none has a liked list yet. Cover follows the other playlists'
+    /// rule (the list's own cover, here the first platform that has one).
+    private var aggregateLiked: (coverURL: String?, trackCount: Int)? {
+        let lists = mode.providers.compactMap { mode.likedPlaylist(of: $0) }
+        guard !lists.isEmpty else { return nil }
+        return (lists.first(where: { $0.coverURL != nil })?.coverURL,
+                lists.reduce(0) { $0 + $1.trackCount })
+    }
+
     private var playlistSection: some View {
         // Hidden playlists are filtered before layout, so merged, by-platform
         // and the reorder sheet (which receives these entries) all omit them.
         let entries = LibraryPlaylistOrder.apply(LibraryPlaylistOrder.decode(storedOrder),
                                                  to: defaultEntries.filter { !hiddenIDs.contains($0.id) })
         return VStack(alignment: .leading, spacing: sectionSpacing) {
-            controls(count: entries.count)
+            controls(count: entries.count + (layout == .merged && aggregateLiked != nil ? 1 : 0))
                 .padding(.horizontal, inset)
             Group {
                 if layout == .byPlatform {
                     platformShelves(entries)
-                } else if entries.isEmpty {
+                } else if entries.isEmpty && aggregateLiked == nil {
                     emptyState
                 } else {
                     CardGrid {
+                        // The aggregate 「我喜欢的音乐」 leads the merged grid only;
+                        // by-platform shelves and the reorder sheet never show it.
+                        if let aggregateLiked {
+                            Button { openDestination(.aggregateLiked) } label: {
+                                CoverCardBody(coverURL: aggregateLiked.coverURL?.resizedImageURL(384),
+                                              playlistID: nil,
+                                              title: String(localized: "我喜欢的音乐"),
+                                              subtitle: nil,
+                                              size: Theme.Layout.cardSize,
+                                              cornerRadius: Theme.Radius.cover,
+                                              reservesTitleSpace: true,
+                                              badge: nil,
+                                              badgeLabel: String(localized: "\(aggregateLiked.trackCount) 首"))
+                            }
+                            .buttonStyle(.interactiveCard)
+                            .contextMenu {
+                                Button { openDestination(.aggregateLiked) } label: {
+                                    Label("打开歌单", systemImage: "music.note.list")
+                                }
+                            }
+                        }
                         ForEach(entries) { entry in
                             Button { openDestination(.playlist(entry.playlist.id)) } label: {
                                 // The platform icon and song count share the cover's corner mark.

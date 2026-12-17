@@ -168,12 +168,18 @@ struct PlayCountBadge: View {
 /// A platform's mark and a short fact, such as a playlist's song count, styled
 /// like `PlayCountBadge` so the two corners of a cover match.
 struct CoverInfoBadge: View {
-    let provider: MusicProvider
+    /// Nil for cross-platform lists, marked with a heart instead.
+    let provider: MusicProvider?
     let text: String
 
     var body: some View {
         CoverBadge {
-            PlatformMark(provider: provider, size: 11)
+            if let provider {
+                PlatformMark(provider: provider, size: 11)
+            } else {
+                Image(systemName: "heart.fill")
+                    .font(.system(size: 9, weight: .bold))
+            }
         } text: {
             Text(text)
         }

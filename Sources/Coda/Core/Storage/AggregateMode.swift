@@ -22,6 +22,9 @@ final class AggregateMode: ObservableObject {
     /// Libraries of the platforms other than the active one, which `AccountStore` owns.
     @Published private(set) var libraries: [MusicProvider: Library] = [:]
     @Published private(set) var loadingProviders: Set<MusicProvider> = []
+    /// Bumped whenever a like changes on a non-active platform, so the
+    /// aggregate 「我喜欢的音乐」 playlist reloads in step with the tap.
+    @Published private(set) var likedRevision = 0
     /// Every platform, in the order chosen in account management. It ranks the
     /// platforms for playback, home shelves, the library and search results.
     @Published private(set) var order: [MusicProvider]
@@ -328,6 +331,7 @@ final class AggregateMode: ObservableObject {
 
     private func set(_ trackID: Int, liked: Bool, on provider: MusicProvider) {
         if liked { libraries[provider]?.likedIDs.insert(trackID) } else { libraries[provider]?.likedIDs.remove(trackID) }
+        likedRevision += 1
         account.objectWillChange.send()
     }
 

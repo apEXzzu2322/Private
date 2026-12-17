@@ -173,6 +173,8 @@ enum Destination: Hashable {
     case aggregate(AggregatePage)
     case platformPlaylists(MusicProvider)
     case recentCollections
+    /// Every enabled, signed-in platform's 「我喜欢」 merged into one playlist.
+    case aggregateLiked
 }
 
 extension Destination {
@@ -306,6 +308,8 @@ struct DestinationsModifier: ViewModifier {
             PlatformPlaylistsView(provider: provider)
         case .recentCollections:
             RecentCollectionsView()
+        case .aggregateLiked:
+            LikedSongsView(aggregatePlaylist: true)
         }
     }
 }

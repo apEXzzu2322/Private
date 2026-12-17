@@ -330,7 +330,7 @@ struct CoverCardBody: View {
                     }
                 }
                 .overlay(alignment: .topLeading) {
-                    if let badge, let badgeLabel {
+                    if let badgeLabel {
                         CoverInfoBadge(provider: badge, text: badgeLabel)
                             .padding(Theme.Spacing.small)
                     } else if let badge {

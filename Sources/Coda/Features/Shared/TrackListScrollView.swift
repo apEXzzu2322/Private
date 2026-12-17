@@ -616,6 +616,9 @@ struct MusicLibraryHeader: View {
     /// Overrides the switcher's meaning of nil (e.g. every platform's cloud).
     var historyAll: (title: String, icon: String, menuTitle: String, id: String)? = nil
     var clear: (() -> Void)? = nil
+    /// Manual re-sync offered in the more menu (aggregate liked playlist).
+    var sync: (() -> Void)? = nil
+    var isSyncing = false
     var showSearch: Binding<Bool>? = nil
     var searchPrompt: String = String(localized: "搜索歌曲")
     let play: () -> Void
@@ -702,6 +705,12 @@ struct MusicLibraryHeader: View {
             }
             if let clear {
                 Button(role: .destructive, action: clear) { Label("清空播放记录", systemImage: "trash") }
+            }
+            if let sync {
+                Button(action: sync) {
+                    Label(isSyncing ? "正在同步…" : "同步喜欢的音乐", systemImage: "arrow.triangle.2.circlepath")
+                }
+                .disabled(isSyncing)
             }
         }
     }

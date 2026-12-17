@@ -25,8 +25,12 @@ private final class LikedSongsSources: ObservableObject {
     }
 }
 
-/// Every platform's liked songs together, or one platform's.
+/// Every platform's liked songs together, or one platform's. As the library's
+/// aggregate playlist (`aggregatePlaylist`) it always merges every enabled,
+/// signed-in platform, with a manual sync in the more menu.
 struct LikedSongsView: View {
+    var aggregatePlaylist = false
+    @State private var isSyncing = false
     @EnvironmentObject private var account: AccountStore
     @ObservedObject private var mode = AggregateMode.shared
     @StateObject private var sources = LikedSongsSources()
@@ -51,7 +55,8 @@ struct LikedSongsView: View {
     var body: some View {
         let lists = lists
         // A platform switched off meanwhile falls back to every platform.
-        let provider = selection.flatMap { selected in lists.contains { $0.provider == selected } ? selected : nil }
+        let provider = aggregatePlaylist ? nil
+            : selection.flatMap { selected in lists.contains { $0.provider == selected } ? selected : nil }
         let shown = lists.filter { provider == nil || $0.provider == provider }
             .map { Source(provider: $0.provider, summary: $0.summary, content: sources.content(for: $0.summary.id)) }
         let tracks = Self.merge(shown.map(\.content.orderedTracks))
@@ -71,9 +76,12 @@ struct LikedSongsView: View {
                 MusicLibraryHeader(title: String(localized: "我喜欢的音乐"), icon: "heart.fill",
                                    tracks: tracks, subtitle: provider?.name ?? String(localized: "全部平台"),
                                    filter: $filter, sort: $sort,
-                                   historySource: $selection, historyProviders: lists.map(\.provider),
+                                   historySource: aggregatePlaylist ? nil : $selection,
+                                   historyProviders: aggregatePlaylist ? [] : lists.map(\.provider),
                                    historyAll: (String(localized: "全部平台"), "heart.fill",
                                                 String(localized: "红心来源"), "likedSourceMenu"),
+                                   sync: aggregatePlaylist ? { sync(shown) } : nil,
+                                   isSyncing: isSyncing,
                                    showSearch: $showSearch) {
                     if let single {
                         player.play(tracks: queue, source: .playlist(single.summary.id),
@@ -126,11 +134,24 @@ struct LikedSongsView: View {
         .scrollDismissesKeyboard(.interactively)
         .modifier(DetailSearchOverlayModifier(enabled: trackLayout.phoneLayout.isEnabled, isPresented: $showSearch, text: $filter, prompt: String(localized: "搜索歌曲")))
         #endif
-        .panelRefresh(key: "liked:\(account.libraryRevision):" + shown.map { "\($0.provider.rawValue):\($0.summary.id)" }.joined(separator: ",")) { _ in
+        // Like taps bump these revisions, so the aggregate list follows live.
+        .panelRefresh(key: "liked:\(account.libraryRevision):\(mode.likedRevision):" + shown.map { "\($0.provider.rawValue):\($0.summary.id)" }.joined(separator: ",")) { _ in
             await load(shown)
         }
         .safeAreaInset(edge: .top) {
             PanelRefreshFailure(message: tracks.isEmpty || error.isEmpty ? nil : error) { Task { await load(shown) } }
+        }
+    }
+
+    /// Manual sync from the more menu: refetch every platform's liked list.
+    private func sync(_ shown: [Source]) {
+        guard !isSyncing else { return }
+        isSyncing = true
+        Task {
+            await mode.refresh(force: true)
+            await load(shown)
+            isSyncing = false
+            ToastCenter.shared.show(String(localized: "已同步喜欢的音乐"))
         }
     }
 
