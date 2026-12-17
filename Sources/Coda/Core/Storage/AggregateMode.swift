@@ -41,6 +41,10 @@ final class AggregateMode: ObservableObject {
     /// was pending, owing exactly one coalesced extra pass.
     private var editedReloads: Set<MusicProvider> = []
     private var editedReloadAgain: Set<MusicProvider> = []
+    /// The claimed reloads' tasks, so a force `refresh` that arrives
+    /// while one is pending can wait for its extra pass (see there)
+    /// instead of returning as if it had refreshed.
+    private var editedReloadTasks: [MusicProvider: Task<Void, Never>] = [:]
     private var pendingLikes: Set<Int> = []
     private var account: AccountStore { .shared }
     private var manager: MusicAccountManager { .shared }
@@ -193,7 +197,7 @@ final class AggregateMode: ObservableObject {
         guard enabled != isEnabled(provider) else { return }
         if enabled { disabledProviders.remove(provider) } else { disabledProviders.insert(provider) }
         defaults.set(disabledProviders.map(\.rawValue).sorted(), forKey: Self.disabledKey)
-        gates[provider]?.invalidate()
+        invalidateGate(provider)
         if !enabled {
             libraries[provider] = nil
             loadingProviders.remove(provider)
@@ -242,24 +246,57 @@ final class AggregateMode: ObservableObject {
 
     // MARK: - Library
 
-    func invalidate() { gates.values.forEach { $0.invalidate() } }
+    func invalidate() {
+        // Claimed providers included even before their load created
+        // a gate, so each owes its extra pass (see `invalidateGate`).
+        for provider in Set(gates.keys).union(editedReloads) { invalidateGate(provider) }
+    }
+
+    /// Invalidating a claimed edit reload discards the pass in
+    /// flight, so it owes one coalesced extra pass: without this,
+    /// whoever invalidated (a like, a disable, `invalidateLibrary`)
+    /// left nobody to refetch and the discarded snapshot's library
+    /// stood. Set before the pass starts it is cleared at that
+    /// pass's start, which already fetches post-invalidation data.
+    private func invalidateGate(_ provider: MusicProvider) {
+        gates[provider]?.invalidate()
+        if editedReloads.contains(provider) { editedReloadAgain.insert(provider) }
+    }
 
     /// Loads the other platforms side by side; a slow one never holds back the rest.
     func refresh(force: Bool = false) async {
         manager.restoreInactiveSessions()
-        // A provider whose edit reload is already claimed is fetching
-        // the same post-edit library with force; loading it here too
-        // (the edit paths reach this via `refreshLibrary(force:)`)
-        // would only duplicate that fetch.
-        let active = providers.filter { $0 != account.provider && !editedReloads.contains($0) }
         // The base platform's cached library is kept, not dropped: when the
         // order rotates away and back, `changeProvider` seeds from it, so
         // its shelf (汽水 especially, whose list is slow to refetch) shows
         // its covers at once instead of reloading from blank. Only a
         // platform that left the signed-in, enabled set loses its cache.
         for provider in libraries.keys where !providers.contains(provider) { libraries[provider] = nil }
+        // A library left by another account of the platform (switched
+        // while its edit reload was claimed, so the load that would
+        // reset it was skipped) must neither show nor be committed
+        // over: drop it and discard that reload's pass, which then
+        // owes an extra one for the account now in use.
+        for provider in providers where libraries[provider]?.userID != userID(of: provider) {
+            libraries[provider] = nil
+            if editedReloads.contains(provider) { invalidateGate(provider) }
+        }
+        // A provider whose edit reload is already claimed is fetching
+        // with force, so it is not loaded here too. But a force
+        // refresh arriving after the claim (account switch, re-enable,
+        // retry) must not be swallowed by that earlier pass, which
+        // may predate it or fetch the old account: it owes one extra
+        // pass, and this refresh waits for it, so returning means
+        // the post-refresh library is in. Claim, extra pass and task
+        // are all read/set synchronously here, before any await, so
+        // the claimed loop cannot slip past the extra-pass flag.
+        let claimed = providers.filter { $0 != account.provider && editedReloads.contains($0) }
+        let active = providers.filter { $0 != account.provider && !editedReloads.contains($0) }
+        let claimedTasks = force ? claimed.compactMap { editedReloadTasks[$0] } : []
+        if force { editedReloadAgain.formUnion(claimed) }
         await withTaskGroup(of: Void.self) { group in
             for provider in active { group.addTask { await self.load(provider, force: force) } }
+            for task in claimedTasks { group.addTask { await task.value } }
         }
     }
 
@@ -402,9 +439,9 @@ final class AggregateMode: ObservableObject {
         guard pendingLikes.insert(trackID).inserted else { return }
         defer {
             pendingLikes.remove(trackID)
-            gates[provider]?.invalidate()
+            invalidateGate(provider)
         }
-        gates[provider]?.invalidate()
+        invalidateGate(provider)
         let like = !isLiked(trackID)
         let userID = libraries[provider]?.userID
         set(trackID, liked: like, on: provider)
@@ -461,7 +498,7 @@ final class AggregateMode: ObservableObject {
     /// refetch; the next scheduled refresh picks the edit up.
     private func edited(_ provider: MusicProvider) {
         let wasLoading = loadingProviders.contains(provider)
-        gates[provider]?.invalidate()
+        invalidateGate(provider)
         guard isEnabled(provider), provider != account.provider, let library = libraries[provider],
               wasLoading || !library.playlistsLoaded || !library.likedLoaded else { return }
         reloadAfterEdit(provider)
@@ -472,16 +509,21 @@ final class AggregateMode: ObservableObject {
     /// `reloadDiscardedFirstLoads`, `refreshLibrary(force:)`)
     /// share a single force load instead of each starting one —
     /// a spawned `Task` alone would not be visible to the next
-    /// path until it happened to run. A further edit while the
-    /// reload is pending invalidates its gate (see `edited`), so
-    /// it owes one coalesced extra pass, not one per edit.
+    /// path until it happened to run. Anything that invalidates
+    /// the pending reload (`edited`, a like, a disable,
+    /// `invalidateLibrary`) or force-refreshes past it marks one
+    /// coalesced extra pass, not one per cause. The claim, task
+    /// handle and final unclaim are all synchronous on the main
+    /// actor, so a marker either lands before the loop's check
+    /// (extra pass runs) or after the claim is gone (the marker's
+    /// own path loads) — never in between.
     private func reloadAfterEdit(_ provider: MusicProvider) {
         guard isEnabled(provider), provider != account.provider else { return }
         guard editedReloads.insert(provider).inserted else {
             editedReloadAgain.insert(provider)
             return
         }
-        Task {
+        editedReloadTasks[provider] = Task {
             repeat {
                 editedReloadAgain.remove(provider)
                 await load(provider, force: true)
@@ -489,6 +531,7 @@ final class AggregateMode: ObservableObject {
                 && isEnabled(provider) && provider != account.provider
             editedReloadAgain.remove(provider)
             editedReloads.remove(provider)
+            editedReloadTasks[provider] = nil
         }
     }
 
@@ -501,9 +544,9 @@ final class AggregateMode: ObservableObject {
     func reloadDiscardedFirstLoads() {
         for (provider, library) in libraries where provider != account.provider {
             // Not a new edit, so a provider whose edit reload is
-            // already claimed is left to that reload alone — going
-            // through `reloadAfterEdit` would mark it for a second,
-            // duplicate pass. Disabled platforms are not refetched.
+            // already claimed is left to that reload alone: the
+            // invalidation that discarded its pass already marked
+            // the extra one. Disabled platforms are not refetched.
             guard isEnabled(provider), !editedReloads.contains(provider),
                   gates[provider]?.isBusy != true,
                   loadingProviders.contains(provider)
