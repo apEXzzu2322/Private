@@ -9,6 +9,8 @@ import SwiftUI
 
 struct StudioTuningSettingsSection: View {
     @ObservedObject private var controller = StudioTuningController.shared
+    /// 均衡器/空间与混响/音色默认折叠，点「高级调节」才展开滑杆。
+    @State private var advancedExpanded = false
 
     var body: some View {
         Section {
@@ -28,6 +30,22 @@ struct StudioTuningSettingsSection: View {
                     }
                     Text("自定义").tag(StudioTuningController.customID)
                 }
+                Button {
+                    withAnimation(AppAnimation.quick) { advancedExpanded.toggle() }
+                } label: {
+                    HStack {
+                        Text("高级调节")
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .rotationEffect(.degrees(advancedExpanded ? 90 : 0))
+                    }
+                    .contentShape(Rectangle())
+                }
+                .accessibilityIdentifier("studioTuningAdvanced")
+                .accessibilityValue(advancedExpanded ? "已展开" : "已收起")
             }
         } header: {
             Text("音效")
@@ -37,7 +55,7 @@ struct StudioTuningSettingsSection: View {
             }
         }
 
-        if controller.enabled {
+        if controller.enabled && advancedExpanded {
             Section {
                 ForEach(Array(AudioEffectPreset.bandLabels.enumerated()), id: \.offset) { index, label in
                     slider("\(label) Hz", value: eqBinding(index), in: -12...12, step: 0.5) {

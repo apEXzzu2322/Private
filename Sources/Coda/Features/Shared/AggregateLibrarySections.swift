@@ -31,6 +31,19 @@ enum LibraryPlaylistOrder {
     }
 }
 
+/// Playlists the user hid from the library, kept on this device. Hidden lists
+/// stay out of every layout (merged, by platform, reorder sheet); they can be
+/// restored from the sort menu's 「管理隐藏歌单」.
+enum LibraryHiddenPlaylists {
+    static let storageKey = "libraryHiddenPlaylists"
+
+    static func decode(_ stored: String) -> Set<String> {
+        Set(stored.split(separator: "\n").map(String.init))
+    }
+
+    static func encode(_ ids: Set<String>) -> String { ids.sorted().joined(separator: "\n") }
+}
+
 /// How the library lays out its playlists; the user picks it on the page.
 enum LibraryPlaylistLayout: String, CaseIterable, Identifiable {
     /// Every platform's lists in one grid.
@@ -63,11 +76,14 @@ struct PlatformPlaylistsView: View {
     @EnvironmentObject private var account: AccountStore
     @ObservedObject private var mode = AggregateMode.shared
     @AppStorage(LibraryPlaylistOrder.storageKey) private var storedOrder = ""
+    @AppStorage(LibraryHiddenPlaylists.storageKey) private var storedHidden = ""
 
     var body: some View {
         let likedID = provider == account.provider ? account.likedSongsPlaylist?.id : nil
+        let hiddenIDs = LibraryHiddenPlaylists.decode(storedHidden)
         let entries = mode.orderedPlaylists(of: provider, likedID: likedID)
             .map { LibraryPlaylistEntry(playlist: $0, provider: provider) }
+            .filter { !hiddenIDs.contains($0.id) }
         // The order the user set on the library page, within this platform.
         let playlists = LibraryPlaylistOrder.apply(LibraryPlaylistOrder.decode(storedOrder), to: entries).map(\.playlist)
         ScenePreservingScrollView {
@@ -85,6 +101,13 @@ struct PlatformPlaylistsView: View {
                             NavigationLink(value: Destination.playlist(playlist.id)) {
                                 PlaylistCoverCard(playlist: playlist, badge: provider,
                                                   badgeLabel: String(localized: "\(playlist.trackCount) 首"))
+                            }
+                            .contextMenu {
+                                Button {
+                                    storedHidden = LibraryHiddenPlaylists.encode(
+                                        hiddenIDs.union(["\(provider.rawValue):\(playlist.id)"]))
+                                    ToastCenter.shared.show(String(localized: "歌单已隐藏，可在音乐库排序菜单中恢复"))
+                                } label: { Label("隐藏歌单", systemImage: "eye.slash") }
                             }
                         }
                     }
@@ -315,14 +338,15 @@ struct AggregateLibrarySections: View {
     @EnvironmentObject private var account: AccountStore
     @ObservedObject private var mode = AggregateMode.shared
     @ObservedObject private var collections = AggregateCollections.shared
-    @ObservedObject private var recentCollections = RecentCollectionHistory.shared
     @Environment(\.openDestination) private var openDestination
     var sectionSpacing: CGFloat = Theme.Spacing.control
     /// The enclosing List already insets its section contents.
     var insetsHeaders = true
     @AppStorage(LibraryPlaylistOrder.storageKey) private var storedOrder = ""
     @AppStorage(LibraryPlaylistLayout.storageKey) private var layout = LibraryPlaylistLayout.merged
+    @AppStorage(LibraryHiddenPlaylists.storageKey) private var storedHidden = ""
     @State private var isReordering = false
+    @State private var isManagingHidden = false
     @State private var renaming: LibraryPlaylistEntry?
     @State private var renameText = ""
     @State private var removing: LibraryPlaylistEntry?
@@ -332,49 +356,18 @@ struct AggregateLibrarySections: View {
     private var inset: CGFloat { insetsHeaders ? Theme.Layout.contentInset : 0 }
 
     var body: some View {
-        if !recentCollections.items.isEmpty {
-            recentCollectionsSection
-                .task(id: recentCollections.items.map(\.id)) {
-                    recentCollections.refreshCoversIfNeeded()
-                }
-        }
         playlistSection
-    }
-
-    private var recentCollectionsSection: some View {
-        VStack(alignment: .leading, spacing: sectionSpacing) {
-            SectionHeader(title: "最近播放", subtitle: "\(recentCollections.items.count)") {
-                openDestination(.recentCollections)
-            }
-            .padding(.horizontal, insetsHeaders ? Theme.Layout.contentInset : 0)
-            HomeCoverShelf(items: recentCollections.items, cardWidth: Theme.Layout.cardSize, rows: 1) { item in
-                Button { openDestination(item.destination) } label: {
-                    CoverCardBody(
-                        coverURL: item.coverURL?.resizedImageURL(384),
-                        playlistID: item.kind == .playlist ? item.itemID : nil,
-                        title: item.name,
-                        subtitle: item.kindLabel,
-                        size: Theme.Layout.cardSize,
-                        cornerRadius: Theme.Radius.cover,
-                        badge: item.provider
-                    )
-                }
-                .buttonStyle(.interactiveCard)
-                .contextMenu {
-                    Button(role: .destructive) {
-                        recentCollections.remove(item)
-                    } label: {
-                        Label("从最近移除", systemImage: "trash")
-                    }
-                }
-            }
-        }
     }
 
     // MARK: - Playlists
 
+    private var hiddenIDs: Set<String> { LibraryHiddenPlaylists.decode(storedHidden) }
+
     private var playlistSection: some View {
-        let entries = LibraryPlaylistOrder.apply(LibraryPlaylistOrder.decode(storedOrder), to: defaultEntries)
+        // Hidden playlists are filtered before layout, so merged, by-platform
+        // and the reorder sheet (which receives these entries) all omit them.
+        let entries = LibraryPlaylistOrder.apply(LibraryPlaylistOrder.decode(storedOrder),
+                                                 to: defaultEntries.filter { !hiddenIDs.contains($0.id) })
         return VStack(alignment: .leading, spacing: sectionSpacing) {
             controls(count: entries.count)
                 .padding(.horizontal, inset)
@@ -430,6 +423,15 @@ struct AggregateLibrarySections: View {
         .sheet(isPresented: $isReordering) {
             LibraryPlaylistOrderSheet(entries: entries, showsPlatform: showsPlatformBadges) { ordered in
                 storedOrder = ordered.map { LibraryPlaylistOrder.encode($0.map(\.id)) } ?? ""
+            }
+        }
+        .sheet(isPresented: $isManagingHidden) {
+            LibraryHiddenPlaylistsSheet(
+                entries: defaultEntries.filter { hiddenIDs.contains($0.id) },
+                hiddenCount: hiddenIDs.count,
+                showsPlatform: showsPlatformBadges
+            ) { restored in
+                storedHidden = restored.map { LibraryHiddenPlaylists.encode(hiddenIDs.subtracting($0)) } ?? ""
             }
         }
     }
@@ -545,6 +547,9 @@ struct AggregateLibrarySections: View {
         Button { openDestination(.playlist(entry.playlist.id)) } label: {
             Label("打开歌单", systemImage: "music.note.list")
         }
+        Button { hide(entry) } label: {
+            Label("隐藏歌单", systemImage: "eye.slash")
+        }
         if canRename(entry) || canDelete(entry) || canUnsubscribe(entry) { Divider() }
         if canRename(entry) {
             Button {
@@ -561,6 +566,11 @@ struct AggregateLibrarySections: View {
                 Label("取消收藏", systemImage: "star.slash")
             }
         }
+    }
+
+    private func hide(_ entry: LibraryPlaylistEntry) {
+        storedHidden = LibraryHiddenPlaylists.encode(hiddenIDs.union([entry.id]))
+        ToastCenter.shared.show(String(localized: "歌单已隐藏，可在排序菜单中恢复"))
     }
 
     private func rename(_ entry: LibraryPlaylistEntry) {
@@ -667,6 +677,10 @@ struct AggregateLibrarySections: View {
                 Label("调整歌单顺序…", systemImage: "arrow.up.arrow.down")
             }
             .disabled(count < 2)
+            Button { isManagingHidden = true } label: {
+                Label("管理隐藏歌单…", systemImage: "eye.slash")
+            }
+            .disabled(hiddenIDs.isEmpty)
         } label: {
             HStack(spacing: 6) {
                 Image(systemName: "arrow.up.arrow.down")
@@ -809,6 +823,72 @@ private struct BorderlessMenu: ViewModifier {
             .menuIndicator(.hidden)
             .fixedSize()
             #endif
+    }
+}
+
+/// Restore playlists hidden from the library; nil restores all of them.
+private struct LibraryHiddenPlaylistsSheet: View {
+    let entries: [LibraryPlaylistEntry]
+    /// Includes hidden lists whose platform is signed out and cannot be shown.
+    let hiddenCount: Int
+    let showsPlatform: Bool
+    /// IDs to unhide, or nil to unhide everything.
+    let onRestore: (Set<String>?) -> Void
+    @State private var restoredIDs: Set<String> = []
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    ForEach(entries.filter { !restoredIDs.contains($0.id) }) { entry in
+                        HStack(spacing: Theme.Spacing.control) {
+                            CachedAsyncImage(url: entry.playlist.coverURL?.resizedImageURL(128))
+                                .frame(width: 44, height: 44)
+                                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous))
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(entry.playlist.name)
+                                    .font(Theme.Typography.cardTitle)
+                                    .lineLimit(1)
+                                Text(showsPlatform ? "\(entry.provider.name) · \(String(localized: "\(entry.playlist.trackCount) 首歌曲"))"
+                                                   : String(localized: "\(entry.playlist.trackCount) 首歌曲"))
+                                    .font(Theme.Typography.secondary)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 0)
+                            Button("恢复显示") {
+                                restoredIDs.insert(entry.id)
+                                onRestore([entry.id])
+                            }
+                            .font(Theme.Typography.secondary.weight(.semibold))
+                        }
+                    }
+                } footer: {
+                    Text(hiddenCount > entries.count
+                         ? "隐藏的歌单不会出现在音乐库的任何显示方式中。另有 \(hiddenCount - entries.count) 个隐藏歌单所属平台未登录，恢复全部可一并取消隐藏。"
+                         : "隐藏的歌单不会出现在音乐库的任何显示方式中。")
+                }
+                Section {
+                    Button("恢复全部") {
+                        onRestore(nil)
+                        dismiss()
+                    }
+                }
+            }
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .navigationTitle("隐藏的歌单")
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
+        #if os(macOS)
+        .frame(minWidth: 420, minHeight: 520)
+        #endif
     }
 }
 

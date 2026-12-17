@@ -218,6 +218,7 @@ struct CoverFlowOverlay: View {
     @EnvironmentObject private var account: AccountStore
     @Environment(\.openDestination) private var openDestination
     @AppStorage(LibraryPlaylistOrder.storageKey) private var storedPlaylistOrder = ""
+    @AppStorage(LibraryHiddenPlaylists.storageKey) private var storedHiddenPlaylists = ""
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.displayScale) private var displayScale
@@ -734,7 +735,9 @@ struct CoverFlowOverlay: View {
         }
         let ranked = all.map { (entry: $0, rank: rank($0)) }
         let ordered = (0...2).flatMap { value in ranked.filter { $0.rank == value }.map(\.entry) }
-        return LibraryPlaylistOrder.apply(LibraryPlaylistOrder.decode(storedPlaylistOrder), to: ordered)
+        let hiddenIDs = LibraryHiddenPlaylists.decode(storedHiddenPlaylists)
+        return LibraryPlaylistOrder.apply(LibraryPlaylistOrder.decode(storedPlaylistOrder),
+                                          to: ordered.filter { !hiddenIDs.contains($0.id) })
     }
 
     private func initial(of page: Page) -> String? {
