@@ -222,7 +222,10 @@ final class AggregateMode: ObservableObject {
             // session, the last saved account is the candidate.
             guard let item = live == nil ? owned.last
                 : owned.first(where: { $0.userID == live }) else { continue }
-            do { try await manager.makeBase(item) } catch { return false }
+            // A candidate whose switch throws (keychain, session
+            // restore) must not strand the context either: fall
+            // through to the next candidate in the user's order.
+            do { try await manager.makeBase(item) } catch { continue }
             return true
         }
         return false
@@ -260,7 +263,11 @@ final class AggregateMode: ObservableObject {
         loadingProviders.insert(provider)
         var success = false
         defer {
-            if gate.isCurrent(ticket) { loadingProviders.remove(provider) }
+            // Also clear when this load was invalidated and no
+            // successor took over (`!gate.isBusy`): otherwise the
+            // provider stays "loading" forever. A successor keeps
+            // the flag and clears it in its own defer.
+            if gate.isCurrent(ticket) || !gate.isBusy { loadingProviders.remove(provider) }
             gate.finish(ticket, success: success)
         }
         do {
@@ -416,17 +423,50 @@ final class AggregateMode: ObservableObject {
         libraries[provider]?.playlists.insert(playlist, at: 0)
         // Not `playlistsLoaded`: an edit to a still-loading list must
         // not promote the partial list to the complete one.
-        gates[provider]?.invalidate()
+        edited(provider)
     }
 
     func rename(playlistID: Int, name: String, on provider: MusicProvider) {
         guard let index = libraries[provider]?.playlists.firstIndex(where: { $0.id == playlistID }) else { return }
         libraries[provider]?.playlists[index].name = name
-        gates[provider]?.invalidate()
+        edited(provider)
     }
 
     func remove(playlistID: Int, on provider: MusicProvider) {
         libraries[provider]?.playlists.removeAll { $0.id == playlistID }
+        edited(provider)
+    }
+
+    /// An edit invalidates any load in flight (its snapshot predates
+    /// the edit), so that load's result is discarded. When the
+    /// library has never finished loading — or a load was just
+    /// discarded — nothing else would ever refetch it and the
+    /// partial list would stand until some unrelated refresh:
+    /// reload now. The edit is already confirmed server-side, and
+    /// a just-created playlist is merged back in by the catalog's
+    /// pending-created reconciliation, so the refetch cannot lose
+    /// it. A settled library with no load in flight needs no
+    /// refetch; the next scheduled refresh picks the edit up.
+    private func edited(_ provider: MusicProvider) {
+        let wasLoading = loadingProviders.contains(provider)
         gates[provider]?.invalidate()
+        guard provider != account.provider, let library = libraries[provider],
+              wasLoading || !library.playlistsLoaded || !library.likedLoaded else { return }
+        Task { await load(provider, force: true) }
+    }
+
+    /// Same rescue for every platform at once, for edits that
+    /// invalidate all gates (`AccountStore.invalidateLibrary`):
+    /// a platform whose first load was discarded — still flagged
+    /// loading with no successor running, or never finished —
+    /// refetches instead of standing partial. Platforms already
+    /// reloading (gate busy) or fully loaded are left alone.
+    func reloadDiscardedFirstLoads() {
+        for (provider, library) in libraries where provider != account.provider {
+            guard gates[provider]?.isBusy != true,
+                  loadingProviders.contains(provider)
+                    || !library.playlistsLoaded || !library.likedLoaded else { continue }
+            Task { await load(provider, force: true) }
+        }
     }
 }

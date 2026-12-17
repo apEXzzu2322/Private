@@ -339,24 +339,51 @@ final class AccountStore: ObservableObject {
         libraryRefresh.invalidate()
         userPlaylists = [playlist] + userPlaylists.filter { $0.id != playlist.id }
         AggregateMode.shared.rememberBaseLibrary()
+        reloadIfFirstLoadDiscarded()
     }
 
     func renameCreatedPlaylist(id: Int, name: String) {
         RunLog.info(.library, "重命名歌单 \(id)")
         invalidateLibrary()
         let owner = provider(for: id)
-        guard owner == provider else { AggregateMode.shared.rename(playlistID: id, name: name, on: owner); return }
-        if let index = userPlaylists.firstIndex(where: { $0.id == id }) { userPlaylists[index].name = name }
-        AggregateMode.shared.rememberBaseLibrary()
+        if owner == provider {
+            if let index = userPlaylists.firstIndex(where: { $0.id == id }) { userPlaylists[index].name = name }
+            AggregateMode.shared.rememberBaseLibrary()
+        } else {
+            AggregateMode.shared.rename(playlistID: id, name: name, on: owner)
+        }
+        reloadIfFirstLoadDiscarded()
     }
 
     func removeCreatedPlaylist(id: Int) {
         RunLog.info(.library, "删除歌单 \(id)")
         invalidateLibrary()
         let owner = provider(for: id)
-        guard owner == provider else { AggregateMode.shared.remove(playlistID: id, on: owner); return }
-        userPlaylists.removeAll { $0.id == id }
-        AggregateMode.shared.rememberBaseLibrary()
+        if owner == provider {
+            userPlaylists.removeAll { $0.id == id }
+            AggregateMode.shared.rememberBaseLibrary()
+        } else {
+            AggregateMode.shared.remove(playlistID: id, on: owner)
+        }
+        reloadIfFirstLoadDiscarded()
+    }
+
+    /// The edits above invalidate in-flight library loads, whose
+    /// results are then discarded. If the first load had not
+    /// finished, the partial list would stand until some unrelated
+    /// refresh: refetch now (base plus the other platforms, whose
+    /// gates `invalidateLibrary` also dropped; a platform that had
+    /// finished loading is simply re-read once in this rare
+    /// first-load window). Once both lists have loaded, the local
+    /// edit stands and the next scheduled refresh confirms it.
+    private func reloadIfFirstLoadDiscarded() {
+        guard !playlistsLoaded || !likedLoaded else {
+            // Base is settled; rescue only the other platforms
+            // whose first loads the edit discarded.
+            AggregateMode.shared.reloadDiscardedFirstLoads()
+            return
+        }
+        Task { await refreshLibrary(force: true) }
     }
 
     func isLiked(_ trackID: Int) -> Bool {

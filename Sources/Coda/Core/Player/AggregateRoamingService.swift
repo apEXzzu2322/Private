@@ -64,6 +64,23 @@ final class AggregateRoamingService: ObservableObject {
     /// fetch that was in flight while the queue was replaced (or a
     /// newer start began) can tell it no longer owns the queue.
     private var sessionGeneration = 0
+    /// The generation that owns `isLoading`. `endSession()` releases
+    /// the placeholder at once, so a start tapped while the cancelled
+    /// fetch is still unwinding is not swallowed by `guard
+    /// !isLoading`; the cancelled fetch's defer then sees it no
+    /// longer owns the flag and must not clear the new start's.
+    private var loadingGeneration: Int?
+
+    private func beginLoading(_ generation: Int) {
+        loadingGeneration = generation
+        isLoading = true
+    }
+
+    private func endLoading(_ generation: Int) {
+        guard loadingGeneration == generation else { return }
+        loadingGeneration = nil
+        isLoading = false
+    }
 
     private init() {
         configuredProviders = UserDefaults.standard.stringArray(forKey: Self.providersKey) ?? []
@@ -158,11 +175,11 @@ final class AggregateRoamingService: ObservableObject {
             return
         }
 
-        isLoading = true
         lastError = nil
-        defer { isLoading = false }
         sessionGeneration += 1
         let generation = sessionGeneration
+        beginLoading(generation)
+        defer { endLoading(generation) }
 
         let tracks = await fetchBatch(from: providers, excludingIdentityKeys: [], excludingSignatures: [])
         // The queue was replaced while fetching (`endSession` ran,
@@ -194,6 +211,11 @@ final class AggregateRoamingService: ObservableObject {
         // fetching is a session in the making, and replacing the
         // queue during that window must cancel it too.
         sessionGeneration += 1
+        // Release the loading placeholder now, not when the
+        // cancelled fetch unwinds: reopening the radio in that
+        // window must start a fresh generation, not be swallowed.
+        loadingGeneration = nil
+        isLoading = false
         guard isActiveSession else { return }
         isActiveSession = false
         activeProviders = []
@@ -207,9 +229,9 @@ final class AggregateRoamingService: ObservableObject {
         guard isActiveSession, !isLoading else { return }
         let providers = selectedProviders
         guard !providers.isEmpty else { return }
-        isLoading = true
-        defer { isLoading = false }
         let generation = sessionGeneration
+        beginLoading(generation)
+        defer { endLoading(generation) }
 
         let existingKeys = Set(player.queue.map(\.identityKey) + player.playNextList.map(\.identityKey))
         let fresh = await fetchBatch(from: providers, excludingIdentityKeys: existingKeys,

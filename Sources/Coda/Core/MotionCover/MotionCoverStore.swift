@@ -108,40 +108,80 @@ final class MotionCoverStore {
     }
 
     /// Whether the file is a structurally complete MP4: top-level
-    /// boxes tile the file exactly, starting with `ftyp` and
-    /// including `moov` + `mdat`. Catches zero-byte, truncated and
-    /// garbage targets without decoding anything.
+    /// boxes tile the file, starting with `ftyp` (or `styp`, the
+    /// segment-type header some Apple variants lead with) and
+    /// including a completed `moov` (or `moof` in a fragmented
+    /// segment) plus a completed `mdat`. Catches zero-byte,
+    /// truncated and garbage targets without decoding anything,
+    /// without misjudging playable variants: once both required
+    /// boxes are complete, trailing padding — a sub-header stub,
+    /// zero fill, or a `free`/`skip`/`wide` box cut short, whose
+    /// content is padding by definition — does not invalidate
+    /// the video. A truncated `mdat`/`moov` still does: those
+    /// boxes only count once tiled in full.
     nonisolated static func isValidVideoFile(at url: URL) -> Bool {
         guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
         defer { try? handle.close() }
         guard let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value,
               size >= 8 else { return false }
         var offset: Int64 = 0
-        var sawMoov = false, sawMdat = false, first = true
+        var sawIndex = false, sawMdat = false, first = true
         while offset < size {
-            guard size - offset >= 8,
+            let remaining = size - offset
+            let complete = sawIndex && sawMdat
+            // Trailing stub too short for a box header, after the
+            // video itself is complete: alignment padding.
+            if complete, remaining < 8 { return true }
+            guard remaining >= 8,
                   (try? handle.seek(toOffset: UInt64(offset))) != nil,
                   let header = try? handle.read(upToCount: 8), header.count == 8
             else { return false }
             let declared = header.prefix(4).reduce(Int64(0)) { ($0 << 8) | Int64($1) }
             let type = String(decoding: header.suffix(4), as: UTF8.self)
-            if first, type != "ftyp" { return false }
+            if first, type != "ftyp", type != "styp" { return false }
             first = false
-            sawMoov = sawMoov || type == "moov"
-            sawMdat = sawMdat || type == "mdat"
+            if complete {
+                // Zero fill to the end of the file.
+                if header.allSatisfy({ $0 == 0 }) {
+                    return isZeroFilled(handle, from: offset, to: size)
+                }
+                // A padding box running to (or past) the end.
+                if ["free", "skip", "wide"].contains(type),
+                   declared == 0 || declared == 1 || declared >= remaining {
+                    return true
+                }
+            }
             var boxSize = declared
             if declared == 1 {
                 guard let extended = try? handle.read(upToCount: 8), extended.count == 8 else { return false }
                 let large = extended.reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
-                guard large >= 16, large <= UInt64(size - offset) else { return false }
+                guard large >= 16, large <= UInt64(remaining) else { return false }
                 boxSize = Int64(large)
             } else if declared == 0 {
-                boxSize = size - offset
+                boxSize = remaining
             }
-            guard boxSize >= 8, boxSize <= size - offset else { return false }
+            guard boxSize >= 8, boxSize <= remaining else { return false }
+            // Only a fully tiled box counts: a header whose payload
+            // runs past the end is a truncation, not a video.
+            if type == "moov" || type == "moof" { sawIndex = true }
+            if type == "mdat" { sawMdat = true }
             offset += boxSize
         }
-        return offset == size && sawMoov && sawMdat
+        return offset == size && sawIndex && sawMdat
+    }
+
+    /// Whether every byte in `from..<to` is zero (trailing fill),
+    /// read in chunks so a large pad is never loaded whole.
+    nonisolated private static func isZeroFilled(_ handle: FileHandle, from: Int64, to: Int64) -> Bool {
+        var offset = from
+        while offset < to {
+            guard (try? handle.seek(toOffset: UInt64(offset))) != nil,
+                  let chunk = try? handle.read(upToCount: Int(min(Int64(65_536), to - offset))),
+                  !chunk.isEmpty, chunk.allSatisfy({ $0 == 0 })
+            else { return false }
+            offset += Int64(chunk.count)
+        }
+        return true
     }
 
     /// The video for the song's album, matched and downloaded when needed.

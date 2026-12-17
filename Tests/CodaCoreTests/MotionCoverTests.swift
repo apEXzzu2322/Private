@@ -159,12 +159,31 @@ struct MotionCoverTests {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let valid = box("ftyp", payload: 8) + box("moov") + box("mdat", payload: 4)
+        // A `free` header claiming more padding than the file holds.
+        var truncatedFree = Data()
+        var freeSize = UInt32(100).bigEndian
+        withUnsafeBytes(of: &freeSize) { truncatedFree.append(contentsOf: $0) }
+        truncatedFree.append(Data("free".utf8) + Data(repeating: 0, count: 4))
         let cases: [(String, Data, Bool)] = [
             ("valid.mp4", valid, true),
             ("empty.mp4", Data(), false),
             ("garbage.mp4", Data(repeating: 7, count: 64), false),
             ("truncated.mp4", valid.dropLast(2), false),
             ("no-mdat.mp4", box("ftyp", payload: 8) + box("moov"), false),
+            // Segment-type header variants are playable, not corrupt.
+            ("styp.mp4", box("styp", payload: 8) + box("moov") + box("mdat", payload: 4), true),
+            ("styp-moof.mp4", box("styp", payload: 8) + box("moof") + box("mdat", payload: 4), true),
+            ("styp-no-mdat.mp4", box("styp", payload: 8) + box("moof"), false),
+            // Trailing padding after a complete video.
+            ("pad-stub.mp4", valid + Data(repeating: 0, count: 3), true),
+            ("pad-zeros.mp4", valid + Data(repeating: 0, count: 64), true),
+            ("pad-free.mp4", valid + box("free", payload: 16), true),
+            ("pad-free-truncated.mp4", valid + truncatedFree, true),
+            // But a garbage tail, or padding before the video is
+            // complete, is still corruption/truncation.
+            ("garbage-tail.mp4", valid + Data(repeating: 7, count: 16), false),
+            ("zeros-then-garbage.mp4", valid + Data(repeating: 0, count: 16) + Data(repeating: 7, count: 16), false),
+            ("pad-before-mdat.mp4", box("ftyp", payload: 8) + box("moov") + Data(repeating: 0, count: 16), false),
         ]
         for (name, data, expected) in cases {
             let url = directory.appendingPathComponent(name)
