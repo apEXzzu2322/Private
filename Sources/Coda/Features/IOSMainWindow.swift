@@ -842,6 +842,17 @@ public struct IOSMainWindow: View {
     /// Bumped when the search tab is entered from another tab, so the search
     /// page clears its previous query/results and starts over.
     @State private var searchEntryToken = 0
+    /// Interactive blank-area tab swipe: drag offset for the custom
+    /// (pre-iOS 26) pages, observed only by the page wrapper.
+    @StateObject private var tabSwipeModel = TabSwipeDragModel()
+    /// A swipe preview in flight. On iOS 26 the selection already
+    /// points at the previewed tab (so the real adjacent page can
+    /// follow the finger) but entry side effects — clearing search,
+    /// resigning its keyboard — are deferred until the swipe
+    /// commits; cancelling restores the original tab untouched,
+    /// pushed search state included.
+    @State private var tabSwipePreview: TabSwipePreview?
+    @State private var previousSelectedTab: IOSTab = .home
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var showLogin = false
@@ -1093,12 +1104,29 @@ public struct IOSMainWindow: View {
             #endif
         }
         .onChange(of: selectedTab) { tab in
+            let previous = previousSelectedTab
+            previousSelectedTab = tab
+            // Preview switches defer entry side effects to commit.
+            guard tabSwipePreview == nil else { return }
             if tab == .search { searchEntryToken += 1 }
+            if previous == .search, tab != .search { Self.resignKeyboard() }
         }
         // Blank-area horizontal swipe between 推荐/探索/搜索 only; the
         // recognizer itself rejects shelves, controls, edges and chrome.
         .background {
-            TabSwipeGestureView(isEnabled: tabSwipeEnabled, onSwipe: swipeTab)
+            TabSwipeGestureView(
+                isEnabled: (tabSwipeEnabled || tabSwipePreview != nil)
+                    && !isPhoneLandscape
+                    && !PlayerChromeState.shared.showNowPlaying,
+                usesNativePages: usesNativeTabPages,
+                reduceMotion: reduceMotion,
+                onPreview: beginOrChangeTabSwipePreview,
+                onDrag: { offset, direction in
+                    tabSwipeModel.offset = offset
+                    tabSwipeModel.direction = direction
+                },
+                onFinish: finishTabSwipePreview
+            )
         }
         .modifier(MiniPlayerAccessoryModifier(
             transitionNamespace: nowPlayingTransition,
@@ -1140,7 +1168,10 @@ public struct IOSMainWindow: View {
             }
             Tab("搜索", systemImage: "magnifyingglass", value: .search) {
                 tabStack(.search) { SearchView(query: "", tabEntryToken: searchEntryToken).id(account.sessionRevision) }
-                    .environment(\.isMainTabVisible, nativeTab == .search && !activeCoverFlow && !PlayerChromeState.shared.showNowPlaying)
+                    // During a swipe preview away from search the page
+                    // is still the one being dragged, so its keyboard
+                    // resigns only when the swipe commits.
+                    .environment(\.isMainTabVisible, (nativeTab == .search || tabSwipePreview?.from == .search) && !activeCoverFlow && !PlayerChromeState.shared.showNowPlaying)
             }
             Tab(value: .library, role: .search) {
                 tabStack(.library) { LibraryView(showLogin: $showLogin) }
@@ -1159,6 +1190,12 @@ public struct IOSMainWindow: View {
         // Native portrait tab taps switch directly without offscreen CATransition capture;
         // changes made from code (the landscape bar, Cover Flow) are mirrored back.
         .onChange(of: nativeTab) { tab in
+            if tabSwipePreview != nil {
+                // A bar tap mid-preview/settle does not hijack the
+                // swipe; the selection snaps back to the previewed tab.
+                if tab != selectedTab { nativeTab = selectedTab }
+                return
+            }
             if tab != selectedTab { selectPortraitTab(tab) }
         }
         .onChange(of: selectedTab) { tab in
@@ -1264,7 +1301,7 @@ public struct IOSMainWindow: View {
     }
 
     private func selectPortraitTab(_ tab: IOSTab) {
-        guard tab != selectedTab else { return }
+        guard tabSwipePreview == nil, tab != selectedTab else { return }
         let forward = Self.order(of: tab) > Self.order(of: selectedTab)
         var usesNativeTabs = false
         if #available(iOS 26.0, *) { usesNativeTabs = true }
@@ -1306,12 +1343,80 @@ public struct IOSMainWindow: View {
             && !PlayerChromeState.shared.showNowPlaying
     }
 
-    private func swipeTab(_ direction: Int) {
+    private var usesNativeTabPages: Bool {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) { return true }
+        #endif
+        return false
+    }
+
+    private static func resignKeyboard() {
+        UIApplication.shared.sendAction(
+            #selector(UIResponder.resignFirstResponder),
+            to: nil, from: nil, for: nil)
+    }
+
+    /// Starts (or retargets, when the drag reverses) a swipe preview
+    /// toward `direction`. Returns whether a target page exists on
+    /// that side; the edge tabs rubber-band with no preview page.
+    private func beginOrChangeTabSwipePreview(_ direction: Int) -> Bool {
         let tabs: [IOSTab] = [.home, .explore, .search]
-        guard tabSwipeEnabled,
-              let index = tabs.firstIndex(of: selectedTab),
-              tabs.indices.contains(index + direction) else { return }
-        selectPortraitTab(tabs[index + direction])
+        let from = tabSwipePreview?.from ?? selectedTab
+        guard let index = tabs.firstIndex(of: from) else { return false }
+        let target = tabs.indices.contains(index + direction)
+            ? tabs[index + direction] : nil
+        if tabSwipePreview == nil {
+            guard tabSwipeEnabled else { return false }
+            tabSwipePreview = TabSwipePreview(from: from, to: target)
+        } else {
+            tabSwipePreview?.to = target
+        }
+        if usesNativeTabPages {
+            // Show the real adjacent page under the outgoing
+            // snapshot; side effects wait for `finishTabSwipePreview`.
+            switchTabSuppressingSideEffects(to: target ?? from)
+        }
+        return target != nil
+    }
+
+    private func switchTabSuppressingSideEffects(to tab: IOSTab) {
+        var instant = Transaction()
+        instant.disablesAnimations = true
+        withTransaction(instant) {
+            leavingTab = nil
+            portraitGlideOffset = 0
+            selectedTab = tab
+            pagerTab = tab
+            nativeTab = tab
+        }
+    }
+
+    /// The swipe settled: commit applies the deferred entry side
+    /// effects exactly once; cancel restores the original tab with
+    /// its query, keyboard and pushed state untouched.
+    private func finishTabSwipePreview(commit: Bool) {
+        tabSwipeModel.offset = 0
+        tabSwipeModel.direction = 0
+        guard let preview = tabSwipePreview else { return }
+        let committedTarget = commit ? preview.to : nil
+        if let target = committedTarget, target != preview.from {
+            if !usesNativeTabPages {
+                switchTabSuppressingSideEffects(to: target)
+            }
+        } else if usesNativeTabPages {
+            switchTabSuppressingSideEffects(to: preview.from)
+        }
+        // Clear the preview a turn later: the switch above must
+        // still read as a preview switch in `onChange`, or a cancel
+        // back into search would clear its query and a commit would
+        // apply the entry side effects twice.
+        DispatchQueue.main.async {
+            tabSwipePreview = nil
+            if let target = committedTarget, target != preview.from {
+                if target == .search { searchEntryToken += 1 }
+                if preview.from == .search { Self.resignKeyboard() }
+            }
+        }
     }
 
     /// Landscape Cover Flow comes in from the side the next page does, and leaves towards
@@ -1445,18 +1550,18 @@ public struct IOSMainWindow: View {
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if isPhoneLandscape { Color.clear.frame(height: LandscapeChromeBar.height) }
             }
-            .offset(x: isShown ? portraitGlideOffset : side * width)
+            .modifier(TabSwipePageEffect(
+                model: tabSwipeModel, tab: tab, pagerTab: pagerTab,
+                leavingTab: leavingTab, width: width, side: side,
+                glideOffset: portraitGlideOffset, reduceMotion: reduceMotion))
             .transaction { transaction in
                 if !isTabOnScreen {
                     transaction.animation = nil
                     transaction.disablesAnimations = true
                 }
             }
-            // A tab passing behind the two in motion stays out of sight without group-opacity fading.
-            .opacity(isTabOnScreen ? 1 : 0)
             .animation(nil, value: isTabOnScreen)
             .allowsHitTesting(selectedTab == tab)
-            .zIndex(isShown ? 1 : 0)
     }
 
     private func binding(for tab: IOSTab) -> Binding<[Destination]> {
@@ -1469,27 +1574,100 @@ public struct IOSMainWindow: View {
     }
 }
 
-/// Blank-area horizontal swipe between the 推荐/探索/搜索 root pages.
+/// A blank-area tab swipe preview in flight (see `IOSMainWindow`).
+private struct TabSwipePreview {
+    let from: IOSTab
+    var to: IOSTab?
+}
+
+/// Drag offset for the custom (pre-iOS 26) tab pages, observed only
+/// by `TabSwipePageEffect` so a finger drag never re-evaluates the
+/// whole window.
+private final class TabSwipeDragModel: ObservableObject {
+    @Published var offset: CGFloat = 0
+    /// +1 toward the next tab, -1 toward the previous, 0 at rest.
+    @Published var direction: Int = 0
+}
+
+/// Custom tab pages following a blank-area swipe: the current page
+/// tracks the finger and gradually blurs while the adjacent page
+/// slides in beside it and sharpens; at rest this is exactly the
+/// old offset/opacity/z-index arrangement.
+private struct TabSwipePageEffect: ViewModifier {
+    @ObservedObject var model: TabSwipeDragModel
+    let tab: IOSTab
+    let pagerTab: IOSTab
+    let leavingTab: IOSTab?
+    let width: CGFloat
+    let side: CGFloat
+    let glideOffset: CGFloat
+    let reduceMotion: Bool
+
+    func body(content: Content) -> some View {
+        let tabs: [IOSTab] = [.home, .explore, .search]
+        let target = tabs.firstIndex(of: pagerTab).flatMap { index in
+            tabs.indices.contains(index + model.direction)
+                ? tabs[index + model.direction] : nil
+        }
+        let isCurrent = tab == pagerTab
+        let isTarget = model.direction != 0 && tab == target
+        let isOnScreen = isCurrent || leavingTab == tab
+        let progress = width > 0 ? min(abs(model.offset) / width, 1) : 0
+        let offset: CGFloat = model.direction == 0
+            ? (isCurrent ? glideOffset : side * width)
+            : isCurrent ? model.offset
+            : isTarget ? side * width + model.offset
+            : side * width
+        let blur: CGFloat = (reduceMotion || model.direction == 0) ? 0
+            : isCurrent ? progress * 5
+            : isTarget ? (1 - progress) * 5
+            : 0
+        content
+            .offset(x: offset)
+            .blur(radius: blur)
+            // A tab passing behind the two in motion stays out of
+            // sight without group-opacity fading.
+            .opacity(isOnScreen || isTarget ? 1 : 0)
+            .zIndex(isCurrent ? 1 : 0)
+    }
+}
+
+/// Blank-area horizontal swipe between the 推荐/探索/搜索 root pages,
+/// following the finger: the current page tracks the drag and
+/// gradually blurs while the adjacent page slides in beside it and
+/// sharpens; on release a spring (slight overshoot, release
+/// velocity carried) either lands the new page or returns the old
+/// one. Grabbing mid-settle takes over from the visual position.
 ///
-/// A passive pan recognizer on the window: it never cancels or delays touches,
-/// so scrolling, taps, long presses and context menus behave exactly as
-/// before; it only reports a swipe after the fact when every guard passes.
-/// Touches are rejected up front when they start on a horizontally scrolling
-/// shelf or panel — however little content it currently holds, so a song
-/// panel with one column, a shelf with two cards or a short row of keyword
-/// chips owns its drag exactly like a full one — a control (search field,
-/// segmented picker, tab-bar buttons), a
-/// button/link accessibility element, the screen edges (system back gesture),
-/// or the top/bottom chrome. Direction is locked once, from the first 20pt
-/// of travel, and sampled for the whole touch: a touch that starts out
-/// vertical (or diagonal) is rejected for good and can never curve into a
-/// tab swipe later, however it ends. A reported swipe must additionally
-/// travel at least 84pt, end within 24pt vertically at a 3.5:1 horizontal
-/// ratio (never peaking past 28pt vertically), and finish quickly with a
-/// clearly horizontal velocity.
+/// A passive pan recognizer on the window: it never cancels or
+/// delays touches, so scrolling, taps, long presses and context
+/// menus behave exactly as before. Touches are rejected up front
+/// when they start on anything interactive — a horizontally
+/// scrolling shelf or panel however little it holds, a control, a
+/// card/row (button/link traits, table/collection cells), the
+/// screen edges (system back gesture), or the top/bottom chrome —
+/// so every non-blank horizontal swipe on the tab pages keeps its
+/// original function. "Blank" is what remains: page background and
+/// non-interactive content. Direction locks once from the first
+/// clear travel with vertical priority (a vertical-first or
+/// sustained diagonal touch is rejected for good and can never
+/// curve into a tab swipe), but the lock needs only ~14pt at
+/// 1.8:1, so the first swipe is sensitive without misfiring.
+///
+/// On iOS 26 the adjacent page is the real native page: the
+/// selection previews it under a snapshot of the outgoing page
+/// (entry side effects deferred to commit by `IOSMainWindow`).
+/// Before iOS 26 every page stays mounted and the real pages move.
 private struct TabSwipeGestureView: UIViewRepresentable {
     var isEnabled: Bool
-    var onSwipe: (Int) -> Void
+    var usesNativePages: Bool
+    var reduceMotion: Bool
+    /// Begins/retargets the preview; returns whether a target page
+    /// exists in that direction (edge tabs rubber-band).
+    var onPreview: (Int) -> Bool
+    /// Custom pages only: drag offset + direction per frame.
+    var onDrag: (CGFloat, Int) -> Void
+    var onFinish: (Bool) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -1505,11 +1683,17 @@ private struct TabSwipeGestureView: UIViewRepresentable {
     }
 
     func updateUIView(_ view: HostView, context: Context) {
-        context.coordinator.isEnabled = isEnabled
-        context.coordinator.onSwipe = onSwipe
+        let coordinator = context.coordinator
+        coordinator.isEnabled = isEnabled
+        coordinator.usesNativePages = usesNativePages
+        coordinator.reduceMotion = reduceMotion
+        coordinator.onPreview = onPreview
+        coordinator.onDrag = onDrag
+        coordinator.onFinish = onFinish
         if let window = view.window {
-            context.coordinator.attach(to: window, container: view.superview?.superview ?? view.superview)
+            coordinator.attach(to: window, container: view.superview?.superview ?? view.superview)
         }
+        if !isEnabled { coordinator.disable() }
     }
 
     static func dismantleUIView(_ view: HostView, coordinator: Coordinator) {
@@ -1526,25 +1710,46 @@ private struct TabSwipeGestureView: UIViewRepresentable {
 
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
         var isEnabled = false
-        var onSwipe: ((Int) -> Void)?
+        var usesNativePages = false
+        var reduceMotion = false
+        var onPreview: ((Int) -> Bool)?
+        var onDrag: ((CGFloat, Int) -> Void)?
+        var onFinish: ((Bool) -> Void)?
+
         private weak var container: UIView?
         private var recognizer: UIPanGestureRecognizer?
-        private var beganAt: TimeInterval = 0
 
-        /// One-shot direction lock for the current touch. `.rejected` is
-        /// terminal: once a touch reads as vertical/diagonal scrolling it
-        /// stays rejected, even if it later swings horizontal.
+        private enum Phase { case idle, tracking, dragging, settling(commit: Bool) }
+        private var phase: Phase = .idle
         private enum AxisLock { case undecided, horizontal, rejected }
         private var axisLock: AxisLock = .rejected
-        private var isTracking = false
-        /// Sign of the locked horizontal direction (+1 right, -1 left).
-        private var lockedSign: CGFloat = 0
-        /// Furthest travel in the locked direction, for reversal checks.
-        private var furthestProgress: CGFloat = 0
-        /// Vertical excursion over the whole touch, so a scroll that wanders
-        /// down and back to a small net `dy` still counts as vertical.
+        /// Preview direction: +1 next tab, -1 previous, 0 none yet.
+        private var direction = 0
+        private var hasTarget = false
+        private var dragBaseOffset: CGFloat = 0
+        private var dragBaseTranslation = CGPoint.zero
+        private var currentOffset: CGFloat = 0
+        private var startWidth: CGFloat = 0
         private var minDy: CGFloat = 0
         private var maxDy: CGFloat = 0
+
+        // Native-page preview overlays.
+        private weak var pageContainer: UIView?
+        private var snapshot: UIView?
+        /// Set when a settle finishes: overlays stay one turn so a
+        /// cancel switch-back never flashes the previewed page, and
+        /// the next preview must recapture rather than reuse them.
+        private var overlaysStale = false
+        private var cleanupGeneration = 0
+        private var snapshotBlur: UIVisualEffectView?
+        private var adjacentBlur: UIVisualEffectView?
+
+        // Settle spring, integrated per display frame so a grab
+        // mid-settle takes over the exact visual offset/velocity.
+        private var displayLink: CADisplayLink?
+        private var settleTarget: CGFloat = 0
+        private var settleVelocity: CGFloat = 0
+        private var lastTick: CFTimeInterval = 0
 
         func attach(to window: UIWindow?, container: UIView?) {
             self.container = container
@@ -1566,64 +1771,37 @@ private struct TabSwipeGestureView: UIViewRepresentable {
         func detach() {
             if let recognizer { recognizer.view?.removeGestureRecognizer(recognizer) }
             recognizer = nil
-            resetTracking()
-        }
-
-        private func resetTracking() {
-            axisLock = .rejected
-            isTracking = false
-            lockedSign = 0
-            furthestProgress = 0
-            minDy = 0
-            maxDy = 0
-        }
-
-        /// Feeds one translation sample into the direction lock. Called on
-        /// began/changed/ended, so the whole path — not just where the
-        /// finger lifts — decides whether this was a horizontal swipe.
-        private func sample(_ translation: CGPoint) {
-            guard axisLock != .rejected else { return }
-            let dx = translation.x, dy = translation.y
-            let ax = abs(dx), ay = abs(dy)
-            minDy = min(minDy, dy)
-            maxDy = max(maxDy, dy)
-
-            if axisLock == .undecided {
-                if hypot(dx, dy) >= 20 {
-                    // The first 20pt decide, permanently: within ~18° of
-                    // horizontal (3:1) locks horizontal; anything steeper is
-                    // scrolling and is never reconsidered for this touch.
-                    if ax >= 3 * ay {
-                        axisLock = .horizontal
-                        lockedSign = dx < 0 ? -1 : 1
-                        furthestProgress = ax
-                    } else {
-                        axisLock = .rejected
-                        return
-                    }
-                } else if ay >= 12 || maxDy - minDy >= 18 {
-                    // Substantial vertical travel before any horizontal lock
-                    // (e.g. scroll down, come back, then swing sideways):
-                    // vertical-first, rejected even though the net `dy` at
-                    // lock distance might later look small.
-                    axisLock = .rejected
-                    return
-                } else {
-                    return
-                }
+            stopSettle()
+            cleanupOverlays()
+            switch phase {
+            case .dragging:
+                phase = .idle
+                DispatchQueue.main.async { [weak self] in self?.onFinish?(false) }
+            case .settling(let commit):
+                phase = .idle
+                DispatchQueue.main.async { [weak self] in self?.onFinish?(commit) }
+            default:
+                phase = .idle
             }
+        }
 
-            // Locked horizontal: keep it that way for the rest of the touch.
-            let progress = dx * lockedSign
-            furthestProgress = max(furthestProgress, progress)
-            if progress < -6                       // crossed back past the start
-                || furthestProgress - progress > 32 // reversed / zig-zagged
-                || ay > 28                          // vertical peak, not just net
-                || maxDy - minDy > 36               // vertical wander either way
-                || (ax >= 40 && ax < 2.6 * ay) {    // turned diagonal mid-swipe
+        /// Disabled mid-flight (landscape, player): a drag returns,
+        /// a committed settle lands at once — never stranded.
+        func disable() {
+            switch phase {
+            case .dragging:
+                cancelDrag()
+            case .settling(let commit):
+                finishSettle(commit: commit)
+            case .tracking:
+                phase = .idle
                 axisLock = .rejected
+            case .idle:
+                break
             }
         }
+
+        // MARK: Touch classification
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
                                shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
@@ -1641,78 +1819,383 @@ private struct TabSwipeGestureView: UIViewRepresentable {
             // top and bottom bands hold the title bar, tab bar and mini player.
             guard point.x >= 36, point.x <= bounds.width - 36,
                   point.y >= 54, point.y <= bounds.height - 150 else { return false }
+            if case .settling = phase {
+                // Grabbing the settling pages: anywhere on the page
+                // except controls/cards, which keep their touches.
+                return !isInteractive(hit, upTo: container)
+            }
+            guard case .idle = phase else { return false }
+            return !isInteractive(hit, upTo: container)
+        }
+
+        /// Anything with its own horizontal function or tap action:
+        /// controls, text inputs, cards/rows, and horizontally
+        /// scrolling shelves/panels however little they hold (a
+        /// one-column song panel or short chip row owns its drag
+        /// exactly like a full one; the nested-scroller check is
+        /// the backstop — every tab root scrolls vertically, so a
+        /// second scroll view in the chain is shelf/panel content,
+        /// never blank page area).
+        private func isInteractive(_ hit: UIView, upTo container: UIView) -> Bool {
             var view: UIView? = hit
             var scrollViews = 0
             while let current = view, current !== container {
-                if current is UIControl { return false }
+                if current is UIControl || current is UITextView
+                    || current is UITableViewCell || current is UICollectionViewCell {
+                    return true
+                }
                 if let scroll = current as? UIScrollView {
                     scrollViews += 1
-                    // A horizontally scrolling shelf/panel owns this drag,
-                    // even when its content currently fits the viewport (one
-                    // song column, a few cards, a short chip row): SwiftUI
-                    // marks its axis with alwaysBounceHorizontal, and the
-                    // content-width check alone let such touches through to
-                    // switch tabs. The nested check is the backstop for any
-                    // scroller inside the page's own vertical one — every
-                    // tab root scrolls vertically, so a second scroll view
-                    // in the chain is shelf content, never blank page area.
                     if scroll.alwaysBounceHorizontal && !scroll.alwaysBounceVertical {
-                        return false
+                        return true
                     }
                     if scroll.isScrollEnabled,
                        scroll.contentSize.width > scroll.bounds.width + 1 {
-                        return false
+                        return true
                     }
-                    if scrollViews > 1 { return false }
+                    if scrollViews > 1 { return true }
                 }
                 let traits = current.accessibilityTraits
                 if traits.contains(.button) || traits.contains(.link) || traits.contains(.adjustable) {
-                    return false
+                    return true
                 }
                 view = current.superview
             }
-            return true
+            return false
         }
 
+        // MARK: Pan handling
+
         @objc private func handlePan(_ pan: UIPanGestureRecognizer) {
+            guard let view = pan.view else { return }
+            let translation = pan.translation(in: view)
             switch pan.state {
             case .began:
-                resetTracking()
-                isTracking = true
-                axisLock = .undecided
-                beganAt = CACurrentMediaTime()
-                if let view = pan.view { sample(pan.translation(in: view)) }
+                if case .settling = phase {
+                    // Take over the settle from its visual position.
+                    stopSettle()
+                    phase = .dragging
+                    axisLock = .horizontal
+                    dragBaseOffset = currentOffset
+                    dragBaseTranslation = translation
+                    startWidth = view.bounds.width
+                } else {
+                    phase = .tracking
+                    axisLock = .undecided
+                    direction = 0
+                    hasTarget = false
+                    currentOffset = 0
+                    dragBaseOffset = 0
+                    dragBaseTranslation = .zero
+                    minDy = 0
+                    maxDy = 0
+                    startWidth = view.bounds.width
+                }
             case .changed:
-                guard isTracking else { return }
-                // Disabled mid-touch (page pushed, player opened) or a
-                // second finger landed: this touch can no longer swipe.
-                guard isEnabled, pan.numberOfTouches == 1 else {
-                    axisLock = .rejected
+                guard pan.numberOfTouches == 1 else {
+                    cancelDrag()
                     return
                 }
-                if let view = pan.view { sample(pan.translation(in: view)) }
+                if view.window?.rootViewController?.presentedViewController != nil
+                    || abs(view.bounds.width - startWidth) > 1 {
+                    cancelDrag()
+                    return
+                }
+                switch phase {
+                case .tracking:
+                    sampleLock(translation)
+                case .dragging:
+                    dragChanged(translation)
+                default:
+                    break
+                }
             case .ended:
-                guard isTracking, isEnabled, let view = pan.view else {
-                    resetTracking()
-                    return
+                switch phase {
+                case .dragging:
+                    dragEnded(translation, velocity: pan.velocity(in: view))
+                case .tracking:
+                    phase = .idle
+                    axisLock = .rejected
+                default:
+                    break
                 }
-                let translation = pan.translation(in: view)
-                let velocity = pan.velocity(in: view)
-                sample(translation)
-                let dx = translation.x, dy = translation.y
-                let locked = axisLock == .horizontal && (dx < 0) == (lockedSign < 0)
-                let duration = CACurrentMediaTime() - beganAt
-                resetTracking()
-                guard locked, duration <= 0.7,
-                      abs(dx) >= 84, abs(dy) <= 24, abs(dx) >= 3.5 * abs(dy),
-                      abs(velocity.x) >= 120, abs(velocity.x) >= 3 * abs(velocity.y),
-                      (velocity.x < 0) == (dx < 0) else { return }
-                let direction = dx < 0 ? 1 : -1
-                DispatchQueue.main.async { [weak self] in self?.onSwipe?(direction) }
             case .cancelled, .failed:
-                resetTracking()
+                switch phase {
+                case .dragging:
+                    // System interruption / second finger: settle to
+                    // the nearer page, so a grabbed committed swipe
+                    // is not cancelled by the interruption.
+                    beginSettle(commit: hasTarget && startWidth > 0
+                                    && abs(currentOffset) > startWidth * 0.5,
+                                velocity: 0)
+                case .tracking:
+                    phase = .idle
+                    axisLock = .rejected
+                default:
+                    break
+                }
             default:
                 break
+            }
+        }
+
+        /// Direction lock from the first clear travel, vertical
+        /// priority: vertical locks out earlier and shallower than
+        /// horizontal locks in, and a sustained diagonal is
+        /// rejected — a scroll can never curve into a tab swipe.
+        private func sampleLock(_ translation: CGPoint) {
+            guard axisLock == .undecided else { return }
+            let dx = translation.x, dy = translation.y
+            let ax = abs(dx), ay = abs(dy)
+            minDy = min(minDy, dy)
+            maxDy = max(maxDy, dy)
+            if (ay >= 12 && ay >= ax * 0.9) || maxDy - minDy >= 24 {
+                axisLock = .rejected
+                return
+            }
+            if ax >= 14, ax >= ay * 1.8 {
+                axisLock = .horizontal
+                phase = .dragging
+                direction = dx < 0 ? 1 : -1
+                // Report travel from just past the lock so the page
+                // does not jump by the pre-lock distance.
+                dragBaseOffset = 0
+                dragBaseTranslation = CGPoint(x: CGFloat(direction) * -6, y: dy)
+                beginPreview(direction)
+                dragChanged(translation)
+            } else if hypot(dx, dy) >= 44 {
+                axisLock = .rejected
+            }
+        }
+
+        private func dragChanged(_ translation: CGPoint) {
+            let rawDx = dragBaseOffset + (translation.x - dragBaseTranslation.x)
+            let dy = translation.y - dragBaseTranslation.y
+            // Curved clearly vertical after locking: hand the page
+            // back instead of dragging it sideways under a scroll.
+            if abs(dy) > 72, abs(dy) > abs(rawDx) * 0.9 {
+                cancelDrag()
+                return
+            }
+            let desired = rawDx < -14 ? 1 : rawDx > 14 ? -1 : direction
+            if desired != direction, desired != 0 {
+                direction = desired
+                beginPreview(direction)
+            }
+            apply(mappedOffset(rawDx))
+        }
+
+        private func dragEnded(_ translation: CGPoint, velocity: CGPoint) {
+            let rawDx = dragBaseOffset + (translation.x - dragBaseTranslation.x)
+            let dy = translation.y - dragBaseTranslation.y
+            let width = startWidth
+            let signMatches = direction > 0 ? rawDx < 0 : rawDx > 0
+            let velocityMatches = direction > 0 ? velocity.x < 0 : velocity.x > 0
+            let projected = rawDx + velocity.x * 0.22
+            let commits = hasTarget && signMatches
+                && abs(dy) <= max(64, abs(rawDx) * 0.9)
+                && (abs(projected) > width * 0.30
+                    || abs(rawDx) > width * 0.42
+                    || (velocityMatches && abs(velocity.x) > 650 && abs(rawDx) > 24))
+            beginSettle(commit: commits,
+                        velocity: hasTarget ? velocity.x : velocity.x * 0.3)
+        }
+
+        private func cancelDrag() {
+            switch phase {
+            case .dragging:
+                beginSettle(commit: hasTarget && startWidth > 0
+                                && abs(currentOffset) > startWidth * 0.5,
+                            velocity: 0)
+            case .tracking:
+                phase = .idle
+                axisLock = .rejected
+            default:
+                break
+            }
+        }
+
+        /// Rubber-band mapping: 1:1 toward a target page (soft cap
+        /// past one page), resisted at the edge tabs.
+        private func mappedOffset(_ rawDx: CGFloat) -> CGFloat {
+            let width = startWidth
+            guard width > 0 else { return 0 }
+            if hasTarget {
+                guard abs(rawDx) > width else { return rawDx }
+                let excess = abs(rawDx) - width
+                return (rawDx < 0 ? -1 : 1)
+                    * (width + 44 * (1 - exp(-excess / 90)))
+            }
+            return (rawDx < 0 ? -1 : 1) * 56 * (1 - exp(-abs(rawDx) / 70))
+        }
+
+        // MARK: Preview + applying offset
+
+        private func beginPreview(_ direction: Int) {
+            cleanupGeneration += 1
+            if usesNativePages, overlaysStale {
+                cleanupOverlays()
+            }
+            if usesNativePages, snapshot == nil {
+                captureSnapshot()
+            }
+            hasTarget = onPreview?(direction) ?? false
+            if usesNativePages {
+                if hasTarget {
+                    insertOverlays()
+                    if let pageContainer {
+                        NativeTabPush.dropFades(in: pageContainer, depth: 4)
+                        DispatchQueue.main.async {
+                            NativeTabPush.dropFades(in: pageContainer, depth: 4)
+                        }
+                    }
+                } else {
+                    removeOverlays()
+                }
+            }
+        }
+
+        private func apply(_ offset: CGFloat) {
+            currentOffset = offset
+            let width = startWidth
+            guard width > 0 else { return }
+            let progress = min(abs(offset) / width, 1)
+            if usesNativePages {
+                if hasTarget, let snapshot {
+                    pageContainer?.transform = CGAffineTransform(
+                        translationX: offset + CGFloat(direction) * width, y: 0)
+                    snapshot.transform = CGAffineTransform(translationX: offset, y: 0)
+                    adjacentBlur?.transform = CGAffineTransform(
+                        translationX: offset + CGFloat(direction) * width, y: 0)
+                    adjacentBlur?.alpha = reduceMotion ? 0 : (1 - progress) * 0.8
+                    snapshotBlur?.transform = CGAffineTransform(translationX: offset, y: 0)
+                    snapshotBlur?.alpha = reduceMotion ? 0 : progress * 0.8
+                } else {
+                    pageContainer?.transform = CGAffineTransform(translationX: offset, y: 0)
+                }
+            } else {
+                onDrag?(offset, direction)
+            }
+        }
+
+        private func captureSnapshot() {
+            guard let (_, pageContainer) = NativeTabPush.pages(),
+                  let host = pageContainer.superview else { return }
+            self.pageContainer = pageContainer
+            if host.backgroundColor == nil {
+                host.backgroundColor = .systemBackground
+            }
+            // Capture at rest: an edge rubber-band transform must not
+            // bake into the outgoing page's picture.
+            pageContainer.transform = .identity
+            snapshot = pageContainer.snapshotView(afterScreenUpdates: false)
+            snapshot?.frame = pageContainer.frame
+            snapshot?.isUserInteractionEnabled = false
+            let blurStyle = UIBlurEffect(style: .systemUltraThinMaterial)
+            snapshotBlur = UIVisualEffectView(effect: blurStyle)
+            adjacentBlur = UIVisualEffectView(effect: blurStyle)
+            for blur in [snapshotBlur, adjacentBlur] {
+                blur?.frame = pageContainer.frame
+                blur?.isUserInteractionEnabled = false
+                blur?.alpha = 0
+            }
+        }
+
+        private func insertOverlays() {
+            guard let pageContainer, let host = pageContainer.superview,
+                  let snapshot else { return }
+            if adjacentBlur?.superview == nil, let adjacentBlur {
+                host.insertSubview(adjacentBlur, aboveSubview: pageContainer)
+            }
+            if snapshot.superview == nil {
+                host.insertSubview(snapshot, aboveSubview: adjacentBlur ?? pageContainer)
+            }
+            if snapshotBlur?.superview == nil, let snapshotBlur {
+                host.insertSubview(snapshotBlur, aboveSubview: snapshot)
+            }
+        }
+
+        private func removeOverlays() {
+            snapshot?.removeFromSuperview()
+            snapshotBlur?.removeFromSuperview()
+            adjacentBlur?.removeFromSuperview()
+            snapshot = nil
+            snapshotBlur = nil
+            adjacentBlur = nil
+            pageContainer?.transform = .identity
+        }
+
+        private func cleanupOverlays() {
+            removeOverlays()
+            pageContainer = nil
+            overlaysStale = false
+        }
+
+        // MARK: Settle spring
+
+        private func beginSettle(commit: Bool, velocity: CGFloat) {
+            phase = .settling(commit: commit)
+            settleTarget = commit ? -CGFloat(direction) * startWidth : 0
+            settleVelocity = min(max(velocity, -2400), 2400)
+            if abs(currentOffset - settleTarget) < 0.6, abs(settleVelocity) < 14 {
+                finishSettle(commit: commit)
+                return
+            }
+            stopSettle()
+            lastTick = CACurrentMediaTime()
+            let link = CADisplayLink(target: self, selector: #selector(settleTick))
+            link.add(to: .main, forMode: .common)
+            displayLink = link
+        }
+
+        private func stopSettle() {
+            displayLink?.invalidate()
+            displayLink = nil
+        }
+
+        @objc private func settleTick() {
+            guard case .settling(let commit) = phase else {
+                stopSettle()
+                return
+            }
+            let now = CACurrentMediaTime()
+            let dt = min(max(now - lastTick, 0.001), 0.05)
+            lastTick = now
+            // Response ~0.38, damping 0.82: one slight overshoot,
+            // release velocity carried, no bounce train.
+            let stiffness: CGFloat = 273
+            let damping: CGFloat = reduceMotion ? 33 : 27
+            let acceleration = -stiffness * (currentOffset - settleTarget)
+                - damping * settleVelocity
+            settleVelocity += acceleration * CGFloat(dt)
+            let next = currentOffset + settleVelocity * CGFloat(dt)
+            apply(next)
+            if abs(next - settleTarget) < 0.6, abs(settleVelocity) < 14 {
+                finishSettle(commit: commit)
+            }
+        }
+
+        private func finishSettle(commit: Bool) {
+            stopSettle()
+            phase = .idle
+            axisLock = .rejected
+            direction = 0
+            hasTarget = false
+            currentOffset = 0
+            // Keep the outgoing snapshot covering for one turn: on
+            // cancel the selection switches back underneath it, so
+            // the previewed page never flashes full-screen.
+            overlaysStale = usesNativePages && snapshot != nil
+            cleanupGeneration += 1
+            let generation = cleanupGeneration
+            onFinish?(commit)
+            if overlaysStale {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, generation == self.cleanupGeneration else { return }
+                    self.cleanupOverlays()
+                }
+            } else {
+                cleanupOverlays()
             }
         }
     }
@@ -1860,7 +2343,7 @@ enum NativeTabPush {
     }
 
     /// Removes cross-fades only: opacity animations and transitions, not the page's own motion.
-    fileprivate static func dropFades(in view: UIView, depth: Int) {
+    static func dropFades(in view: UIView, depth: Int) {
         let layer = view.layer
         for key in layer.animationKeys() ?? [] where !key.hasPrefix("coda.") {
             guard let animation = layer.animation(forKey: key) else { continue }
@@ -1878,7 +2361,7 @@ enum NativeTabPush {
     /// to be drawn, which is what the push animates.
     private static func pageContainer() -> UIView? { pages()?.container }
 
-    private static func pages() -> (controller: UITabBarController, container: UIView)? {
+    static func pages() -> (controller: UITabBarController, container: UIView)? {
         let windows = UIApplication.shared.connectedScenes
             .compactMap { $0 as? UIWindowScene }
             .flatMap(\.windows)

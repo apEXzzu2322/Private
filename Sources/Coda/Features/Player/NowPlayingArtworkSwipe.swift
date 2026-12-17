@@ -35,6 +35,9 @@ struct NowPlayingArtworkSwipe<Content: View>: View {
     /// When set, the offset and snapshots live here so sibling views
     /// (portrait overlay cover, background tint, title) can follow.
     var offsetModel: ArtworkSwipeOffsetModel? = nil
+    /// Visual scale of the resting card (paused shrink). The gesture
+    /// surface matches the card the user sees, not the layout frame.
+    var surfaceScale: CGFloat = 1
     @ViewBuilder let content: () -> Content
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -54,9 +57,15 @@ struct NowPlayingArtworkSwipe<Content: View>: View {
     var body: some View {
         content()
             .overlay {
-                ArtworkSwipeGestureSurface(
-                    isEnabled: true,
-                    onTap: onOpen,
+                // The surface follows the card partway as it is pulled
+                // or settles, so a displaced card can still be grabbed
+                // where it is seen; clamped so part of it always stays
+                // inside the layout frame's hit area.
+                ArtworkSwipeGestureLayer(
+                    model: model,
+                    cardWidth: cardWidth,
+                    surfaceScale: surfaceScale,
+                    onTap: handleTap,
                     onBegan: dragBegan,
                     onChanged: dragChanged,
                     onEnded: dragEnded,
@@ -82,11 +91,35 @@ struct NowPlayingArtworkSwipe<Content: View>: View {
     private func resetSwipeState() {
         settleGeneration += 1
         isSettling = false
-        model.frozen = nil
-        model.tintHold = nil
+        dragBaseOffset = 0
         var jump = Transaction()
         jump.disablesAnimations = true
-        withTransaction(jump) { publish(0) }
+        withTransaction(jump) {
+            offset = 0
+            model.resetTransient()
+        }
+    }
+
+    /// A tap while a committed skip is still settling must not close
+    /// the player or cancel the skip: it lands the incoming card at
+    /// once. A tap during a spring-back likewise just settles it.
+    private func handleTap() {
+        if let frozen = model.frozen {
+            settleGeneration += 1
+            finishCommit(direction: frozen.direction, generation: settleGeneration)
+            isSettling = false
+            return
+        }
+        if isSettling {
+            settleGeneration += 1
+            isSettling = false
+            var jump = Transaction()
+            jump.disablesAnimations = true
+            withTransaction(jump) { publish(0) }
+            model.presentationOffset = 0
+            return
+        }
+        onOpen?()
     }
 
     /// Whether a preview card exists toward `direction` (-1 next,
@@ -103,7 +136,13 @@ struct NowPlayingArtworkSwipe<Content: View>: View {
         let blocked = (dx > 0 && (!canGoPrevious || !hasPreview(direction: 1)))
             || (dx < 0 && (!canGoNext || !hasPreview(direction: -1)))
         if blocked {
-            return dx * 0.32
+            // No preview card (FM refill, Qishui continuation, queue
+            // end): a soft rubber band that still travels visibly
+            // with the finger — a near-frozen card read as "cannot
+            // swipe" on the last Qishui track — capped well short of
+            // a page so it never pages into empty space.
+            let cap = pageWidth * 0.42
+            return (dx < 0 ? -1 : 1) * cap * (1 - exp(-abs(dx) / (pageWidth * 0.55)))
         }
         let limit = pageWidth
         guard abs(dx) > limit else { return dx }
@@ -115,17 +154,20 @@ struct NowPlayingArtworkSwipe<Content: View>: View {
         // Take over any in-flight snap/spring from where the card is
         // visually, not from the animation's destination value.
         settleGeneration += 1
+        // Only a running settle has a presentation offset worth
+        // taking over; at rest it must equal the model offset, and
+        // trusting a stale mirror after the cards layer unmounted
+        // (lyrics page, rotation) would jump the card on grab.
+        let presentation = isSettling ? model.presentationOffset : model.offset
         isSettling = false
-        let presentation = model.presentationOffset
         if let frozen = model.frozen {
             // A commit already changed the track; rebase so the new
             // current card sits exactly where the incoming frozen
             // card was, then keep dragging from there. Dragging back
-            // now heads for the song just left, as it should.
-            if let incoming = frozen.direction < 0 ? frozen.next : frozen.previous,
-               let image = incoming.image {
-                model.heldImage = (incoming.trackID, image)
-            }
+            // now heads for the song just left, as it should. Rotate
+            // the trio first so the reverse preview/tint/title are
+            // the song just left, not the stale neighbours.
+            model.rotateAfterCommit(frozen)
             model.frozen = nil
             model.tintHold = nil
             dragBaseOffset = presentation - frozen.direction * pageWidth
@@ -142,6 +184,22 @@ struct NowPlayingArtworkSwipe<Content: View>: View {
     }
 
     private func dragCancelled() {
+        // Cancellation (second finger, system interruption) after a
+        // commit was grabbed mid-settle must never spring the frozen
+        // trio back over the song already playing: land the commit.
+        if let frozen = model.frozen {
+            settleGeneration += 1
+            let generation = settleGeneration
+            isSettling = true
+            let target = frozen.direction * pageWidth
+            withAnimation(snapAnimation(velocity: 0, target: target)) {
+                publish(target)
+            }
+            scheduleSettleEnd(generation: generation, after: 0.55) {
+                finishCommit(direction: frozen.direction, generation: generation)
+            }
+            return
+        }
         springBack(velocity: 0)
     }
 
@@ -160,6 +218,7 @@ struct NowPlayingArtworkSwipe<Content: View>: View {
     private func springBack(velocity vx: CGFloat) {
         settleGeneration += 1
         let generation = settleGeneration
+        isSettling = true
         withAnimation(snapAnimation(velocity: vx, target: 0)) {
             publish(0)
         }
@@ -173,8 +232,9 @@ struct NowPlayingArtworkSwipe<Content: View>: View {
             isSettling = false
             if let onFinish {
                 onFinish()
-            } else if offset != 0 {
-                publish(0)
+            } else {
+                if offset != 0 { publish(0) }
+                model.presentationOffset = 0
             }
         }
     }
@@ -210,6 +270,7 @@ struct NowPlayingArtworkSwipe<Content: View>: View {
             var jump = Transaction()
             jump.disablesAnimations = true
             withTransaction(jump) { publish(0) }
+            model.presentationOffset = 0
             return
         }
         isSettling = true
@@ -232,6 +293,9 @@ struct NowPlayingArtworkSwipe<Content: View>: View {
 
     private func finishCommit(direction: CGFloat, generation: Int) {
         let incoming = direction < 0 ? model.frozen?.next : model.frozen?.previous
+        if let frozen = model.frozen {
+            model.rotateAfterCommit(frozen)
+        }
         if let incoming, let image = incoming.image {
             model.heldImage = (incoming.trackID, image)
         }
@@ -241,6 +305,7 @@ struct NowPlayingArtworkSwipe<Content: View>: View {
             publish(0)
             model.frozen = nil
         }
+        model.presentationOffset = 0
         // The tint is already at the new song's colors; fade it out
         // over the fluid background's own crossfade, no step.
         if let colors = incoming?.colors {
@@ -348,6 +413,12 @@ struct ArtworkSwipeSnapshotCard: View {
             .frame(width: cardSize, height: cardSize)
             .clipped()
             .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            // Same hairline glass edge as the current card, so the
+            // trio reads as one floating set at every progress.
+            .overlay {
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(.white.opacity(0.14), lineWidth: 0.5)
+            }
             .shadow(color: .black.opacity(shadowOpacity), radius: shadowRadius, y: shadowY)
     }
 }
@@ -407,12 +478,16 @@ struct ArtworkSwipeCardsLayer<Current: View>: View {
 /// background, below the motion cover.
 struct ArtworkSwipeTintLayer: View {
     @ObservedObject var model: ArtworkSwipeOffsetModel
-    let currentColors: ArtworkColors
+    /// Nil while the current song's palette is not extracted yet:
+    /// the tint then fades straight to the heading colors instead
+    /// of borrowing the previous song's palette.
+    let currentColors: ArtworkColors?
 
     var body: some View {
         ArtworkSwipeTint(offset: model.offset,
                          pageWidth: model.pageWidth,
-                         from: model.frozen?.current?.colors ?? currentColors,
+                         from: model.frozen?.current?.colors ?? currentColors
+                             ?? model.headingSnapshot?.colors ?? .fallback,
                          to: model.headingSnapshot?.colors,
                          hold: model.tintHold)
             .allowsHitTesting(false)
@@ -498,10 +573,88 @@ struct ArtworkSwipeMotionLayer<Content: View>: View {
     }
 }
 
+/// Observing wrapper: the gesture surface tracks the card's offset
+/// (clamped) and matches its resting visual scale.
+private struct ArtworkSwipeGestureLayer: View {
+    @ObservedObject var model: ArtworkSwipeOffsetModel
+    let cardWidth: CGFloat
+    let surfaceScale: CGFloat
+    var onTap: () -> Void
+    var onBegan: () -> Void
+    var onChanged: (CGFloat) -> Void
+    var onEnded: (CGFloat, CGFloat, CGFloat) -> Void
+    var onCancelled: () -> Void
+
+    var body: some View {
+        ArtworkSwipeGestureSurface(
+            onTap: onTap, onBegan: onBegan, onChanged: onChanged,
+            onEnded: onEnded, onCancelled: onCancelled
+        )
+        .frame(width: cardWidth * surfaceScale,
+               height: cardWidth * surfaceScale)
+        .offset(x: min(max(model.offset, -cardWidth * 0.5), cardWidth * 0.5))
+    }
+}
+
+/// A pan that stays `.possible` until the drag's axis is clear, so a
+/// diagonal start is not judged dead at the first sample (the old
+/// `gestureRecognizerShouldBegin` gate failed the whole touch), and
+/// a vertical drag still reaches the sheet's swipe-to-dismiss
+/// because this recognizer never begins for it. Vertical wins ties:
+/// it locks out earlier and at a shallower ratio than horizontal
+/// locks in. A sustained diagonal fails after 44pt either way.
+private final class ArtworkHorizontalPan: UIPanGestureRecognizer {
+    private var startPoint: CGPoint?
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesBegan(touches, with: event)
+        if numberOfTouches == 1 {
+            startPoint = touches.first?.location(in: nil)
+        }
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+        guard state == .possible else {
+            super.touchesMoved(touches, with: event)
+            return
+        }
+        guard numberOfTouches == 1, let startPoint,
+              let point = touches.first?.location(in: nil) else {
+            state = .failed
+            return
+        }
+        let dx = point.x - startPoint.x
+        let dy = point.y - startPoint.y
+        let ax = abs(dx), ay = abs(dy)
+        if ax >= 10, ax >= ay * 1.4 {
+            // No super call on this sample: `.began` must be
+            // delivered before any `.changed`.
+            state = .began
+        } else if (ay >= 10 && ay >= ax * 1.15) || hypot(dx, dy) >= 44 {
+            state = .failed
+        }
+        // Otherwise stay possible: more travel will decide.
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        startPoint = nil
+        super.touchesEnded(touches, with: event)
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+        startPoint = nil
+        super.touchesCancelled(touches, with: event)
+    }
+
+    override func reset() {
+        startPoint = nil
+        super.reset()
+    }
+}
+
 /// Tap and horizontal pan recognizers over the artwork card.
 private struct ArtworkSwipeGestureSurface: UIViewRepresentable {
-    var isEnabled: Bool
-    var onTap: (() -> Void)?
+    var onTap: () -> Void
     var onBegan: () -> Void
     var onChanged: (CGFloat) -> Void
     var onEnded: (CGFloat, CGFloat, CGFloat) -> Void
@@ -514,11 +667,16 @@ private struct ArtworkSwipeGestureSurface: UIViewRepresentable {
         view.backgroundColor = .clear
         view.isAccessibilityElement = false
         view.accessibilityElementsHidden = true
-        let pan = UIPanGestureRecognizer(target: context.coordinator,
-                                         action: #selector(Coordinator.handlePan(_:)))
+        let pan = ArtworkHorizontalPan(target: context.coordinator,
+                                       action: #selector(Coordinator.handlePan(_:)))
         pan.delegate = context.coordinator
+        // Single finger only: a second touch must not shift the
+        // centroid mid-drag or cancel a committed skip's settle.
+        pan.minimumNumberOfTouches = 1
+        pan.maximumNumberOfTouches = 1
         let tap = UITapGestureRecognizer(target: context.coordinator,
                                          action: #selector(Coordinator.handleTap(_:)))
+        tap.numberOfTouchesRequired = 1
         tap.require(toFail: pan)
         view.addGestureRecognizer(pan)
         view.addGestureRecognizer(tap)
@@ -531,15 +689,16 @@ private struct ArtworkSwipeGestureSurface: UIViewRepresentable {
 
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
         var parent: ArtworkSwipeGestureSurface
-        /// Axis lock for the current touch: once horizontal wins, vertical
-        /// drift neither moves the card nor hands the touch to the sheet.
+        /// Translation at lock-in: reported travel starts at zero so
+        /// the card does not jump by the pre-lock distance.
+        private var baseTranslation: CGPoint = .zero
         private var lockedHorizontal = false
 
         init(parent: ArtworkSwipeGestureSurface) { self.parent = parent }
 
         @objc func handleTap(_ gesture: UITapGestureRecognizer) {
-            guard gesture.state == .ended, parent.isEnabled else { return }
-            parent.onTap?()
+            guard gesture.state == .ended else { return }
+            parent.onTap()
         }
 
         @objc func handlePan(_ gesture: UIPanGestureRecognizer) {
@@ -548,35 +707,27 @@ private struct ArtworkSwipeGestureSurface: UIViewRepresentable {
             switch gesture.state {
             case .began:
                 lockedHorizontal = true
+                baseTranslation = translation
                 parent.onBegan()
             case .changed:
                 guard lockedHorizontal else { return }
-                parent.onChanged(translation.x)
+                parent.onChanged(translation.x - baseTranslation.x)
             case .ended:
                 let wasLocked = lockedHorizontal
                 lockedHorizontal = false
                 guard wasLocked else { return }
-                parent.onEnded(translation.x, translation.y, gesture.velocity(in: nil).x)
+                parent.onEnded(translation.x - baseTranslation.x,
+                               translation.y - baseTranslation.y,
+                               gesture.velocity(in: nil).x)
             case .cancelled, .failed:
+                let wasLocked = lockedHorizontal
                 lockedHorizontal = false
-                parent.onCancelled()
+                // A pan that never locked horizontal (vertical drag
+                // handed to the sheet) must not spring the card.
+                if wasLocked { parent.onCancelled() }
             default:
                 break
             }
-        }
-
-        func gestureRecognizerShouldBegin(_ gesture: UIPanGestureRecognizer) -> Bool {
-            guard let pan = gesture as? UIPanGestureRecognizer else { return true }
-            guard parent.isEnabled else { return false }
-            // Clearly horizontal only: a mostly-vertical drag must stay with
-            // the sheet's swipe-to-dismiss, and a diagonal one must not
-            // half-commit to either. Slow drags still qualify once their
-            // direction is unambiguous.
-            let velocity = pan.velocity(in: nil)
-            let translation = pan.translation(in: nil)
-            let horizontal = max(abs(velocity.x), abs(translation.x) * 8)
-            let vertical = max(abs(velocity.y), abs(translation.y) * 8)
-            return horizontal > vertical * 1.4 && horizontal > 24
         }
 
         func gestureRecognizer(

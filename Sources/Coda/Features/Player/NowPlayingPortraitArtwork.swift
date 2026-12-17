@@ -33,6 +33,13 @@ struct NowPlayingPortraitArtwork: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .clipped()
             .clipShape(RoundedRectangle(cornerRadius: isArtworkPage ? 12 : 5, style: .continuous))
+            // Hairline glass edge, matching the swipe neighbour cards.
+            .overlay {
+                if isArtworkPage {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(.white.opacity(0.14), lineWidth: 0.5)
+                }
+            }
         .scaleEffect(bounceScale)
         .shadow(color: .black.opacity(shadowOpacity), radius: shadowRadius, y: shadowOffset)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.3), value: isPlaying)

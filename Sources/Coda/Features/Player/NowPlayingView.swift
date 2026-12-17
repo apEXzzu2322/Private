@@ -252,7 +252,14 @@ struct NowPlayingView: View {
             .overlay {
                 // Swipe-progress tint: background colors travel to the
                 // heading song with the finger, under the motion cover.
-                ArtworkSwipeTintLayer(model: artworkSwipeOffset, currentColors: colors)
+                // Only the current song's own extracted palette may
+                // seed the swipe tint; `colors` deliberately keeps
+                // the outgoing song's until extraction lands, which
+                // would tint a swipe with the previous song.
+                ArtworkSwipeTintLayer(
+                    model: artworkSwipeOffset,
+                    currentColors: artworkSwipeOffset.current?.trackID == player.currentTrack?.id
+                        ? artworkSwipeOffset.current?.colors : nil)
                 if let cover = motionCover.cover, usesPortraitLayout(size: size) {
                     // Mounted but paused behind the lyrics, so returning to the
                     // artwork shows a frame at once. A cover swipe fades it
@@ -359,7 +366,10 @@ struct NowPlayingView: View {
         if player.activeQueue.indices.contains(player.currentIndex + 1) {
             return player.activeQueue[player.currentIndex + 1]
         }
-        if player.repeatMode == .all, player.activeQueue.count > 1 {
+        // A Qishui feed never wraps to the queue head: at its last
+        // loaded track `next()` continues the feed instead.
+        if player.repeatMode == .all, player.activeQueue.count > 1,
+           player.source.qishuiFeed == nil {
             return player.activeQueue.first
         }
         return nil
@@ -826,8 +836,11 @@ struct NowPlayingView: View {
         } else {
             // Tap closes, horizontal swipe skips; the visible cover lives in
             // the shared overlay and follows via `artworkSwipeOffset`.
+            // Paused, the overlay card shrinks to 0.74 — the gesture
+            // surface and page width match the card actually seen.
+            let effectiveSize = player.isPlaying ? size : size * 0.74
             NowPlayingArtworkSwipe(
-                cardWidth: size,
+                cardWidth: effectiveSize,
                 canGoPrevious: canSwipeToPrevious,
                 canGoNext: canSwipeToNext,
                 onOpen: { close() },
@@ -836,7 +849,7 @@ struct NowPlayingView: View {
                 offsetModel: artworkSwipeOffset
             ) {
                 Color.clear
-                    .frame(width: size, height: size)
+                    .frame(width: effectiveSize, height: effectiveSize)
                     .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
             .accessibilityLabel("收起正在播放")
@@ -1451,9 +1464,13 @@ struct NowPlayingView: View {
     }
 
     private var canSwipeToNext: Bool {
+        // The last loaded Qishui track still swipes: `next()`
+        // continues the feed even though no preview card exists.
         player.isFMMode || !player.playNextList.isEmpty
             || player.activeQueue.indices.contains(player.currentIndex + 1)
-            || (player.repeatMode == .all && !player.activeQueue.isEmpty)
+            || player.source.qishuiFeed?.hasMore == true
+            || (player.repeatMode == .all && !player.activeQueue.isEmpty
+                && player.source.qishuiFeed == nil)
     }
 
     /// Landscape artwork: swipe left/right to skip, tap to minimize now playing.
@@ -1465,7 +1482,8 @@ struct NowPlayingView: View {
             onOpen: { close() },
             onPrevious: { player.previous() },
             onNext: { player.next() },
-            offsetModel: artworkSwipeOffset
+            offsetModel: artworkSwipeOffset,
+            surfaceScale: player.isPlaying ? 1 : 0.95
         ) {
             ArtworkSwipeCardsLayer(
                 model: artworkSwipeOffset,
@@ -1871,8 +1889,11 @@ private struct SwipeMetadataFade<Base: View>: View, Animatable {
     var body: some View {
         let progress = pageWidth > 0 ? min(abs(offset) / pageWidth, 1) : 0
         ZStack(alignment: Alignment(horizontal: alignment, vertical: .center)) {
+            // Without a heading snapshot (FM/Qishui continuation)
+            // there is nothing to crossfade to: dim slightly with
+            // the rubber band instead of fading the title away.
             base()
-                .opacity(Double(1 - progress))
+                .opacity(Double(heading == nil ? 1 - progress * 0.35 : 1 - progress))
             if let heading, progress > 0 {
                 VStack(alignment: alignment, spacing: lineSpacing) {
                     Text(heading.title)

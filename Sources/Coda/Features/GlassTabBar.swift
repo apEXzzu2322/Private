@@ -253,8 +253,11 @@ struct IOSMiniPlayerBar: View {
     var ink: Color? = nil
 
     var body: some View {
+        // No bar-wide expand gesture: it fired together with the
+        // capsule controls (play/pause, transport) and, inline,
+        // duplicated the carousel's own swipe-up. The summary area
+        // owns the expand drag; inline the carousel pan does.
         playerBarSurface
-            .simultaneousGesture(verticalExpandGesture)
     }
 
     @ViewBuilder
@@ -281,6 +284,7 @@ struct IOSMiniPlayerBar: View {
                 next: presentation.isInline ? nextTrackSnapshot : nil,
                 isInline: presentation.isInline,
                 isFMMode: player.isFMMode,
+                hasContinuation: player.source.qishuiFeed?.hasMore == true,
                 hasCurrentTrack: player.hasCurrentTrack,
                 artworkSize: artworkSize,
                 accessibilityLabel: nowPlayingAccessibilityLabel,
@@ -289,6 +293,11 @@ struct IOSMiniPlayerBar: View {
                 onPrevious: player.previous,
                 onSwipeUp: showNowPlaying
             )
+            // Expand drag only from the summary area, never from the
+            // transport/play controls beside it. Inline, the UIKit
+            // carousel pan already owns swipe-up (single trigger).
+            .simultaneousGesture(verticalExpandGesture,
+                                 including: presentation.isInline ? .none : .all)
 
             if !presentation.isInline {
                 PlayerTransportButton(icon: "backward.fill", label: "上一首", size: controlIconSize,
@@ -344,7 +353,9 @@ struct IOSMiniPlayerBar: View {
         if player.isFMMode, let firstFM = player.fmUpcoming.first {
             return MiniPlayerTrackSnapshot(track: firstFM)
         }
-        if player.repeatMode == .all, let first = player.activeQueue.first {
+        // A Qishui feed never wraps to the queue head.
+        if player.repeatMode == .all, player.source.qishuiFeed == nil,
+           let first = player.activeQueue.first {
             return MiniPlayerTrackSnapshot(track: first)
         }
         return nil
@@ -435,6 +446,9 @@ private struct MiniPlayerSwipeCarousel: View {
     let next: MiniPlayerTrackSnapshot?
     let isInline: Bool
     let isFMMode: Bool
+    /// Qishui feed continuation: no preview card, but a committed
+    /// swipe still advances (like FM refill).
+    var hasContinuation: Bool = false
     let hasCurrentTrack: Bool
     let artworkSize: CGFloat
     let accessibilityLabel: String
@@ -451,6 +465,7 @@ private struct MiniPlayerSwipeCarousel: View {
                 previous: previous,
                 next: next,
                 isFMMode: isFMMode,
+                hasContinuation: hasContinuation,
                 hasCurrentTrack: hasCurrentTrack,
                 artworkSize: artworkSize,
                 onTap: onTap,
@@ -487,11 +502,64 @@ private struct MiniPlayerSwipeCarousel: View {
 }
 
 #if os(iOS)
+/// A pan that stays `.possible` until the drag's axis is clear, so a
+/// diagonal start is not judged dead at the first sample (the old
+/// `gestureRecognizerShouldBegin` gate failed the whole touch even
+/// when it later turned clearly horizontal or upward). Horizontal
+/// (skip) and upward (expand) lock in; downward or a sustained
+/// diagonal fails, leaving the touch to whatever else owns it.
+private final class MiniPlayerDirectionalPan: UIPanGestureRecognizer {
+    private var startPoint: CGPoint?
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesBegan(touches, with: event)
+        if numberOfTouches == 1 {
+            startPoint = touches.first?.location(in: nil)
+        }
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+        guard state == .possible else {
+            super.touchesMoved(touches, with: event)
+            return
+        }
+        guard numberOfTouches == 1, let startPoint,
+              let point = touches.first?.location(in: nil) else {
+            state = .failed
+            return
+        }
+        let dx = point.x - startPoint.x
+        let dy = point.y - startPoint.y
+        let ax = abs(dx), ay = abs(dy)
+        if (ax >= 10 && ax >= ay * 1.4) || (dy <= -10 && ay >= ax * 1.4) {
+            state = .began
+        } else if (dy >= 10 && ay >= ax * 1.15) || hypot(dx, dy) >= 44 {
+            state = .failed
+        }
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        startPoint = nil
+        super.touchesEnded(touches, with: event)
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+        startPoint = nil
+        super.touchesCancelled(touches, with: event)
+    }
+
+    override func reset() {
+        startPoint = nil
+        super.reset()
+    }
+}
+
 private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
     let current: MiniPlayerTrackSnapshot
     let previous: MiniPlayerTrackSnapshot?
     let next: MiniPlayerTrackSnapshot?
     let isFMMode: Bool
+    var hasContinuation: Bool = false
     let hasCurrentTrack: Bool
     let artworkSize: CGFloat
     let onTap: () -> Void
@@ -509,6 +577,7 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
         view.onPrevious = onPrevious
         view.onSwipeUp = onSwipeUp
         view.isFMMode = isFMMode
+        view.hasContinuation = hasContinuation
         view.hasCurrentTrack = hasCurrentTrack
         view.update(current: current, previous: previous, next: next, artworkSize: artworkSize)
     }
@@ -519,6 +588,7 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
         var onPrevious: (() -> Void)?
         var onSwipeUp: (() -> Void)?
         var isFMMode = false
+        var hasContinuation = false
         var hasCurrentTrack = false
 
         private let trackStrip = UIView()
@@ -533,6 +603,18 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
         private var previousSnapshot: MiniPlayerTrackSnapshot?
         private var nextSnapshot: MiniPlayerTrackSnapshot?
         private var isCommitting = false
+        /// A committed skip fires at once (audio follows the gesture);
+        /// SwiftUI updates arriving while the strip settles are held
+        /// here and reconciled on landing, so the incoming slot is
+        /// never repainted mid-flight and a second touch grabbing
+        /// the strip cannot cancel the skip already committed.
+        private var pendingUpdate: (current: MiniPlayerTrackSnapshot,
+                                    previous: MiniPlayerTrackSnapshot?,
+                                    next: MiniPlayerTrackSnapshot?,
+                                    artworkSize: CGFloat)?
+        private var committedNext: Bool?
+        private var committedIncoming: MiniPlayerTrackSnapshot?
+        private var committedOutgoing: MiniPlayerTrackSnapshot?
         /// Bumped whenever a strip animation is interrupted or replaced, so a
         /// stale completion can neither reset state nor fire a second skip.
         private var stripAnimationGeneration = 0
@@ -558,12 +640,17 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
             trackStrip.addSubview(currentSlot)
             trackStrip.addSubview(nextSlot)
 
-            let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
+            let pan = MiniPlayerDirectionalPan(target: self, action: #selector(handlePan(_:)))
             pan.delegate = self
             pan.cancelsTouchesInView = false
+            // Single finger only: a second touch must not shift the
+            // centroid or cancel a committed skip.
+            pan.minimumNumberOfTouches = 1
+            pan.maximumNumberOfTouches = 1
             addGestureRecognizer(pan)
 
             let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap))
+            tap.numberOfTouchesRequired = 1
             tap.require(toFail: pan)
             addGestureRecognizer(tap)
         }
@@ -582,12 +669,15 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
             if abs(bounds.width - lastLayoutWidth) > 0.5 {
                 lastLayoutWidth = bounds.width
                 if isStripAnimating || trackStrip.transform != .identity {
-                    stripAnimationGeneration += 1
-                    isStripAnimating = false
-                    isCommitting = false
                     dragAxis = nil
-                    trackStrip.layer.removeAllAnimations()
-                    trackStrip.transform = .identity
+                    if isCommitting {
+                        settleCommitInstantly()
+                    } else {
+                        stripAnimationGeneration += 1
+                        isStripAnimating = false
+                        trackStrip.layer.removeAllAnimations()
+                        trackStrip.transform = .identity
+                    }
                 }
             }
             let w = bounds.width
@@ -606,6 +696,10 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
             next: MiniPlayerTrackSnapshot?,
             artworkSize: CGFloat
         ) {
+            if isCommitting {
+                pendingUpdate = (current, previous, next, artworkSize)
+                return
+            }
             hasPrev = previous != nil
             hasNext = next != nil
             currentSlotArtworkSize = artworkSize
@@ -627,23 +721,70 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
         }
 
         @objc private func handleTap() {
-            guard !isCommitting else { return }
+            // A tap mid-commit lands the incoming slot; it neither
+            // expands the player nor cancels the committed skip.
+            if isCommitting {
+                settleCommitInstantly()
+                return
+            }
             onTap?()
         }
 
-        override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-            guard let pan = gestureRecognizer as? UIPanGestureRecognizer else { return true }
-            // Begin only for a clearly dominant axis (horizontal skip or
-            // upward expand). A diagonal drag begins neither, so it can
-            // never half-trigger a skip or an expand.
-            let v = pan.velocity(in: self)
-            let t = pan.translation(in: self)
-            let horizontal = max(abs(v.x), abs(t.x) * 8)
-            let vertical = max(abs(v.y), abs(t.y) * 8)
-            guard max(horizontal, vertical) > 24 else { return false }
-            if horizontal > vertical * 1.4 { return true }
-            return vertical > horizontal * 1.4 && v.y < 0
+        /// Rotates the slots around the committed incoming track and
+        /// reconciles any held SwiftUI update. The skip itself has
+        /// already fired; this only settles the visuals.
+        private func landCommit() {
+            let incoming = committedIncoming
+            let outgoing = committedOutgoing
+            let wasNext = committedNext ?? true
+            committedNext = nil
+            committedIncoming = nil
+            committedOutgoing = nil
+            if let incoming, currentSnapshot == outgoing {
+                let incomingSlot = wasNext ? nextSlot : prevSlot
+                currentSnapshot = incoming
+                currentSlot.adopt(from: incomingSlot, track: incoming)
+                if wasNext {
+                    previousSnapshot = outgoing
+                    hasPrev = outgoing != nil
+                    prevSlot.isHidden = outgoing == nil
+                    if let outgoing {
+                        prevSlot.configure(track: outgoing,
+                                           artworkSize: currentSlotArtworkSize)
+                    }
+                    nextSnapshot = nil
+                    hasNext = false
+                    nextSlot.isHidden = true
+                } else {
+                    nextSnapshot = outgoing
+                    hasNext = outgoing != nil
+                    nextSlot.isHidden = outgoing == nil
+                    if let outgoing {
+                        nextSlot.configure(track: outgoing,
+                                           artworkSize: currentSlotArtworkSize)
+                    }
+                    previousSnapshot = nil
+                    hasPrev = false
+                    prevSlot.isHidden = true
+                }
+            }
+            if let pending = pendingUpdate {
+                pendingUpdate = nil
+                update(current: pending.current, previous: pending.previous,
+                       next: pending.next, artworkSize: pending.artworkSize)
+            }
         }
+
+        private func settleCommitInstantly() {
+            stripAnimationGeneration += 1
+            isStripAnimating = false
+            isCommitting = false
+            trackStrip.layer.removeAllAnimations()
+            trackStrip.transform = .identity
+            landCommit()
+            currentSlot.resumeMarquee()
+        }
+
 
         func gestureRecognizer(
             _ gestureRecognizer: UIGestureRecognizer,
@@ -667,10 +808,28 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
                         ?? trackStrip.transform.tx
                     stripAnimationGeneration += 1
                     isStripAnimating = false
-                    isCommitting = false
                     trackStrip.layer.removeAllAnimations()
-                    trackStrip.transform = CGAffineTransform(translationX: visualX, y: 0)
-                    pan.setTranslation(CGPoint(x: visualX, y: 0), in: self)
+                    if isCommitting, committedIncoming != nil {
+                        // Grabbing a committed skip: the track already
+                        // changed, so rotate the slots around the
+                        // incoming song and rebase — dragging back now
+                        // heads for the song just left. The skip is
+                        // never cancelled by this second touch.
+                        let wasNext = committedNext ?? true
+                        isCommitting = false
+                        landCommit()
+                        let rebased = visualX + (wasNext ? pageWidth : -pageWidth)
+                        trackStrip.transform = CGAffineTransform(translationX: rebased, y: 0)
+                        pan.setTranslation(CGPoint(x: rebased, y: 0), in: self)
+                    } else {
+                        isCommitting = false
+                        trackStrip.transform = CGAffineTransform(translationX: visualX, y: 0)
+                        pan.setTranslation(CGPoint(x: visualX, y: 0), in: self)
+                    }
+                } else {
+                    // Rebase onto the strip's resting offset so the
+                    // pre-lock travel does not jump the strip.
+                    pan.setTranslation(CGPoint(x: trackStrip.transform.tx, y: 0), in: self)
                 }
                 dragAxis = nil
                 dragStartTranslation = pan.translation(in: self)
@@ -684,7 +843,10 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
                     // diagonal locks to neither and triggers nothing.
                     let movedX = abs(translation.x - dragStartTranslation.x)
                     let movedY = abs(translation.y - dragStartTranslation.y)
-                    guard max(movedX, movedY) >= 8 else { return }
+                    // The directional pan already locked the axis to
+                    // begin; only a few more points confirm it here,
+                    // so the strip follows without a jump.
+                    guard max(movedX, movedY) >= 4 else { return }
                     if movedX > movedY * 1.4 {
                         dragAxis = .horizontal
                     } else if movedY > movedX * 1.4 {
@@ -699,7 +861,11 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
                 let pw = pageWidth
                 let dx: CGFloat
                 if translation.x < 0 {
-                    dx = hasNext ? max(-pw, translation.x) : rubberBand(translation.x, limit: 18)
+                    // Continuation (FM/Qishui) has no preview card but
+                    // must still travel visibly, or the last track
+                    // reads as unswipeable.
+                    dx = hasNext ? max(-pw, translation.x)
+                        : rubberBand(translation.x, limit: (isFMMode || hasContinuation) ? 44 : 18)
                 } else {
                     dx = hasPrev ? min(pw, translation.x) : rubberBand(translation.x, limit: 14)
                 }
@@ -755,7 +921,7 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
                 let velocityThreshold: CGFloat = 320
 
                 let triggeredNext = (hasNext && (dx <= -threshold || (dx < -16 && vx <= -velocityThreshold)))
-                    || (!hasNext && isFMMode && (dx <= -36 || vx <= -360))
+                    || (!hasNext && (isFMMode || hasContinuation) && (dx <= -36 || vx <= -360))
                 let triggeredPrev = hasPrev && (dx >= threshold || (dx > 16 && vx >= velocityThreshold))
 
                 if (triggeredNext && hasNext) || (triggeredPrev && hasPrev) {
@@ -765,9 +931,9 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
                     let generation = stripAnimationGeneration
                     haptic.impactOccurred()
                     let targetX: CGFloat = triggeredNext ? -pw : pw
-                    let incomingSlot = triggeredNext ? nextSlot : prevSlot
-                    let incomingSnapshot = triggeredNext ? nextSnapshot : previousSnapshot
-                    let outgoingSnapshot = currentSnapshot
+                    committedNext = triggeredNext
+                    committedIncoming = triggeredNext ? nextSnapshot : previousSnapshot
+                    committedOutgoing = currentSnapshot
                     UIView.animate(
                         withDuration: 0.20,
                         delay: 0,
@@ -775,57 +941,25 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
                     ) {
                         self.trackStrip.transform = CGAffineTransform(translationX: targetX, y: 0)
                     } completion: { _ in
-                        // Interrupted by a new swipe: that gesture owns the
-                        // strip now and decides whether a skip happens.
+                        // Interrupted by a new swipe: that gesture has
+                        // already rotated the slots around the incoming
+                        // song (the skip fired at commit time).
                         guard generation == self.stripAnimationGeneration else { return }
                         self.isStripAnimating = false
                         self.isCommitting = false
                         self.trackStrip.transform = .identity
-                        // The track already changed underneath us (auto
-                        // advance, remote command): adopting the stale
-                        // incoming slot or firing another skip would
-                        // double-advance.
-                        guard self.currentSnapshot == outgoingSnapshot else {
-                            self.currentSlot.resumeMarquee()
-                            return
-                        }
-                        if let incomingSnapshot {
-                            self.currentSnapshot = incomingSnapshot
-                            self.currentSlot.adopt(from: incomingSlot, track: incomingSnapshot)
-                            // Rotate the side slots optimistically so a swipe
-                            // that starts before SwiftUI republishes still
-                            // shows the right neighbours; `update` reconciles.
-                            if triggeredNext {
-                                self.previousSnapshot = outgoingSnapshot
-                                self.hasPrev = outgoingSnapshot != nil
-                                self.prevSlot.isHidden = outgoingSnapshot == nil
-                                if let outgoingSnapshot {
-                                    self.prevSlot.configure(track: outgoingSnapshot,
-                                                            artworkSize: self.currentSlotArtworkSize)
-                                }
-                                self.nextSnapshot = nil
-                                self.hasNext = false
-                                self.nextSlot.isHidden = true
-                            } else {
-                                self.nextSnapshot = outgoingSnapshot
-                                self.hasNext = outgoingSnapshot != nil
-                                self.nextSlot.isHidden = outgoingSnapshot == nil
-                                if let outgoingSnapshot {
-                                    self.nextSlot.configure(track: outgoingSnapshot,
-                                                            artworkSize: self.currentSlotArtworkSize)
-                                }
-                                self.previousSnapshot = nil
-                                self.hasPrev = false
-                                self.prevSlot.isHidden = true
-                            }
-                        }
-                        if triggeredNext {
-                            self.onNext?()
-                        } else {
-                            self.onPrevious?()
-                        }
+                        self.landCommit()
+                        self.currentSlot.resumeMarquee()
                     }
-                } else if triggeredNext && isFMMode {
+                    // Fire at once so the audio follows the gesture
+                    // and no second touch can cancel the skip; the
+                    // resulting SwiftUI update is held until landing.
+                    if triggeredNext {
+                        onNext?()
+                    } else {
+                        onPrevious?()
+                    }
+                } else if triggeredNext && (isFMMode || hasContinuation) {
                     haptic.impactOccurred()
                     onNext?()
                     springBack()
@@ -875,6 +1009,10 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
         private var currentArtworkSize: CGFloat = 24
         private var marqueeWorkItem: DispatchWorkItem?
         private var isMarqueePaused = false
+        /// Frozen marquee offset while paused / resuming, so pausing
+        /// never snaps the title back and resuming continues from
+        /// where it stopped instead of leaving a residual offset.
+        private var marqueePausedOffset: CGFloat = 0
         private var lastLaidOutClipWidth: CGFloat = 0
         private let marqueeGap: CGFloat = 32
 
@@ -928,6 +1066,7 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
 
         func configure(track: MiniPlayerTrackSnapshot, artworkSize: CGFloat) {
             currentArtworkSize = artworkSize
+            resetMarquee()
             titleLabel.text = track.name
             duplicateLabel.text = track.name
             setNeedsLayout()
@@ -954,6 +1093,7 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
             imageTask?.cancel()
             loadedURL = other.loadedURL
             imageView.image = other.imageView.image
+            resetMarquee()
             titleLabel.text = track.name
             duplicateLabel.text = track.name
             isMarqueePaused = false
@@ -962,10 +1102,24 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
             scheduleMarqueeIfNeeded()
         }
 
+        private func resetMarquee() {
+            marqueeWorkItem?.cancel()
+            marqueeWorkItem = nil
+            marqueeStrip.layer.removeAnimation(forKey: "marquee")
+            marqueeStrip.transform = .identity
+            marqueePausedOffset = 0
+        }
+
         func pauseMarquee() {
+            // Freeze at the presentation offset: removing the
+            // animation alone snapped the title to zero mid-scroll.
+            let visualX = marqueeStrip.layer.presentation()?.transform.m41
+                ?? marqueeStrip.transform.tx
             isMarqueePaused = true
             marqueeWorkItem?.cancel()
             marqueeStrip.layer.removeAnimation(forKey: "marquee")
+            marqueePausedOffset = visualX
+            marqueeStrip.transform = CGAffineTransform(translationX: visualX, y: 0)
         }
 
         func resumeMarquee() {
@@ -986,37 +1140,73 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
                 marqueeStrip.frame = CGRect(x: 0, y: 0, width: textW * 2 + marqueeGap, height: h)
             } else {
                 marqueeStrip.frame = CGRect(x: 0, y: 0, width: clipW, height: h)
+                // No overflow: no residual offset may survive.
                 marqueeWorkItem?.cancel()
                 marqueeWorkItem = nil
                 marqueeStrip.layer.removeAnimation(forKey: "marquee")
+                marqueeStrip.transform = .identity
+                marqueePausedOffset = 0
             }
         }
 
         private func scheduleMarqueeIfNeeded() {
+            // Rescheduling mid-scroll (width change) continues from
+            // the visual offset rather than restarting or stranding.
+            if marqueeStrip.layer.animation(forKey: "marquee") != nil,
+               let visualX = marqueeStrip.layer.presentation()?.transform.m41 {
+                marqueePausedOffset = visualX
+            }
             marqueeWorkItem?.cancel()
             marqueeWorkItem = nil
             marqueeStrip.layer.removeAnimation(forKey: "marquee")
             let clipW = titleClip.bounds.width
             guard allowsMarquee, !isMarqueePaused, clipW > 0 else { return }
             let textW = ceil(titleLabel.sizeThatFits(CGSize(width: CGFloat.greatestFiniteMagnitude, height: titleClip.bounds.height)).width)
-            guard textW > clipW + 1 else { return }
+            guard textW > clipW + 1 else {
+                marqueeStrip.transform = .identity
+                marqueePausedOffset = 0
+                return
+            }
             let distance = textW + marqueeGap
-            let scrollDuration = Double(distance) / 28.0
+            let startOffset = min(max(marqueePausedOffset, -distance), 0)
+            marqueeStrip.transform = CGAffineTransform(translationX: startOffset, y: 0)
             let pauseDuration = 3.0
-            let totalDuration = pauseDuration + scrollDuration
 
             let work = DispatchWorkItem { [weak self] in
                 guard let self, !self.isMarqueePaused else { return }
                 let liveClipW = self.titleClip.bounds.width
                 let liveTextW = ceil(self.titleLabel.sizeThatFits(CGSize(width: CGFloat.greatestFiniteMagnitude, height: self.titleClip.bounds.height)).width)
                 guard liveClipW > 0, liveTextW > liveClipW + 1 else {
-                    self.marqueeStrip.layer.removeAnimation(forKey: "marquee")
+                    self.resetMarquee()
                     return
                 }
+                let liveDistance = liveTextW + self.marqueeGap
+                let start = min(max(self.marqueePausedOffset, -liveDistance), 0)
                 let anim = CAKeyframeAnimation(keyPath: "transform.translation.x")
-                anim.values = [0, 0, -distance]
-                anim.keyTimes = [0, NSNumber(value: pauseDuration / totalDuration), 1]
-                anim.duration = totalDuration
+                if start == 0 {
+                    let scrollDuration = Double(liveDistance) / 28.0
+                    let totalDuration = pauseDuration + scrollDuration
+                    anim.values = [0, 0, -liveDistance]
+                    anim.keyTimes = [0, NSNumber(value: pauseDuration / totalDuration), 1]
+                    anim.duration = totalDuration
+                } else {
+                    // Resume mid-scroll: finish this pass, wrap,
+                    // pause, scroll back to the resume point, and
+                    // repeat seamlessly from there.
+                    let remaining = Double(liveDistance + start) / 28.0
+                    let partial = Double(-start) / 28.0
+                    let totalDuration = remaining + pauseDuration + partial
+                    let wrap = remaining / totalDuration
+                    anim.values = [start, -liveDistance, 0, 0, start]
+                    anim.keyTimes = [
+                        0,
+                        NSNumber(value: wrap),
+                        NSNumber(value: min(0.999, wrap + 0.001)),
+                        NSNumber(value: (remaining + pauseDuration) / totalDuration),
+                        1
+                    ]
+                    anim.duration = totalDuration
+                }
                 anim.repeatCount = .infinity
                 anim.isRemovedOnCompletion = false
                 self.marqueeStrip.layer.add(anim, forKey: "marquee")

@@ -85,4 +85,42 @@ final class ArtworkSwipeOffsetModel: ObservableObject {
     var currentSnapshot: ArtworkSwipeSnapshot? {
         frozen?.current ?? current
     }
+
+    /// After a committed swipe lands (or is grabbed mid-settle), rotate
+    /// the trio around the incoming song at once. The player page
+    /// reloads neighbours asynchronously; until it does, `previous` /
+    /// `next` still describe the song just left, so a fast reverse
+    /// swipe would preview — and tint/title-crossfade to — the wrong
+    /// song. The far side is unknown until the reload lands, so it
+    /// rubber-bands instead of showing a stale card. No-op when the
+    /// reload already landed (neighbours no longer match the frozen
+    /// trio), so fresh previews are never clobbered.
+    func rotateAfterCommit(_ frozen: Frozen) {
+        let incoming = frozen.direction < 0 ? frozen.next : frozen.previous
+        guard let incoming else { return }
+        let stale = previous?.trackID == frozen.previous?.trackID
+            && next?.trackID == frozen.next?.trackID
+        guard stale else { return }
+        if frozen.direction < 0 {
+            previous = frozen.current
+            next = nil
+        } else {
+            next = frozen.current
+            previous = nil
+        }
+        current = incoming
+        if let image = incoming.image {
+            heldImage = (incoming.trackID, image)
+        }
+    }
+
+    /// Clears every transient swipe visual in one step: offset and its
+    /// presentation mirror together, so a later grab never rebases
+    /// onto a stale mid-animation position.
+    func resetTransient() {
+        frozen = nil
+        tintHold = nil
+        offset = 0
+        presentationOffset = 0
+    }
 }

@@ -353,6 +353,7 @@ struct SearchView: View {
     private static let topAnchorID = "searchPageTop"
     #if os(iOS)
     @Environment(\.iPadChrome) private var iPadChrome
+    @Environment(\.isMainTabVisible) private var isMainTabVisible
     #endif
 
     init(query: String, focusRequested: Binding<Bool> = .constant(false), tabEntryToken: Int = 0) {
@@ -379,9 +380,16 @@ struct SearchView: View {
             // the interactive half-drag animation.
             .scrollDismissesKeyboard(.never)
             .background {
-                SearchKeyboardDismissObserver(isEnabled: searchFocused) {
+                SearchKeyboardDismissObserver(isEnabled: searchFocused && isMainTabVisible) {
                     searchFocused = false
                 }
+            }
+            // Leaving the search tab (or covering it with the player)
+            // resigns the keyboard so it never lingers over another
+            // tab; the query and results are kept — only re-entering
+            // the tab clears them (see `resetToInitialState`).
+            .onChange(of: isMainTabVisible) { visible in
+                if !visible { searchFocused = false }
             }
             #endif
         }
@@ -974,7 +982,12 @@ private struct SearchKeyboardDismissObserver: UIViewRepresentable {
         var onDismiss: (() -> Void)?
         private weak var container: UIView?
         private var recognizer: UIPanGestureRecognizer?
-        private var fired = false
+        /// One-shot axis lock for the current touch: a touch that
+        /// locks horizontal (shelf swipe, blank-area tab swipe) can
+        /// never dismiss the keyboard later in the same touch, and
+        /// a vertical lock dismisses exactly once.
+        private enum AxisLock { case undecided, vertical, horizontal }
+        private var axisLock: AxisLock = .horizontal
 
         func attach(to window: UIWindow?, container: UIView?) {
             self.container = container
@@ -996,7 +1009,7 @@ private struct SearchKeyboardDismissObserver: UIViewRepresentable {
         func detach() {
             if let recognizer { recognizer.view?.removeGestureRecognizer(recognizer) }
             recognizer = nil
-            fired = false
+            axisLock = .horizontal
         }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
@@ -1019,20 +1032,35 @@ private struct SearchKeyboardDismissObserver: UIViewRepresentable {
         @objc private func handlePan(_ pan: UIPanGestureRecognizer) {
             switch pan.state {
             case .began:
-                fired = false
+                axisLock = .undecided
             case .changed:
-                guard isEnabled, !fired, pan.numberOfTouches == 1,
+                guard isEnabled, axisLock == .undecided,
+                      pan.numberOfTouches == 1,
                       let view = pan.view else { return }
                 let translation = pan.translation(in: view)
-                // Clearly vertical travel, either direction, once
-                // per touch. Horizontal shelf/tab swipes have the
-                // opposite ratio and never reach this.
-                if abs(translation.y) >= 16, abs(translation.y) >= abs(translation.x) {
-                    fired = true
+                let ax = abs(translation.x), ay = abs(translation.y)
+                // Direction lock from the first clear travel, with
+                // vertical priority (a shallower ratio than the
+                // horizontal lock): any up/down drag anywhere on
+                // the page dismisses, while a drag that starts
+                // horizontal keeps its shelf/tab swipe and is never
+                // reconsidered. A sustained diagonal is decided by
+                // dominance at 36pt instead of being judged dead.
+                if ay >= 14, ay >= ax * 1.2 {
+                    axisLock = .vertical
                     DispatchQueue.main.async { [weak self] in self?.onDismiss?() }
+                } else if ax >= 14, ax >= ay * 1.4 {
+                    axisLock = .horizontal
+                } else if hypot(ax, ay) >= 36 {
+                    if ay > ax {
+                        axisLock = .vertical
+                        DispatchQueue.main.async { [weak self] in self?.onDismiss?() }
+                    } else {
+                        axisLock = .horizontal
+                    }
                 }
             case .ended, .cancelled, .failed:
-                fired = false
+                axisLock = .horizontal
             default:
                 break
             }
