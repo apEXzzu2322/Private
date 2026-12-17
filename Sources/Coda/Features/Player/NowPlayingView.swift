@@ -174,7 +174,7 @@ struct NowPlayingView: View {
             // was not shown by the frozen trio and must not be
             // marked as if it had been.
             let frozen = artworkSwipeOffset.frozen
-            let incoming = frozen.map { $0.direction < 0 ? $0.next : $0.previous }
+            let incoming = frozen.flatMap { $0.direction < 0 ? $0.next : $0.previous }
             stillCoverShownTrackKey = incoming?.identityKey == key ? key : nil
         }
         .onChange(of: player.showNowPlaying) { shown in
