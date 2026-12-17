@@ -28,6 +28,12 @@ enum LibraryPlaylistCustomNames {
         decode(stored)[key(provider: provider, playlistID: playlistID)]
     }
 
+    /// Lookup in an already-decoded table: a grid of cards decodes the
+    /// stored string once, not once per card.
+    static func name(in names: [String: String], provider: MusicProvider, playlistID: Int) -> String? {
+        names[key(provider: provider, playlistID: playlistID)]
+    }
+
     /// Sets or (with an empty name) clears one custom name.
     static func setting(_ name: String, provider: MusicProvider, playlistID: Int, in stored: String) -> String {
         var names = decode(stored)
@@ -183,16 +189,17 @@ struct PlatformPlaylistsView: View {
                         ForEach(playlists) { playlist in
                             NavigationLink(value: Destination.playlist(playlist.id)) {
                                 PlaylistCoverCard(playlist: playlist,
-                                                  title: LibraryPlaylistCustomNames.name(in: storedCustomNames, provider: provider, playlistID: playlist.id),
+                                                  title: LibraryPlaylistCustomNames.name(in: customNames, provider: provider, playlistID: playlist.id),
                                                   badge: provider,
                                                   badgeLabel: String(localized: "\(playlist.trackCount) 首"))
                             }
                             .contextMenu {
                                 Button {
-                                    customNameText = LibraryPlaylistCustomNames.name(in: storedCustomNames, provider: provider, playlistID: playlist.id) ?? ""
+                                    customNameText = LibraryPlaylistCustomNames.name(in: customNames, provider: provider, playlistID: playlist.id) ?? ""
                                     customRenaming = playlist
                                 } label: { Label("自定义名称", systemImage: "pencil") }
                                 Button {
+        let customNames = LibraryPlaylistCustomNames.decode(storedCustomNames)
                                     storedHidden = LibraryHiddenPlaylists.encode(
                                         hiddenIDs.union(["\(provider.rawValue):\(playlist.id)"]))
                                     ToastCenter.shared.show(String(localized: "歌单已隐藏，可在音乐库排序菜单中恢复"))
@@ -502,20 +509,20 @@ struct AggregateLibrarySections: View {
         }
     }
 
-    private func customName(for entry: LibraryPlaylistEntry) -> String? {
-        LibraryPlaylistCustomNames.name(in: storedCustomNames, provider: entry.provider, playlistID: entry.playlist.id)
+    private func customName(for entry: LibraryPlaylistEntry, in customNames: [String: String]) -> String? {
+        LibraryPlaylistCustomNames.name(in: customNames, provider: entry.provider, playlistID: entry.playlist.id)
     }
 
     private var playlistSection: some View {
         // Hidden playlists are filtered before layout, so merged, by-platform
         // and the reorder sheet (which receives these entries) all omit them.
         let entries = LibraryPlaylistOrder.apply(LibraryPlaylistOrder.decode(storedOrder),
-                                                 to: defaultEntries.filter { !hiddenIDs.contains($0.id) })
+                                                 to: defaults.filter { !hidden.contains($0.id) })
         // The aggregate liked playlist shows in both layouts: leading the
         // merged grid, and as its own 「聚合漫游」 shelf when grouped.
         let showAggregate = aggregateLiked != nil || aggregatePlaceholder
         return VStack(alignment: .leading, spacing: sectionSpacing) {
-            controls(count: entries.count + (showAggregate ? 1 : 0))
+            controls(count: entries.count + (showAggregate ? 1 : 0), hiddenEmpty: hidden.isEmpty)
                 .padding(.horizontal, inset)
             Group {
                 if layout == .byPlatform {
@@ -531,12 +538,12 @@ struct AggregateLibrarySections: View {
                         ForEach(entries) { entry in
                             Button { openDestination(.playlist(entry.playlist.id)) } label: {
                                 // The platform icon and song count share the cover's corner mark.
-                                PlaylistCoverCard(playlist: entry.playlist, title: customName(for: entry),
+                                PlaylistCoverCard(playlist: entry.playlist, title: customName(for: entry, in: customNames),
                                                   badge: entry.provider,
                                                   badgeLabel: String(localized: "\(entry.playlist.trackCount) 首"))
                             }
                             .buttonStyle(.interactiveCard)
-                            .contextMenu { playlistMenu(entry) }
+                            .contextMenu { playlistMenu(entry, customNames: customNames) }
                         }
                     }
                     .padding(.horizontal, inset)
@@ -548,6 +555,12 @@ struct AggregateLibrarySections: View {
                 Button("保存") { if let entry = renaming { rename(entry) } }
                 Button("取消", role: .cancel) {}
             }
+        // Decode/compute once per render, not once per card or sheet:
+        // hidden set, custom names and the default entry list are all
+        // reused below.
+        let hidden = hiddenIDs
+        let customNames = LibraryPlaylistCustomNames.decode(storedCustomNames)
+        let defaults = defaultEntries
             .alert("修改名称", isPresented: $showAggregateRename) {
                 TextField("我喜欢的音乐", text: $aggregateRenameText)
                 Button("保存") {
@@ -600,11 +613,11 @@ struct AggregateLibrarySections: View {
         }
         .sheet(isPresented: $isManagingHidden) {
             LibraryHiddenPlaylistsSheet(
-                entries: defaultEntries.filter { hiddenIDs.contains($0.id) },
-                hiddenCount: hiddenIDs.count,
+                entries: defaults.filter { hidden.contains($0.id) },
+                hiddenCount: hidden.count,
                 showsPlatform: showsPlatformBadges
             ) { restored in
-                storedHidden = restored.map { LibraryHiddenPlaylists.encode(hiddenIDs.subtracting($0)) } ?? ""
+                storedHidden = restored.map { LibraryHiddenPlaylists.encode(hidden.subtracting($0)) } ?? ""
             }
         }
     }
@@ -704,12 +717,12 @@ struct AggregateLibrarySections: View {
             } else {
                 HomeCoverShelf(items: entries, cardWidth: Theme.Layout.cardSize, rows: 1) { entry in
                     Button { openDestination(.playlist(entry.playlist.id)) } label: {
-                        PlaylistCoverCard(playlist: entry.playlist, title: customName(for: entry),
+                        PlaylistCoverCard(playlist: entry.playlist, title: customName(for: entry, in: customNames),
                                           badge: entry.provider,
                                           badgeLabel: String(localized: "\(entry.playlist.trackCount) 首"))
                     }
                     .buttonStyle(.interactiveCard)
-                    .contextMenu { playlistMenu(entry) }
+                    .contextMenu { playlistMenu(entry, customNames: customNames) }
                 }
                 if let error {
                     HStack(spacing: Theme.Spacing.small) {
@@ -718,6 +731,7 @@ struct AggregateLibrarySections: View {
                     }
                     .font(Theme.Typography.secondary)
                     .padding(.horizontal, inset)
+        let customNames = LibraryPlaylistCustomNames.decode(storedCustomNames)
                 }
             }
         }
@@ -772,15 +786,15 @@ struct AggregateLibrarySections: View {
     }
 
     @ViewBuilder
-    private func playlistMenu(_ entry: LibraryPlaylistEntry) -> some View {
+    private func playlistMenu(_ entry: LibraryPlaylistEntry, customNames: [String: String]) -> some View {
         Button {
-            CoverFlowPlayback.shared.play(.playlist(entry.playlist.id, name: customName(for: entry) ?? entry.playlist.name))
+            CoverFlowPlayback.shared.play(.playlist(entry.playlist.id, name: customName(for: entry, in: customNames) ?? entry.playlist.name))
         } label: { Label("播放", systemImage: "play") }
         Button { openDestination(.playlist(entry.playlist.id)) } label: {
             Label("打开歌单", systemImage: "music.note.list")
         }
         Button {
-            customNameText = customName(for: entry) ?? ""
+            customNameText = customName(for: entry, in: customNames) ?? ""
             customRenaming = entry
         } label: { Label("自定义名称", systemImage: "pencil") }
         Button { hide(entry) } label: {
@@ -862,9 +876,9 @@ struct AggregateLibrarySections: View {
         mode.providers.filter { $0.supports(.playlistCreation) }
     }
 
-    private func controls(count: Int) -> some View {
+    private func controls(count: Int, hiddenEmpty: Bool) -> some View {
         HStack(spacing: Theme.Spacing.small) {
-            sortMenu(count: count)
+            sortMenu(count: count, hiddenEmpty: hiddenEmpty)
 
             Text("\(count) 个歌单")
                 .font(Theme.Typography.secondary)
@@ -900,7 +914,7 @@ struct AggregateLibrarySections: View {
     }
 
     /// The order of the playlists, and whether they show as one grid or one shelf per platform.
-    private func sortMenu(count: Int) -> some View {
+    private func sortMenu(count: Int, hiddenEmpty: Bool) -> some View {
         Menu {
             Picker("显示方式", selection: $layout) {
                 ForEach(LibraryPlaylistLayout.allCases) { option in
@@ -916,7 +930,7 @@ struct AggregateLibrarySections: View {
             Button { isManagingHidden = true } label: {
                 Label("管理隐藏歌单…", systemImage: "eye.slash")
             }
-            .disabled(hiddenIDs.isEmpty)
+            .disabled(hiddenEmpty)
         } label: {
             HStack(spacing: 6) {
                 Image(systemName: "arrow.up.arrow.down")
@@ -1155,7 +1169,8 @@ private struct LibraryHiddenPlaylistsSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        NavigationStack {
+        let customNames = LibraryPlaylistCustomNames.decode(storedCustomNames)
+        return NavigationStack {
             List {
                 Section {
                     ForEach(entries.filter { !restoredIDs.contains($0.id) }) { entry in
@@ -1164,7 +1179,7 @@ private struct LibraryHiddenPlaylistsSheet: View {
                                 .frame(width: 44, height: 44)
                                 .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous))
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(LibraryPlaylistCustomNames.name(in: storedCustomNames, provider: entry.provider, playlistID: entry.playlist.id) ?? entry.playlist.name)
+                                Text(LibraryPlaylistCustomNames.name(in: customNames, provider: entry.provider, playlistID: entry.playlist.id) ?? entry.playlist.name)
                                     .font(Theme.Typography.cardTitle)
                                     .lineLimit(1)
                                 Text(showsPlatform ? "\(entry.provider.name) · \(String(localized: "\(entry.playlist.trackCount) 首歌曲"))"
@@ -1225,10 +1240,11 @@ private struct LibraryPlaylistOrderSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
+        let customNames = LibraryPlaylistCustomNames.decode(storedCustomNames)
+        return NavigationStack {
             List {
                 Section {
-                    ForEach(entries) { row($0) }
+                    ForEach(entries) { row($0, customNames: customNames) }
                         .onMove { entries.move(fromOffsets: $0, toOffset: $1) }
                 } footer: {
                     Text("拖动歌单调整在音乐库中的顺序，新歌单会排在最前。")
@@ -1262,13 +1278,13 @@ private struct LibraryPlaylistOrderSheet: View {
         #endif
     }
 
-    private func row(_ entry: LibraryPlaylistEntry) -> some View {
+    private func row(_ entry: LibraryPlaylistEntry, customNames: [String: String]) -> some View {
         HStack(spacing: Theme.Spacing.control) {
             CachedAsyncImage(url: entry.playlist.coverURL?.resizedImageURL(128))
                 .frame(width: 44, height: 44)
                 .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous))
             VStack(alignment: .leading, spacing: 2) {
-                Text(LibraryPlaylistCustomNames.name(in: storedCustomNames, provider: entry.provider, playlistID: entry.playlist.id) ?? entry.playlist.name)
+                Text(LibraryPlaylistCustomNames.name(in: customNames, provider: entry.provider, playlistID: entry.playlist.id) ?? entry.playlist.name)
                     .font(Theme.Typography.cardTitle)
                     .lineLimit(1)
                 Text(showsPlatform ? "\(entry.provider.name) · \(String(localized: "\(entry.playlist.trackCount) 首歌曲"))"

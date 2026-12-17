@@ -2277,6 +2277,7 @@ struct NowPlayingScrubber: View {
     var body: some View {
         // Read the engine clock without publishing per-frame playback updates
         // to the rest of the player; see `refreshInterval(width:)` for the rate.
+    @ObservedObject private var cacheProgress = PlayerService.shared.cacheProgress
         // No TimelineView: on macOS a running one, whatever its schedule, kept
         // the hosting view re-laying out the whole window on every display
         // frame for as long as music played. A sleeping task bumps `tick`, and
@@ -2338,7 +2339,7 @@ struct NowPlayingScrubber: View {
 
     private var streamingCacheProgress: Double? {
         guard player.localAudioPlaybackKind == nil,
-              let progress = player.currentTrackCacheProgress,
+              let progress = cacheProgress.fraction,
               progress > 0, progress < 1 else {
             return nil
         }

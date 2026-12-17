@@ -81,9 +81,16 @@ actor ImageCache {
             let diskKey = Self.cacheKey(for: sourceURL)
             let exact = await diskImage(for: diskKey, requestedURL: url)
             let fileURL = directory.appendingPathComponent(diskKey)
-            let fetchedAt = (try? fileURL.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+            let fileValues = try? fileURL.resourceValues(forKeys: [.contentModificationDateKey, .contentAccessDateKey])
+            let fetchedAt = fileValues?.contentModificationDate
             if let exact, let fetchedAt, isFresh(fetchedAt) {
-                touch(fileURL)
+                // The access date only feeds LRU trimming, which works
+                // on a 30-day lifetime: refreshing it on every disk hit
+                // was a metadata write per cover. Once a day is plenty.
+                let accessedAt = fileValues?.contentAccessDate ?? fetchedAt
+                if now().timeIntervalSince(accessedAt) >= 86_400 {
+                    touch(fileURL)
+                }
                 store(exact, url: url, fetchedAt: fetchedAt, generation: requestGeneration)
                 return exact
             }
@@ -206,8 +213,10 @@ actor ImageCache {
         do {
             let oldSize = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
             try data.write(to: url, options: .atomic)
+            // Modification date is the fetch time; trimming falls back
+            // to it when no access date was ever touched in, so a
+            // separate touch here was a redundant metadata write.
             try FileManager.default.setAttributes([.modificationDate: now()], ofItemAtPath: url.path)
-            touch(url)
             let name = url.lastPathComponent
             diskKeys.withLock { $0?.insert(name) }
             if let diskBytes { self.diskBytes = diskBytes - Int64(oldSize) + Int64(data.count) }

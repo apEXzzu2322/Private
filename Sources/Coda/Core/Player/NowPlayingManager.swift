@@ -56,13 +56,18 @@ final class NowPlayingManager {
         center.playCommand.addTarget { [weak player] _ in
             PlaybackDiagnostics.note("remote play playing=\(player?.isPlaying == true)")
             guard let player, player.hasCurrentTrack else { return .noActionableNowPlayingItem }
-            if !player.isPlaying { player.togglePlayPause() }
+            // A loading gap is already on its way to playing; toggling
+            // there would pause it instead.
+            if !player.isPlaying, !player.playbackIntent { player.togglePlayPause() }
             return .success
         }
         center.pauseCommand.addTarget { [weak player] _ in
             PlaybackDiagnostics.note("remote pause playing=\(player?.isPlaying == true)")
             guard let player, player.hasCurrentTrack else { return .noActionableNowPlayingItem }
-            if player.isPlaying { player.togglePlayPause() }
+            // Pause unconditionally: in a loading gap `isPlaying` is
+            // false but the intent (and the pending load) must still stop,
+            // or the song starts sounding after the user paused it.
+            player.pause()
             return .success
         }
         center.togglePlayPauseCommand.addTarget { [weak player] _ in

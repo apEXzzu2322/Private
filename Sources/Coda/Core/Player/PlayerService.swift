@@ -113,6 +113,27 @@ final class AutoMixTransitionStatus: ObservableObject {
     }
 }
 
+/// Streaming-cache download progress (0...1) for the current track.
+/// Isolated like `PlaybackClock`: chunks land many times a second, and
+/// publishing them on `PlayerService` re-rendered every view holding the
+/// player. Only the scrubber observes this. Steps below ~1pt of bar width
+/// are not published, so a fast download does not churn even that.
+@MainActor
+final class PlaybackCacheProgress: ObservableObject {
+    @Published private(set) var fraction: Double?
+
+    fileprivate func update(_ progress: Double?) {
+        guard let progress else {
+            if fraction != nil { fraction = nil }
+            return
+        }
+        guard progress.isFinite else { return }
+        let value = min(max(progress, 0), 1)
+        if let fraction, abs(value - fraction) < 0.002, value > 0, value < 1 { return }
+        if value != fraction { fraction = value }
+    }
+}
+
 @MainActor
 final class PlayerService: ObservableObject {
     static let shared = PlayerService()
@@ -171,6 +192,10 @@ final class PlayerService: ObservableObject {
     /// still play the next song instead of selecting it paused. Only an
     /// explicit pause, a paused selection, or a terminal stop clears it.
     private var wantsPlayback = false
+    /// Read-only intent for remote commands: during a loading gap
+    /// `isPlaying` is false while playback is still wanted, so a remote
+    /// pause must act (and a remote play must not toggle into a pause).
+    var playbackIntent: Bool { wantsPlayback }
     #if os(iOS)
     private var isAudioInterrupted = false
     #endif
@@ -199,8 +224,13 @@ final class PlayerService: ObservableObject {
     @Published private(set) var servedQishuiQualityOption: AudioQualityOption?
     /// Non-nil when the active track is playing from a local download or audio cache file.
     @Published private(set) var localAudioPlaybackKind: LocalAudioPlaybackKind?
-    /// Live streaming cache progress (0...1) for the current track while downloading to cache.
-    @Published private(set) var currentTrackCacheProgress: Double?
+    /// Live streaming cache progress, isolated so chunk updates only
+    /// re-render the scrubber (see `PlaybackCacheProgress`).
+    let cacheProgress = PlaybackCacheProgress()
+    var currentTrackCacheProgress: Double? {
+        get { cacheProgress.fraction }
+        set { cacheProgress.update(newValue) }
+    }
     @Published private(set) var servedQuality: String? {
         didSet {
             // A third-party stream keeps its "external source" badge; the
@@ -472,7 +502,10 @@ final class PlayerService: ObservableObject {
                       let reason = AVAudioSession.RouteChangeReason(rawValue: reasonValue) else { return }
                 let outputs = AVAudioSession.sharedInstance().currentRoute.outputs.map(\.portType.rawValue)
                 PlaybackDiagnostics.note("route change reason=\(reasonValue) outputs=\(outputs) playing=\(self.isPlaying)")
-                guard reason == .oldDeviceUnavailable, self.isPlaying else { return }
+                // Intent, not `isPlaying`: unplugging during a loading
+                // gap must still stop the pending song from starting
+                // through the speaker once it lands.
+                guard reason == .oldDeviceUnavailable, self.isPlaying || self.wantsPlayback else { return }
                 self.pause()
             }
         }
@@ -599,17 +632,24 @@ final class PlayerService: ObservableObject {
             // Not a new interruption: the system took the session while the
             // app was suspended, and says so once the app runs again. Playback
             // is still wanted; restart the output instead of pausing.
-            guard isPlaying else { return }
+            guard isPlaying || wantsPlayback else { return }
             if engine.isReady {
                 engine.pause()
                 engine.play()
             }
         case .began:
+            // A second began (another call, a route taking the session)
+            // must not overwrite what the first one captured: the user
+            // may have paused or skipped since, and `wantsPlayback`
+            // alone no longer says whether resuming is owed.
+            if !isAudioInterrupted {
+                wasPlayingBeforeInterruption = wantsPlayback
+            }
             isAudioInterrupted = true
-            wasPlayingBeforeInterruption = wantsPlayback
-            if isPlaying {
+            if isPlaying || wantsPlayback {
                 // Freeze decoding too, so resume can restart the hardware after
-                // the system releases our audio session.
+                // the system releases our audio session. Intent alone counts:
+                // in a loading gap the engine may already hold the old song.
                 engine.pause()
                 isPlaying = false
                 NowPlayingManager.shared.updateElapsed(progress, rate: 0)
@@ -619,17 +659,32 @@ final class PlayerService: ObservableObject {
             isAudioInterrupted = false
             let optionsValue = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
             let options = AVAudioSession.InterruptionOptions(rawValue: optionsValue)
-            let shouldResume = wasPlayingBeforeInterruption && wantsPlayback && options.contains(.shouldResume)
+            let wasPlaying = wasPlayingBeforeInterruption
+            let shouldResume = wasPlaying && wantsPlayback && options.contains(.shouldResume)
             wasPlayingBeforeInterruption = false
             guard shouldResume else {
-                // No resume granted: the intent ends with the interruption,
-                // unless a load is still on its way to playing.
-                if trackResolution == nil, offlineScan == nil, fmLoadID == nil, !isLoadingQishuiFeed {
+                // No resume granted for a song the interruption took:
+                // the intent ends here, even if a load is still on its
+                // way — keeping it let that load start sounding after
+                // the interruption, and left the engine playing under a
+                // cleared intent when it had already landed. A song the
+                // user started during the interruption (not playing
+                // before it) keeps its intent.
+                if wasPlaying, wantsPlayback {
                     wantsPlayback = false
+                    engine.pause()
+                    isPlaying = false
+                    NowPlayingManager.shared.updateElapsed(progress, rate: 0)
+                    persistState()
                 }
                 return
             }
-            if engine.hasCurrentItem {
+            if fmLoadID != nil || isLoadingQishuiFeed || offlineScan != nil {
+                // A refill/scan owns the next song; the engine still holds
+                // the old one, and playing it here would resurrect it.
+                // The load's completion starts playback (or clears the
+                // intent if it fails).
+            } else if engine.hasCurrentItem {
                 engine.play()
                 isPlaying = engine.state == .playing || engine.state == .loading
             } else if let track = currentTrack, trackResolution == nil {
@@ -1658,10 +1713,12 @@ final class PlayerService: ObservableObject {
         }
     }
 
-    private func fmAdvance() async {
+    /// - Parameter selectPaused: the user skipped while paused; pick the
+    ///   next song without starting it, like a queue skip does.
+    private func fmAdvance(selectPaused: Bool = false) async {
         guard isFMMode, fmLoadID == nil else { return }
         if usesOfflineQueue {
-            advanceOffline()
+            advanceOffline(selectPaused: selectPaused)
             return
         }
         if fmUpcoming.isEmpty {
@@ -1673,10 +1730,26 @@ final class PlayerService: ObservableObject {
             if case .loaded(let tracks) = refill { fmUpcoming = tracks }
             fmLoadID = nil
         }
-        guard !fmUpcoming.isEmpty else { return }
+        guard !fmUpcoming.isEmpty else {
+            // Refill failed with the old song still in the engine and
+            // the intent kept: the sound-gap supervisor would resume
+            // the old song. End the intent instead; the refill already
+            // told the user why.
+            if wantsPlayback {
+                wantsPlayback = false
+                isPlaying = false
+                NowPlayingManager.shared.updateElapsed(progress, rate: 0)
+                persistState()
+            }
+            return
+        }
         let track = fmUpcoming.removeFirst()
         pendingAutoAdvance = true
-        startPlaying(track)
+        if selectPaused {
+            selectPausedTrack(track)
+        } else {
+            startPlaying(track)
+        }
         if fmUpcoming.isEmpty {
             let generation = resolveGeneration
             if let more = try? await MusicLibrary.personalFM(),
@@ -1708,9 +1781,10 @@ final class PlayerService: ObservableObject {
         switch step {
         case .offline:
             pendingAutoAdvance = !userInitiated
-            advanceOffline()
+            advanceOffline(selectPaused: userInitiated && !wantsPlayback)
         case .personalFM:
-            Task { await fmAdvance() }
+            let selectPaused = userInitiated && !wantsPlayback
+            Task { await fmAdvance(selectPaused: selectPaused) }
         case .playNext:
             let track = playNextList.removeFirst()
             pendingAutoAdvance = !userInitiated
@@ -1766,6 +1840,15 @@ final class PlayerService: ObservableObject {
                 message = String(localized: "汽水暂时没有新的推荐歌曲")
             case .failure(let error):
                 message = error.localizedDescription
+            }
+            // The refill came back empty/failed with the old song still
+            // in the engine and the intent kept through the gap: end
+            // the intent, or the sound-gap supervisor resumes the old
+            // song. (A paused skip never set the intent; this is a no-op.)
+            if self.wantsPlayback {
+                self.wantsPlayback = false
+                self.isPlaying = false
+                NowPlayingManager.shared.updateElapsed(self.progress, rate: 0)
             }
             self.persistState()
             ToastCenter.shared.show(message)
@@ -3158,7 +3241,11 @@ final class PlayerService: ObservableObject {
     }
 
     /// Walks the upcoming list for the first song that is on this device.
-    private func advanceOffline(initialSkipped: Int = 0, excludingFailedCurrent: Bool = false) {
+    /// - Parameter selectPaused: the user skipped while paused; the scan
+    ///   still skips songs missing offline, but the pick is only selected,
+    ///   not played.
+    private func advanceOffline(initialSkipped: Int = 0, excludingFailedCurrent: Bool = false,
+                                selectPaused: Bool = false) {
         offlineScan?.cancel()
         let requestID = UUID()
         offlineScanID = requestID
@@ -3192,7 +3279,8 @@ final class PlayerService: ObservableObject {
             // The queue may have been edited while the scan ran.
             guard self.stillHolds(selected.candidate) else {
                 if let lease = selected.lease { try? await OfflineStore.shared.release(lease) }
-                self.advanceOffline(initialSkipped: initialSkipped, excludingFailedCurrent: excludingFailedCurrent)
+                self.advanceOffline(initialSkipped: initialSkipped, excludingFailedCurrent: excludingFailedCurrent,
+                                    selectPaused: selectPaused)
                 return
             }
             switch selected.candidate.origin {
@@ -3204,7 +3292,14 @@ final class PlayerService: ObservableObject {
             }
             let skipped = initialSkipped + selected.skipped
             self.pendingAutoAdvance = true
-            self.startPlaying(selected.candidate.track, localLease: selected.lease)
+            if selectPaused {
+                // Nothing is loaded, so the download lease is not held;
+                // pressing play re-acquires it through the normal path.
+                if let lease = selected.lease { Task { try? await OfflineStore.shared.release(lease) } }
+                self.selectPausedTrack(selected.candidate.track)
+            } else {
+                self.startPlaying(selected.candidate.track, localLease: selected.lease)
+            }
             if skipped > 0 { ToastCenter.shared.show(String(localized: "已跳过 \(skipped) 首未下载歌曲")) }
         }
     }

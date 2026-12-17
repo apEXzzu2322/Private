@@ -12,7 +12,7 @@ final class AggregateSearch: ObservableObject {
     }
 
     /// Every platform of a shown result, the shown one first, by its ID.
-    struct Versions {
+    struct Versions: Equatable {
         var songs: [Int: [Hit<Track>]] = [:]
         var albums: [Int: [Hit<AlbumSummary>]] = [:]
         var artists: [Int: [Hit<ArtistSummary>]] = [:]
@@ -83,8 +83,8 @@ final class AggregateSearch: ObservableObject {
     func reset() {
         session?.cancel()
         session = nil
-        versions = Versions()
-        failedProviders = []
+        if versions != Versions() { versions = Versions() }
+        if !failedProviders.isEmpty { failedProviders = [] }
     }
 
     private func session(for keyword: String) -> Session {
@@ -127,16 +127,31 @@ final class AggregateSearch: ObservableObject {
             }
         let session = Session(keyword: keyword, providers: providers,
                               songs: songs, albums: albums, artists: artists, playlists: playlists)
-        songs.onChange = { [weak self, weak session] in self?.publish(session, \.songs, session?.songs.versions) }
-        albums.onChange = { [weak self, weak session] in self?.publish(session, \.albums, session?.albums.versions) }
-        artists.onChange = { [weak self, weak session] in self?.publish(session, \.artists, session?.artists.versions) }
-        playlists.onChange = { [weak self, weak session] in self?.publishFailures(session) }
+        // `changed == false` (an empty flush) skips rebuilding the
+        // versions dictionary entirely; failures still publish.
+        songs.onChange = { [weak self, weak session] changed in
+            self?.publish(session, \.songs, changed ? session?.songs.versions : nil)
+        }
+        albums.onChange = { [weak self, weak session] changed in
+            self?.publish(session, \.albums, changed ? session?.albums.versions : nil)
+        }
+        artists.onChange = { [weak self, weak session] changed in
+            self?.publish(session, \.artists, changed ? session?.artists.versions : nil)
+        }
+        playlists.onChange = { [weak self, weak session] _ in self?.publishFailures(session) }
         return session
     }
 
-    private func publish<Value>(_ session: Session?, _ key: WritableKeyPath<Versions, Value>, _ value: Value?) {
-        guard let value, let session, session === self.session else { return }
-        versions[keyPath: key] = value
+    private func publish<Value: Equatable>(_ session: Session?, _ key: WritableKeyPath<Versions, Value>, _ value: Value?) {
+        guard let session, session === self.session else { return }
+        guard let value else { publishFailures(session); return }
+        // A flush whose arrivals merged into already-shown versions
+        // (a platform's duplicate, a slow page with nothing new) must
+        // not re-publish: every search row observing `versions` would
+        // re-render for no visible change.
+        if versions[keyPath: key] != value {
+            versions[keyPath: key] = value
+        }
         publishFailures(session)
     }
 
@@ -198,7 +213,9 @@ final class AggregateFeed<Item: Identifiable> where Item.ID == Int {
         var seen: Set<Int> = []
     }
 
-    var onChange: (() -> Void)?
+    /// Called after a flush; false when nothing arrived, so listeners
+    /// can skip rebuilding derived state and only publish failures.
+    var onChange: ((_ changed: Bool) -> Void)?
     private(set) var failed: Set<MusicProvider> = []
     private let providers: [MusicProvider]
     private let pageSize: Int
@@ -352,7 +369,7 @@ final class AggregateFeed<Item: Identifiable> where Item.ID == Int {
             for key in group.candidates[0].identity?.buckets ?? [] { buckets[key, default: []].append(groups.count) }
             groups.append(group)
         }
-        onChange?()
+        onChange?(!batch.isEmpty)
     }
 
     /// Compared with the first hit only, so small differences cannot chain.
