@@ -190,6 +190,14 @@ private struct AggregateFeatureCard: View, Equatable {
     @Environment(\.openDestination) private var openDestination
     @State private var isHovering = false
     @State private var hoverExit: Task<Void, Never>?
+    /// Set when a long press lifts the card for its context menu. The
+    /// system preview owns the scale; this only raises the card above
+    /// its neighbours while lifted, and is cleared (with a rebuild of
+    /// the card subtree, dropping any preview transform the system
+    /// left behind) as soon as the row is swiped, so the lifted card
+    /// never slides over its neighbours still enlarged.
+    @State private var isLongPressed = false
+    @State private var resetGeneration = 0
     private let player = PlayerService.shared
 
     init(feature: AggregateFeature) { self.feature = feature }
@@ -213,18 +221,33 @@ private struct AggregateFeatureCard: View, Equatable {
         .onDisappear {
             hoverExit?.cancel()
             isHovering = false
+            isLongPressed = false
         }
         .contextMenu { Button("播放", systemImage: "play.fill", action: play) }
         .accessibilityAction(named: "播放", play)
+        // Simultaneous, so the button, the context menu and the row's
+        // scrolling all keep their gestures; these only observe.
+        .simultaneousGesture(
+            LongPressGesture(minimumDuration: 0.4)
+                .onEnded { _ in isLongPressed = true }
+        )
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 12)
+                .onChanged { _ in resetLongPress() }
+        )
+        .zIndex(isLongPressed ? 1 : 0)
+        .id(resetGeneration)
     }
-    /// Set when a long press lifts the card for its context menu. The
-    /// system preview owns the scale; this only raises the card above
-    /// its neighbours while lifted, and is cleared (with a rebuild of
-    /// the card subtree, dropping any preview transform the system
-    /// left behind) as soon as the row is swiped, so the lifted card
-    /// never slides over its neighbours still enlarged.
-    @State private var isLongPressed = false
-    @State private var resetGeneration = 0
+
+    /// A swipe cancels the long-press state: zIndex back to the row's
+    /// order and a fresh card subtree (same size, cover seeded from
+    /// the memory cache), so no lifted scale/offset survives into
+    /// the scroll.
+    private func resetLongPress() {
+        guard isLongPressed else { return }
+        isLongPressed = false
+        resetGeneration += 1
+    }
 
     @ViewBuilder
     private var playButton: some View {
@@ -248,32 +271,9 @@ private struct AggregateFeatureCard: View, Equatable {
                 if !Task.isCancelled { isHovering = false }
             }
             return
-            isLongPressed = false
         }
         #endif
         isHovering = hovering
-        // Simultaneous, so the button, the context menu and the row's
-        // scrolling all keep their gestures; these only observe.
-        .simultaneousGesture(
-            LongPressGesture(minimumDuration: 0.4)
-                .onEnded { _ in isLongPressed = true }
-        )
-        .simultaneousGesture(
-            DragGesture(minimumDistance: 12)
-                .onChanged { _ in resetLongPress() }
-        )
-        .zIndex(isLongPressed ? 1 : 0)
-        .id(resetGeneration)
-    }
-
-    /// A swipe cancels the long-press state: zIndex back to the row's
-    /// order and a fresh card subtree (same size, cover seeded from
-    /// the memory cache), so no lifted scale/offset survives into
-    /// the scroll.
-    private func resetLongPress() {
-        guard isLongPressed else { return }
-        isLongPressed = false
-        resetGeneration += 1
     }
 
     private func open() {

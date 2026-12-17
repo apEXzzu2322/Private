@@ -2277,6 +2277,7 @@ struct NowPlayingScrubber: View {
     var onQualityPopoverChanged: ((Bool) -> Void)? = nil
     @EnvironmentObject private var player: PlayerService
     @ObservedObject private var clock = PlayerService.shared.clock
+    @ObservedObject private var cacheProgress = PlayerService.shared.cacheProgress
     @ObservedObject private var windowVisibility = MainWindowVisibility.shared
     @ObservedObject private var blurGate = LyricBlurGate.shared
     @Environment(\.scenePhase) private var scenePhase
@@ -2298,7 +2299,6 @@ struct NowPlayingScrubber: View {
     var body: some View {
         // Read the engine clock without publishing per-frame playback updates
         // to the rest of the player; see `refreshInterval(width:)` for the rate.
-    @ObservedObject private var cacheProgress = PlayerService.shared.cacheProgress
         // No TimelineView: on macOS a running one, whatever its schedule, kept
         // the hosting view re-laying out the whole window on every display
         // frame for as long as music played. A sleeping task bumps `tick`, and

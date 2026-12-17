@@ -199,6 +199,7 @@ struct PlatformPlaylistsView: View {
             .filter { !hiddenIDs.contains($0.id) }
         // The order the user set on the library page, within this platform.
         let playlists = LibraryPlaylistOrder.apply(LibraryPlaylistOrder.decode(storedOrder), to: entries).map(\.playlist)
+        let customNames = LibraryPlaylistCustomNames.decode(storedCustomNames)
         ScenePreservingScrollView {
             VStack(spacing: Theme.Spacing.section) {
                 if playlists.isEmpty && mode.loadingProviders.contains(provider) {
@@ -223,7 +224,6 @@ struct PlatformPlaylistsView: View {
                                     customRenaming = playlist
                                 } label: { Label("自定义名称", systemImage: "pencil") }
                                 Button {
-        let customNames = LibraryPlaylistCustomNames.decode(storedCustomNames)
                                     storedHidden = LibraryHiddenPlaylists.encode(
                                         hiddenIDs.union(["\(provider.rawValue):\(playlist.id)"]))
                                     ToastCenter.shared.show(String(localized: "歌单已隐藏，可在音乐库排序菜单中恢复"))
@@ -555,6 +555,12 @@ struct AggregateLibrarySections: View {
     private var playlistSection: some View {
         // Hidden playlists are filtered before layout, so merged, by-platform
         // and the reorder sheet (which receives these entries) all omit them.
+        // Decode/compute once per render, not once per card or sheet:
+        // hidden set, custom names and the default entry list are all
+        // reused below.
+        let hidden = hiddenIDs
+        let customNames = LibraryPlaylistCustomNames.decode(storedCustomNames)
+        let defaults = defaultEntries
         let entries = LibraryPlaylistOrder.apply(LibraryPlaylistOrder.decode(storedOrder),
                                                  to: defaults.filter { !hidden.contains($0.id) })
         // The aggregate liked playlist shows in both layouts: leading the
@@ -594,12 +600,6 @@ struct AggregateLibrarySections: View {
                 Button("保存") { if let entry = renaming { rename(entry) } }
                 Button("取消", role: .cancel) {}
             }
-        // Decode/compute once per render, not once per card or sheet:
-        // hidden set, custom names and the default entry list are all
-        // reused below.
-        let hidden = hiddenIDs
-        let customNames = LibraryPlaylistCustomNames.decode(storedCustomNames)
-        let defaults = defaultEntries
             .alert("修改名称", isPresented: $showAggregateRename) {
                 TextField("我喜欢的音乐", text: $aggregateRenameText)
                 Button("保存") {
@@ -731,6 +731,7 @@ struct AggregateLibrarySections: View {
 
     private func platformShelf(_ provider: MusicProvider, entries: [LibraryPlaylistEntry]) -> some View {
         let error = mode.libraries[provider]?.error
+        let customNames = LibraryPlaylistCustomNames.decode(storedCustomNames)
         return VStack(alignment: .leading, spacing: sectionSpacing) {
             PlatformSectionHeader(provider: provider, count: entries.count) {
                 openDestination(.platformPlaylists(provider))
@@ -773,7 +774,6 @@ struct AggregateLibrarySections: View {
                     }
                     .font(Theme.Typography.secondary)
                     .padding(.horizontal, inset)
-        let customNames = LibraryPlaylistCustomNames.decode(storedCustomNames)
                 }
             }
         }
