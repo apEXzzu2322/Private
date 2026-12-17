@@ -69,12 +69,14 @@ final class AggregateRoamingService: ObservableObject {
     /// Pure cross-platform round-robin interleaver & deduplicator (unit-tested).
     nonisolated static func interleaveAndDeduplicate(
         buckets: [[Track]],
-        excludingIDs: Set<Int> = [],
+        excludingIdentityKeys: Set<String> = [],
         excludingSignatures: Set<String> = [],
         limit: Int = 60
     ) -> [Track] {
         guard !buckets.isEmpty, limit > 0 else { return [] }
-        var seenIDs = excludingIDs
+        // Identity keys, not bare ids: the same numeric id on two
+        // platforms is two different songs and must not dedupe away.
+        var seenKeys = excludingIdentityKeys
         var seenSigs = excludingSignatures
         var result: [Track] = []
         let maxCount = buckets.map(\.count).max() ?? 0
@@ -82,7 +84,7 @@ final class AggregateRoamingService: ObservableObject {
             for bucket in buckets where row < bucket.count {
                 let track = bucket[row]
                 let sig = normalizedSignature(for: track)
-                guard seenIDs.insert(track.id).inserted, seenSigs.insert(sig).inserted else { continue }
+                guard seenKeys.insert(track.identityKey).inserted, seenSigs.insert(sig).inserted else { continue }
                 result.append(track)
                 if result.count >= limit { return result }
             }
@@ -156,7 +158,7 @@ final class AggregateRoamingService: ObservableObject {
         lastError = nil
         defer { isLoading = false }
 
-        let tracks = await fetchBatch(from: providers, excludingIDs: [], excludingSignatures: [])
+        let tracks = await fetchBatch(from: providers, excludingIdentityKeys: [], excludingSignatures: [])
         guard !tracks.isEmpty else {
             lastError = "暂时没有拉取到电台推荐歌曲，请稍后重试"
             ToastCenter.shared.show("暂时没有获取到聚合电台歌曲，请稍后重试")
@@ -167,24 +169,39 @@ final class AggregateRoamingService: ObservableObject {
         activeProviders = providers
         totalTracksQueued = tracks.count
         isActiveSession = true
-        player.play(tracks: tracks, source: .daily)
+        player.play(tracks: tracks, source: .daily, isAggregateRoaming: true)
         let summary = providers.map(\.name).joined(separator: " · ")
         ToastCenter.shared.show("已开启聚合电台（\(summary)，共 \(tracks.count) 首）")
         RunLog.info(.playback, "启动聚合电台：\(summary)，载入 \(tracks.count) 首")
     }
 
+    /// The queue was replaced by something else (a playlist, FM, a
+    /// reset): the radio session is over and must not keep claiming
+    /// the queue. Called by `PlayerService` on every non-roaming
+    /// queue replacement.
+    func endSession() {
+        guard isActiveSession else { return }
+        isActiveSession = false
+        activeProviders = []
+        totalTracksQueued = 0
+        seenTrackSignatures = []
+    }
+
     /// Appends another batch of deduplicated songs into the active queue.
     func appendMore(to player: PlayerService? = nil) async {
         let player = player ?? PlayerService.shared
-        guard !isLoading else { return }
+        guard isActiveSession, !isLoading else { return }
         let providers = selectedProviders
         guard !providers.isEmpty else { return }
         isLoading = true
         defer { isLoading = false }
 
-        let existingIDs = Set(player.queue.map(\.id) + player.playNextList.map(\.id))
-        let fresh = await fetchBatch(from: providers, excludingIDs: existingIDs,
+        let existingKeys = Set(player.queue.map(\.identityKey) + player.playNextList.map(\.identityKey))
+        let fresh = await fetchBatch(from: providers, excludingIdentityKeys: existingKeys,
                                      excludingSignatures: seenTrackSignatures)
+        // The queue may have been replaced while fetching; appending
+        // radio songs into someone else's queue is not a continuation.
+        guard isActiveSession else { return }
         guard !fresh.isEmpty else {
             ToastCenter.shared.show("已加载全部可用电台曲目")
             return
@@ -199,7 +216,7 @@ final class AggregateRoamingService: ObservableObject {
 
     private func fetchBatch(
         from providers: [MusicProvider],
-        excludingIDs: Set<Int>,
+        excludingIdentityKeys: Set<String>,
         excludingSignatures: Set<String>
     ) async -> [Track] {
         // Platforms answer side by side; a slow one never holds back the
@@ -216,7 +233,7 @@ final class AggregateRoamingService: ObservableObject {
         }
         return Self.interleaveAndDeduplicate(
             buckets: buckets,
-            excludingIDs: excludingIDs,
+            excludingIdentityKeys: excludingIdentityKeys,
             excludingSignatures: excludingSignatures,
             limit: 60
         )

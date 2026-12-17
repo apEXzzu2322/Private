@@ -543,6 +543,7 @@ final class PlayerService: ObservableObject {
         NowPlayingManager.shared.attach(to: self)
         networkObservation = DownloadManager.shared.$network.removeDuplicates().sink { [weak self] network in
             self?.networkState = network
+            self?.usesOfflineQueue = network.isKnown && !network.connected
         }
         observePrefetchInputs()
         setUpAutoMix()
@@ -705,8 +706,9 @@ final class PlayerService: ObservableObject {
     ///   lists that place in the Dock menu's recently played section; callers
     ///   playing an ad-hoc selection (search results, a single track) omit it.
     func play(tracks: [Track], source: PlaySource, startAt track: Track? = nil,
-              context: PlayContext? = nil) {
+              context: PlayContext? = nil, isAggregateRoaming: Bool = false) {
         guard !tracks.isEmpty else { return }
+        if !isAggregateRoaming { AggregateRoamingService.shared.endSession() }
         RunLog.info(.playback, "播放列表 \(tracks.count) 首，从 \(PlaybackDiagnostics.name(track ?? tracks[0])) 开始")
         tracks.forEach { PlatformCatalogStore.shared.restore($0) }
         if let context { recordRecent(context) }
@@ -851,6 +853,48 @@ final class PlayerService: ObservableObject {
     func next() {
         RunLog.info(.playback, "下一首（当前 \(currentTrack?.id ?? 0)）")
         advanceToNext(userInitiated: true)
+    }
+
+    /// The step a manual `next()` would take right now, decided by
+    /// the same plan `advanceToNext` executes, so previews and
+    /// swipe affordances can never promise a different song.
+    private var nextAdvanceStep: PlaybackAdvancePlan.Next {
+        PlaybackAdvancePlan.next(
+            queueCount: activeQueue.count, currentIndex: currentIndex,
+            hasPlayNext: !playNextList.isEmpty, isFM: isFMMode,
+            offlineHasCandidates: usesOfflineQueue && hasNextCandidates,
+            repeatMode: repeatMode, qishuiFeed: source.qishuiFeed,
+            isLoadingQishuiFeed: isLoadingQishuiFeed)
+    }
+
+    /// The song a manual `next()` would land on, when knowable ahead
+    /// of time. Nil when it is not: offline (the first stored song,
+    /// skipping undownloaded ones), an FM refill or Qishui
+    /// continuation still to load, a Qishui batch already loading
+    /// (`next()` waits), or the queue end. Repeat-one does not
+    /// change a manual skip; it only replays on natural end.
+    var nextPreviewTrack: Track? {
+        switch nextAdvanceStep {
+        case .playNext: return playNextList.first
+        case .queue(let index):
+            return activeQueue.indices.contains(index) ? activeQueue[index] : nil
+        case .personalFM:
+            return fmLoadID == nil ? fmUpcoming.first : nil
+        case .offline, .loadMoreQishui, .waitForQishui, .endOfQueue, .idle:
+            return nil
+        }
+    }
+
+    /// Whether a manual `next()` would do anything at all: false at
+    /// the queue end and while a Qishui batch / FM refill is loading
+    /// (`next()` waits or is dropped), true for the no-preview
+    /// continuations a flick still skips into.
+    var canAdvanceToNext: Bool {
+        switch nextAdvanceStep {
+        case .personalFM: return fmLoadID == nil
+        case .waitForQishui, .endOfQueue, .idle: return false
+        case .offline, .playNext, .queue, .loadMoreQishui: return true
+        }
     }
 
     func previous() {
@@ -1686,6 +1730,7 @@ final class PlayerService: ObservableObject {
             if switchesScene { fmUpcoming = [] }
             qqFMSceneID = qqScene?.id
         }
+        AggregateRoamingService.shared.endSession()
         qishuiContinuation.reset()
         qishuiFeedDrained = false
         recordRecent(.fm)
@@ -1772,12 +1817,7 @@ final class PlayerService: ObservableObject {
             isManualGaplessPromote = false
             if promoted { return }
         }
-        let step = PlaybackAdvancePlan.next(
-            queueCount: activeQueue.count, currentIndex: currentIndex,
-            hasPlayNext: !playNextList.isEmpty, isFM: isFMMode,
-            offlineHasCandidates: usesOfflineQueue && !nextCandidates().isEmpty,
-            repeatMode: repeatMode, qishuiFeed: source.qishuiFeed,
-            isLoadingQishuiFeed: isLoadingQishuiFeed)
+        let step = nextAdvanceStep
         switch step {
         case .offline:
             pendingAutoAdvance = !userInitiated
@@ -3069,7 +3109,20 @@ final class PlayerService: ObservableObject {
 
     /// The signed-in account a quality switch started under.
     private var offlineAccountScope: String? { AccountStore.shared.offlineScope }
-    private var usesOfflineQueue: Bool { networkState.isKnown && !networkState.connected }
+    /// Published so artwork previews re-derive when connectivity
+    /// drops: offline, `next()` skips to the first stored song, so
+    /// the immediate queue neighbour is no longer the preview.
+    @Published private(set) var usesOfflineQueue = false
+
+    /// Whether `nextCandidates()` would be non-empty, without
+    /// building it: previews evaluate this on every render.
+    private var hasNextCandidates: Bool {
+        if isFMMode { return !fmUpcoming.isEmpty }
+        if !playNextList.isEmpty { return true }
+        if currentIndex + 1 < activeQueue.count { return true }
+        return repeatMode == .all && source.qishuiFeed == nil
+            && activeQueue.indices.contains(currentIndex)
+    }
 
     private func nextCandidates() -> [PlaybackQueueCandidate] {
         PlaybackQueuePlan.next(queue: activeQueue, currentIndex: currentIndex, inserted: playNextList,
@@ -3460,6 +3513,7 @@ final class PlayerService: ObservableObject {
     func resume(_ session: PlaybackSession) throws {
         let accountID = AccountStore.shared.authenticatedAccountID
         try session.validateAccess(accountID: accountID)
+        AggregateRoamingService.shared.endSession()
         scrobbleIfNeeded(completed: false)
         pause()
         applyPlaybackSession(session)
@@ -3508,6 +3562,7 @@ final class PlayerService: ObservableObject {
     }
 
     func resetForMusicAccountChange() {
+        AggregateRoamingService.shared.endSession()
         suspendForAccountChange()
         qishuiContinuation.reset()
         qishuiFeedDrained = false

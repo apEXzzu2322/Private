@@ -129,6 +129,22 @@ struct MotionCoverTests {
         #expect(MotionCoverFetcher.storefrontCode(in: URL(string: "https://music.apple.com/search?term=a")) == nil)
     }
 
+    @MainActor @Test func staleStagingPartialsArePrunedOnInit() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("motion-staging-\(UUID())", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let stale = directory.appendingPathComponent("staging-old.partial")
+        let fresh = directory.appendingPathComponent("staging-new.partial")
+        try Data([1]).write(to: stale)
+        try Data([1]).write(to: fresh)
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date().addingTimeInterval(-3600)], ofItemAtPath: stale.path)
+        _ = MotionCoverStore(directory: directory)
+        #expect(!FileManager.default.fileExists(atPath: stale.path))
+        #expect(FileManager.default.fileExists(atPath: fresh.path))
+    }
+
     // MARK: Live, opt-in
 
     /// `CODA_LIVE_MOTION=1 swift test --filter MotionCoverTests`

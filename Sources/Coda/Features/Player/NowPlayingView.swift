@@ -258,7 +258,7 @@ struct NowPlayingView: View {
                 // would tint a swipe with the previous song.
                 ArtworkSwipeTintLayer(
                     model: artworkSwipeOffset,
-                    currentColors: artworkSwipeOffset.current?.trackID == player.currentTrack?.id
+                    currentColors: artworkSwipeOffset.current?.identityKey == player.currentTrack?.identityKey
                         ? artworkSwipeOffset.current?.colors : nil)
                 if let cover = motionCover.cover, usesPortraitLayout(size: size) {
                     // Mounted but paused behind the lyrics, so returning to the
@@ -337,12 +337,12 @@ struct NowPlayingView: View {
             artworkSwipeOffset.current = nil
             return
         }
-        var snapshot = artworkSwipeOffset.current?.trackID == track.id
+        var snapshot = artworkSwipeOffset.current?.identityKey == track.identityKey
             ? artworkSwipeOffset.current!
-            : ArtworkSwipeSnapshot(trackID: track.id, title: track.name,
+            : ArtworkSwipeSnapshot(identityKey: track.identityKey, title: track.name,
                                    artist: track.artistNames)
         if snapshot.image == nil, let held = artworkSwipeOffset.heldImage,
-           held.trackID == track.id {
+           held.identityKey == track.identityKey {
             snapshot.image = held.image
         }
         if let image { snapshot.image = image }
@@ -357,37 +357,25 @@ struct NowPlayingView: View {
         ).map { player.activeQueue[$0] }
     }
 
-    /// The song `next()` would land on, when knowable ahead of time.
-    /// FM refill and Qishui continuation have no preview; the card
-    /// rubber-bands there and a flick still skips.
-    private var swipeNextTrack: Track? {
-        if player.isFMMode { return player.fmUpcoming.first }
-        if let inserted = player.playNextList.first { return inserted }
-        if player.activeQueue.indices.contains(player.currentIndex + 1) {
-            return player.activeQueue[player.currentIndex + 1]
-        }
-        // A Qishui feed never wraps to the queue head: at its last
-        // loaded track `next()` continues the feed instead.
-        if player.repeatMode == .all, player.activeQueue.count > 1,
-           player.source.qishuiFeed == nil {
-            return player.activeQueue.first
-        }
-        return nil
-    }
+    /// The song `next()` would land on, when knowable ahead of time
+    /// (see `PlayerService.nextPreviewTrack`): offline skips,
+    /// FM/Qishui continuations and waits have no preview; the card
+    /// rubber-bands there and a flick still skips where it can.
+    private var swipeNextTrack: Track? { player.nextPreviewTrack }
 
     private struct SwipeNeighborKey: Equatable {
-        let currentID: Int?
-        let previousID: Int?
+        let currentKey: String?
+        let previousKey: String?
         let previousPic: String?
-        let nextID: Int?
+        let nextKey: String?
         let nextPic: String?
     }
 
     private var swipeNeighborKey: SwipeNeighborKey {
-        SwipeNeighborKey(currentID: player.currentTrack?.id,
-                         previousID: swipePreviousTrack?.id,
+        SwipeNeighborKey(currentKey: player.currentTrack?.identityKey,
+                         previousKey: swipePreviousTrack?.identityKey,
                          previousPic: swipePreviousTrack?.album.picUrl,
-                         nextID: swipeNextTrack?.id,
+                         nextKey: swipeNextTrack?.identityKey,
                          nextPic: swipeNextTrack?.album.picUrl)
     }
 
@@ -398,26 +386,26 @@ struct NowPlayingView: View {
         let previousTrack = swipePreviousTrack
         let nextTrack = swipeNextTrack
         artworkSwipeOffset.previous = previousTrack.map {
-            ArtworkSwipeSnapshot(trackID: $0.id, title: $0.name, artist: $0.artistNames)
+            ArtworkSwipeSnapshot(identityKey: $0.identityKey, title: $0.name, artist: $0.artistNames)
         }
         artworkSwipeOffset.next = nextTrack.map {
-            ArtworkSwipeSnapshot(trackID: $0.id, title: $0.name, artist: $0.artistNames)
+            ArtworkSwipeSnapshot(identityKey: $0.identityKey, title: $0.name, artist: $0.artistNames)
         }
         async let previousLoaded = Self.loadSwipeSnapshot(previousTrack)
         async let nextLoaded = Self.loadSwipeSnapshot(nextTrack)
         let (previous, next) = await (previousLoaded, nextLoaded)
         guard !Task.isCancelled else { return }
-        if let previous, artworkSwipeOffset.previous?.trackID == previous.trackID {
+        if let previous, artworkSwipeOffset.previous?.identityKey == previous.identityKey {
             artworkSwipeOffset.previous = previous
         }
-        if let next, artworkSwipeOffset.next?.trackID == next.trackID {
+        if let next, artworkSwipeOffset.next?.identityKey == next.identityKey {
             artworkSwipeOffset.next = next
         }
     }
 
     private static func loadSwipeSnapshot(_ track: Track?) async -> ArtworkSwipeSnapshot? {
         guard let track else { return nil }
-        var snapshot = ArtworkSwipeSnapshot(trackID: track.id, title: track.name,
+        var snapshot = ArtworkSwipeSnapshot(identityKey: track.identityKey, title: track.name,
                                             artist: track.artistNames)
         guard let picUrl = track.album.picUrl,
               let url = picUrl.resizedImageURL(1024) else { return snapshot }
@@ -798,7 +786,7 @@ struct NowPlayingView: View {
             let displayedFrame = frame.insetBy(dx: pausedInset, dy: pausedInset)
             let motionReady = motionCover.isReady(for: player.currentTrack)
             PortraitSwipeableArtwork(model: artworkSwipeOffset, image: artworkImage,
-                                     trackID: player.currentTrack?.id,
+                                     identityKey: player.currentTrack?.identityKey,
                                      isArtworkPage: expanded, isPlaying: player.isPlaying,
                                      cardWidth: displayedFrame.width,
                                      motionReady: expanded && motionReady)
@@ -1464,13 +1452,9 @@ struct NowPlayingView: View {
     }
 
     private var canSwipeToNext: Bool {
-        // The last loaded Qishui track still swipes: `next()`
-        // continues the feed even though no preview card exists.
-        player.isFMMode || !player.playNextList.isEmpty
-            || player.activeQueue.indices.contains(player.currentIndex + 1)
-            || player.source.qishuiFeed?.hasMore == true
-            || (player.repeatMode == .all && !player.activeQueue.isEmpty
-                && player.source.qishuiFeed == nil)
+        // No-preview continuations (FM refill, Qishui feed, offline
+        // skip) still swipe; waits and the queue end do not.
+        player.canAdvanceToNext
     }
 
     /// Landscape artwork: swipe left/right to skip, tap to minimize now playing.
@@ -1494,7 +1478,7 @@ struct NowPlayingView: View {
                 shadowY: 18,
                 neighborBaseScale: player.isPlaying ? 1 : 0.95,
                 liveImage: artworkImage,
-                liveTrackID: player.currentTrack?.id
+                liveIdentityKey: player.currentTrack?.identityKey
             ) { displayed in
                 artworkSurface(size: size, cornerRadius: cornerRadius, image: displayed)
             }
@@ -2606,7 +2590,7 @@ private struct DesktopPlayerHandle: View {
 private struct PortraitSwipeableArtwork: View {
     @ObservedObject var model: ArtworkSwipeOffsetModel
     let image: PlatformImage?
-    let trackID: Int?
+    let identityKey: String?
     let isArtworkPage: Bool
     let isPlaying: Bool
     let cardWidth: CGFloat
@@ -2623,7 +2607,7 @@ private struct PortraitSwipeableArtwork: View {
                 shadowY: isPlaying ? 15 : 8,
                 motionCoverReady: motionReady,
                 liveImage: image,
-                liveTrackID: trackID
+                liveIdentityKey: identityKey
             ) { displayed in
                 NowPlayingPortraitArtwork(image: displayed, isArtworkPage: true,
                                           isPlaying: isPlaying)

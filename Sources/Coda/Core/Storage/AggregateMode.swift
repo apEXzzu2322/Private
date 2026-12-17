@@ -12,6 +12,13 @@ final class AggregateMode: ObservableObject {
         let userID: String
         var playlists: [PlaylistSummary] = []
         var likedIDs: Set<Int> = []
+        /// Whether each list has actually loaded at least once. An empty
+        /// loaded list is authoritative (the user deleted/unliked
+        /// everything); an empty unloaded one is still loading and the
+        /// cache may stand in. Without the distinction, emptying a list
+        /// resurrected the cached copy.
+        var playlistsLoaded = false
+        var likedLoaded = false
         var error: String?
     }
 
@@ -125,8 +132,10 @@ final class AggregateMode: ObservableObject {
             // still signed in, so it must not drop out of `providers` (its
             // shelf and avatar vanished, then flickered back) meanwhile.
             guard account.hasAuthCookie else { return nil }
+            // Only the live session's own account: falling back to the
+            // last saved account could name a different person than the
+            // cookie in use, mixing their library into this platform.
             return manager.liveUserID(of: provider)
-                ?? manager.accounts.last(where: { $0.provider == provider })?.userID
         }
         guard let live = manager.liveUserID(of: provider),
               manager.accounts.contains(where: { $0.provider == provider && $0.userID == live }) else { return nil }
@@ -202,7 +211,11 @@ final class AggregateMode: ObservableObject {
         guard target != account.provider || !account.hasAuthCookie else { return false }
         let owned = manager.accounts.filter { $0.provider == target }
         let live = manager.liveUserID(of: target)
-        guard let item = owned.first(where: { $0.userID == live }) ?? owned.last else { return false }
+        // A live session belonging to no saved account is left alone:
+        // adopting the last saved one would silently switch accounts.
+        // With no live session, the last saved account is the candidate.
+        guard let item = live == nil ? owned.last
+            : owned.first(where: { $0.userID == live }) else { return false }
         do { try await manager.makeBase(item) } catch { return false }
         return true
     }
@@ -253,6 +266,7 @@ final class AggregateMode: ObservableObject {
                 let playlists = try await MusicLibrary.userPlaylists(uid: uid)
                 guard accepts(ticket, gate, provider, userID) else { return }
                 libraries[provider]?.playlists = playlists.map(PlatformCatalogStore.shared.applyingLikedCover)
+                libraries[provider]?.playlistsLoaded = true
                 account.objectWillChange.send()
                 let liked: [Int]
                 if provider == .netease || provider == .qq {
@@ -261,7 +275,10 @@ final class AggregateMode: ObservableObject {
                     liked = try await MusicLibrary.playlistDetail(id: list.id).playlist.tracks.map(\.id)
                 } else { liked = [] }
                 guard accepts(ticket, gate, provider, userID) else { return }
-                if pendingLikes.isEmpty { libraries[provider]?.likedIDs = Set(liked) }
+                if pendingLikes.isEmpty {
+                    libraries[provider]?.likedIDs = Set(liked)
+                    libraries[provider]?.likedLoaded = true
+                }
                 if provider != .netease, let current = libraries[provider]?.playlists {
                     let covered = current.map(PlatformCatalogStore.shared.applyingLikedCover)
                     if covered != current { libraries[provider]?.playlists = covered }
@@ -285,11 +302,21 @@ final class AggregateMode: ObservableObject {
     /// Mirrors the base platform's freshly loaded library into the cache, so
     /// rotating the order away and back seeds from it (see `refresh`).
     func rememberBaseLibrary() {
-        guard let userID = userID(of: account.provider), !account.userPlaylists.isEmpty else { return }
+        guard let userID = userID(of: account.provider) else { return }
+        // Only lists that have loaded mirror over, empty included:
+        // deleting the last playlist / unliking the last song must
+        // clear the cache, while a still-loading empty list must not.
+        guard account.playlistsLoaded || account.likedLoaded else { return }
         var library = libraries[account.provider]?.userID == userID
             ? libraries[account.provider]! : Library(userID: userID)
-        library.playlists = account.userPlaylists
-        if !account.likedTrackIDs.isEmpty { library.likedIDs = account.likedTrackIDs }
+        if account.playlistsLoaded {
+            library.playlists = account.userPlaylists
+            library.playlistsLoaded = true
+        }
+        if account.likedLoaded {
+            library.likedIDs = account.likedTrackIDs
+            library.likedLoaded = true
+        }
         libraries[account.provider] = library
     }
 
@@ -300,7 +327,8 @@ final class AggregateMode: ObservableObject {
         // (userID mismatch) never does.
         let cached = libraries[provider].flatMap { $0.userID == userID(of: provider) ? $0.playlists : nil } ?? []
         let all = provider == account.provider
-            ? (account.userPlaylists.isEmpty ? cached : account.userPlaylists)
+            ? (account.playlistsLoaded || !account.userPlaylists.isEmpty
+                ? account.userPlaylists : cached)
             : libraries[provider]?.playlists ?? []
         let liked = provider == account.provider ? account.likedSongsPlaylist?.id : all.first(where: \.isLikedSongsList)?.id
         return all.filter { $0.id == liked }
@@ -333,7 +361,7 @@ final class AggregateMode: ObservableObject {
 
     func likedIDs(of provider: MusicProvider) -> Set<Int> {
         guard provider == account.provider else { return libraries[provider]?.likedIDs ?? [] }
-        if !account.likedTrackIDs.isEmpty { return account.likedTrackIDs }
+        if account.likedLoaded || !account.likedTrackIDs.isEmpty { return account.likedTrackIDs }
         let cached = libraries[provider]
         return cached?.userID == userID(of: provider) ? cached?.likedIDs ?? [] : []
     }
@@ -365,6 +393,7 @@ final class AggregateMode: ObservableObject {
 
     private func set(_ trackID: Int, liked: Bool, on provider: MusicProvider) {
         if liked { libraries[provider]?.likedIDs.insert(trackID) } else { libraries[provider]?.likedIDs.remove(trackID) }
+        libraries[provider]?.likedLoaded = true
         likedRevision += 1
         account.objectWillChange.send()
     }
@@ -375,17 +404,20 @@ final class AggregateMode: ObservableObject {
         guard libraries[provider] != nil else { return }
         libraries[provider]?.playlists.removeAll { $0.id == playlist.id }
         libraries[provider]?.playlists.insert(playlist, at: 0)
+        libraries[provider]?.playlistsLoaded = true
         gates[provider]?.invalidate()
     }
 
     func rename(playlistID: Int, name: String, on provider: MusicProvider) {
         guard let index = libraries[provider]?.playlists.firstIndex(where: { $0.id == playlistID }) else { return }
         libraries[provider]?.playlists[index].name = name
+        libraries[provider]?.playlistsLoaded = true
         gates[provider]?.invalidate()
     }
 
     func remove(playlistID: Int, on provider: MusicProvider) {
         libraries[provider]?.playlists.removeAll { $0.id == playlistID }
+        libraries[provider]?.playlistsLoaded = true
         gates[provider]?.invalidate()
     }
 }

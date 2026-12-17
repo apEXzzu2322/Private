@@ -198,6 +198,11 @@ private struct AggregateFeatureCard: View, Equatable {
     /// never slides over its neighbours still enlarged.
     @State private var isLongPressed = false
     @State private var resetGeneration = 0
+    /// Drops the raised zIndex once the context menu has presented.
+    /// SwiftUI's context menu reports no dismissal, so without this
+    /// the card stayed raised above its neighbours for good after
+    /// the menu closed (until a swipe happened to reset it).
+    @State private var longPressReset: Task<Void, Never>?
     private let player = PlayerService.shared
 
     init(feature: AggregateFeature) { self.feature = feature }
@@ -220,6 +225,7 @@ private struct AggregateFeatureCard: View, Equatable {
         .scrollAwareHover(perform: hover)
         .onDisappear {
             hoverExit?.cancel()
+            longPressReset?.cancel()
             isHovering = false
             isLongPressed = false
         }
@@ -229,7 +235,22 @@ private struct AggregateFeatureCard: View, Equatable {
         // scrolling all keep their gestures; these only observe.
         .simultaneousGesture(
             LongPressGesture(minimumDuration: 0.4)
-                .onEnded { _ in isLongPressed = true }
+                .onEnded { _ in
+                    isLongPressed = true
+                    // The lift only needs the raised zIndex while
+                    // the menu presents; after that the preview is
+                    // the system's own layer and the card underneath
+                    // can return to row order, so closing the menu
+                    // (whenever that is) never leaves it raised.
+                    // No subtree rebuild here: that would tear down
+                    // the menu's source view mid-presentation.
+                    longPressReset?.cancel()
+                    longPressReset = Task {
+                        try? await Task.sleep(for: .milliseconds(800))
+                        guard !Task.isCancelled else { return }
+                        isLongPressed = false
+                    }
+                }
         )
         .simultaneousGesture(
             DragGesture(minimumDistance: 12)
@@ -244,6 +265,7 @@ private struct AggregateFeatureCard: View, Equatable {
     /// the memory cache), so no lifted scale/offset survives into
     /// the scroll.
     private func resetLongPress() {
+        longPressReset?.cancel()
         guard isLongPressed else { return }
         isLongPressed = false
         resetGeneration += 1

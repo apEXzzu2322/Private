@@ -5,7 +5,10 @@ import SwiftUI
 /// card, crossfade the title and tint the background without touching
 /// the player while a finger is down.
 struct ArtworkSwipeSnapshot {
-    let trackID: Int
+    /// Cross-platform identity (`Track.identityKey`): a bare id
+    /// would let another platform's same-id song inherit this
+    /// snapshot's cover/title.
+    let identityKey: String
     let title: String
     let artist: String
     var image: PlatformImage?
@@ -65,7 +68,7 @@ final class ArtworkSwipeOffsetModel: ObservableObject {
     /// The incoming card's image, held after a commit until the
     /// player page's own artwork load catches up, so the landed card
     /// never flashes the placeholder.
-    var heldImage: (trackID: Int, image: PlatformImage)?
+    var heldImage: (identityKey: String, image: PlatformImage)?
 
     /// Signed swipe progress in pages, clamped to one page either way.
     var progress: CGFloat {
@@ -98,8 +101,8 @@ final class ArtworkSwipeOffsetModel: ObservableObject {
     func rotateAfterCommit(_ frozen: Frozen) {
         let incoming = frozen.direction < 0 ? frozen.next : frozen.previous
         guard let incoming else { return }
-        let stale = previous?.trackID == frozen.previous?.trackID
-            && next?.trackID == frozen.next?.trackID
+        let stale = previous?.identityKey == frozen.previous?.identityKey
+            && next?.identityKey == frozen.next?.identityKey
         guard stale else { return }
         if frozen.direction < 0 {
             previous = frozen.current
@@ -110,7 +113,7 @@ final class ArtworkSwipeOffsetModel: ObservableObject {
         }
         current = incoming
         if let image = incoming.image {
-            heldImage = (incoming.trackID, image)
+            heldImage = (incoming.identityKey, image)
         }
     }
 

@@ -284,7 +284,7 @@ struct IOSMiniPlayerBar: View {
                 next: presentation.isInline ? nextTrackSnapshot : nil,
                 isInline: presentation.isInline,
                 isFMMode: player.isFMMode,
-                hasContinuation: player.source.qishuiFeed?.hasMore == true,
+                hasContinuation: player.canAdvanceToNext && player.nextPreviewTrack == nil,
                 hasCurrentTrack: player.hasCurrentTrack,
                 artworkSize: artworkSize,
                 accessibilityLabel: nowPlayingAccessibilityLabel,
@@ -325,7 +325,7 @@ struct IOSMiniPlayerBar: View {
 
     private var currentTrackSnapshot: MiniPlayerTrackSnapshot {
         MiniPlayerTrackSnapshot(
-            id: player.currentTrack?.id ?? 0,
+            identityKey: player.currentTrack?.identityKey ?? "none",
             name: player.currentTrack?.name ?? String(localized: "未在播放"),
             artistNames: player.currentTrack?.artistNames ?? "Coda",
             picUrl: player.currentTrack?.album.picUrl
@@ -343,22 +343,10 @@ struct IOSMiniPlayerBar: View {
     }
 
     private var nextTrackSnapshot: MiniPlayerTrackSnapshot? {
-        if let first = player.playNextList.first {
-            return MiniPlayerTrackSnapshot(track: first)
-        }
-        let nextIndex = player.currentIndex + 1
-        if player.activeQueue.indices.contains(nextIndex) {
-            return MiniPlayerTrackSnapshot(track: player.activeQueue[nextIndex])
-        }
-        if player.isFMMode, let firstFM = player.fmUpcoming.first {
-            return MiniPlayerTrackSnapshot(track: firstFM)
-        }
-        // A Qishui feed never wraps to the queue head.
-        if player.repeatMode == .all, player.source.qishuiFeed == nil,
-           let first = player.activeQueue.first {
-            return MiniPlayerTrackSnapshot(track: first)
-        }
-        return nil
+        // Same preview the player page shows: the song a manual
+        // next() would land on, nil for offline/FM/Qishui
+        // continuations and waits.
+        player.nextPreviewTrack.map(MiniPlayerTrackSnapshot.init(track:))
     }
 
     private var artworkSize: CGFloat {
@@ -417,20 +405,22 @@ struct IOSMiniPlayerBar: View {
 }
 
 private struct MiniPlayerTrackSnapshot: Equatable {
-    let id: Int
+    /// Cross-platform identity, not the bare id: another platform's
+    /// same-id song must not compare equal and keep this cover.
+    let identityKey: String
     let name: String
     let artistNames: String
     let picUrl: String?
 
-    init(id: Int, name: String, artistNames: String, picUrl: String?) {
-        self.id = id
+    init(identityKey: String, name: String, artistNames: String, picUrl: String?) {
+        self.identityKey = identityKey
         self.name = name
         self.artistNames = artistNames
         self.picUrl = picUrl
     }
 
     init(track: Track) {
-        self.id = track.id
+        self.identityKey = track.identityKey
         self.name = track.name
         self.artistNames = track.artistNames
         self.picUrl = track.album.picUrl
@@ -446,8 +436,10 @@ private struct MiniPlayerSwipeCarousel: View {
     let next: MiniPlayerTrackSnapshot?
     let isInline: Bool
     let isFMMode: Bool
-    /// Qishui feed continuation: no preview card, but a committed
-    /// swipe still advances (like FM refill).
+    /// No-preview advance (Qishui/FM continuation, offline skip):
+    /// no preview card, but a committed swipe still advances.
+    /// False while a continuation is already loading (`next()`
+    /// would wait), so the swipe springs back instead.
     var hasContinuation: Bool = false
     let hasCurrentTrack: Bool
     let artworkSize: CGFloat
@@ -865,7 +857,7 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
                     // must still travel visibly, or the last track
                     // reads as unswipeable.
                     dx = hasNext ? max(-pw, translation.x)
-                        : rubberBand(translation.x, limit: (isFMMode || hasContinuation) ? 44 : 18)
+                        : rubberBand(translation.x, limit: hasContinuation ? 44 : 18)
                 } else {
                     dx = hasPrev ? min(pw, translation.x) : rubberBand(translation.x, limit: 14)
                 }
@@ -920,8 +912,12 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
                 let threshold = pw * 0.28
                 let velocityThreshold: CGFloat = 320
 
+                // Velocity alone never triggers: the drag itself
+                // must already head the same way, or a flick back
+                // toward centre at release (fast vx, dx still
+                // positive / barely moved) skipped by mistake.
                 let triggeredNext = (hasNext && (dx <= -threshold || (dx < -16 && vx <= -velocityThreshold)))
-                    || (!hasNext && (isFMMode || hasContinuation) && (dx <= -36 || vx <= -360))
+                    || (!hasNext && hasContinuation && (dx <= -36 || (dx < -16 && vx <= -360)))
                 let triggeredPrev = hasPrev && (dx >= threshold || (dx > 16 && vx >= velocityThreshold))
 
                 if (triggeredNext && hasNext) || (triggeredPrev && hasPrev) {
@@ -959,7 +955,7 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
                     } else {
                         onPrevious?()
                     }
-                } else if triggeredNext && (isFMMode || hasContinuation) {
+                } else if triggeredNext && hasContinuation {
                     haptic.impactOccurred()
                     onNext?()
                     springBack()

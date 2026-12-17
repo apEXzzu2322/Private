@@ -36,6 +36,25 @@ final class MotionCoverStore {
         self.fetcher = fetcher
         self.now = now
         entries = (try? JSONDecoder().decode([String: Entry].self, from: Data(contentsOf: Self.index(in: directory)))) ?? [:]
+        pruneStaleStaging()
+    }
+
+    /// A download killed mid-flight (app terminated, crash) leaves
+    /// its `staging-*.partial` behind forever: `trim` only counts
+    /// mp4s. Downloads time out in two minutes, so a partial older
+    /// than ten is certainly orphaned; a younger one may belong to
+    /// a lookup still running and is left alone.
+    private func pruneStaleStaging() {
+        let cutoff = now().addingTimeInterval(-600)
+        let keys: Set<URLResourceKey> = [.contentModificationDateKey]
+        let files = (try? FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: Array(keys))) ?? []
+        for file in files where file.pathExtension == "partial" {
+            let modified = (try? file.resourceValues(forKeys: keys))?.contentModificationDate
+            if let modified, modified < cutoff {
+                try? FileManager.default.removeItem(at: file)
+            }
+        }
     }
 
     private static func index(in directory: URL) -> URL { directory.appendingPathComponent("index.json") }
@@ -192,7 +211,18 @@ final class MotionCoverStore {
                     // A concurrent lookup for the same video won.
                     try? FileManager.default.removeItem(at: staging)
                 } else {
-                    try FileManager.default.moveItem(at: staging, to: url)
+                    do {
+                        try FileManager.default.moveItem(at: staging, to: url)
+                    } catch {
+                        try? FileManager.default.removeItem(at: staging)
+                        // The target appeared between the check and
+                        // the move: that is success, not a failure —
+                        // throwing would poison the failure cache
+                        // for a video that is right there.
+                        if !FileManager.default.fileExists(atPath: url.path) {
+                            throw error
+                        }
+                    }
                 }
             }
             // Cleared meanwhile: leave nothing behind. (The file at
@@ -240,6 +270,7 @@ final class MotionCoverStore {
 
     /// Drops the videos unused for longest once the folder outgrows its limit.
     private func trim(keeping current: String) {
+        pruneStaleStaging()
         let keys: Set<URLResourceKey> = [.fileSizeKey, .contentModificationDateKey]
         let files = ((try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(keys))) ?? [])
             .filter { $0.pathExtension == "mp4" }

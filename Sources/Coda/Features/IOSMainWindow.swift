@@ -852,6 +852,13 @@ public struct IOSMainWindow: View {
     /// commits; cancelling restores the original tab untouched,
     /// pushed search state included.
     @State private var tabSwipePreview: TabSwipePreview?
+    /// Generation of the current/last preview and of the one whose
+    /// deferred finish is still queued: a grab before that queued
+    /// turn runs starts a fresh preview instead of retargeting the
+    /// finishing one, and the old turn then cannot clear the new
+    /// preview or re-apply its entry side effects to it.
+    @State private var tabSwipePreviewGeneration = 0
+    @State private var tabSwipeFinishingGeneration: Int?
     @State private var previousSelectedTab: IOSTab = .home
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -1361,13 +1368,21 @@ public struct IOSMainWindow: View {
     /// that side; the edge tabs rubber-band with no preview page.
     private func beginOrChangeTabSwipePreview(_ direction: Int) -> Bool {
         let tabs: [IOSTab] = [.home, .explore, .search]
-        let from = tabSwipePreview?.from ?? selectedTab
+        // A preview whose finish is already queued is over: this
+        // grab starts fresh from the tab actually selected, rather
+        // than retargeting the finishing preview (whose queued turn
+        // would then kill this one and clear search under it).
+        let finishing = tabSwipePreview != nil
+            && tabSwipePreview?.generation == tabSwipeFinishingGeneration
+        let from = finishing ? selectedTab : (tabSwipePreview?.from ?? selectedTab)
         guard let index = tabs.firstIndex(of: from) else { return false }
         let target = tabs.indices.contains(index + direction)
             ? tabs[index + direction] : nil
-        if tabSwipePreview == nil {
+        if tabSwipePreview == nil || finishing {
             guard tabSwipeEnabled else { return false }
-            tabSwipePreview = TabSwipePreview(from: from, to: target)
+            tabSwipePreviewGeneration += 1
+            tabSwipePreview = TabSwipePreview(from: from, to: target,
+                                              generation: tabSwipePreviewGeneration)
         } else {
             tabSwipePreview?.to = target
         }
@@ -1397,7 +1412,9 @@ public struct IOSMainWindow: View {
     private func finishTabSwipePreview(commit: Bool) {
         tabSwipeModel.offset = 0
         tabSwipeModel.direction = 0
-        guard let preview = tabSwipePreview else { return }
+        guard let preview = tabSwipePreview,
+              preview.generation != tabSwipeFinishingGeneration else { return }
+        tabSwipeFinishingGeneration = preview.generation
         let committedTarget = commit ? preview.to : nil
         if let target = committedTarget, target != preview.from {
             if !usesNativeTabPages {
@@ -1411,7 +1428,17 @@ public struct IOSMainWindow: View {
         // back into search would clear its query and a commit would
         // apply the entry side effects twice.
         DispatchQueue.main.async {
-            tabSwipePreview = nil
+            // Only clear the preview this finish belongs to: a newer
+            // preview may already be in flight, and killing it would
+            // also drop its deferred side-effect suppression. The
+            // committed entry effects below are this swipe's own and
+            // still apply exactly once.
+            if tabSwipePreview?.generation == preview.generation {
+                tabSwipePreview = nil
+            }
+            if tabSwipeFinishingGeneration == preview.generation {
+                tabSwipeFinishingGeneration = nil
+            }
             if let target = committedTarget, target != preview.from {
                 if target == .search { searchEntryToken += 1 }
                 if preview.from == .search { Self.resignKeyboard() }
@@ -1578,6 +1605,7 @@ public struct IOSMainWindow: View {
 private struct TabSwipePreview {
     let from: IOSTab
     var to: IOSTab?
+    let generation: Int
 }
 
 /// Drag offset for the custom (pre-iOS 26) tab pages, observed only

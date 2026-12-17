@@ -62,7 +62,7 @@ struct NowPlayingArtworkSwipe<Content: View>: View {
                 // where it is seen; clamped so part of it always stays
                 // inside the layout frame's hit area.
                 ArtworkSwipeGestureLayer(
-                    model: model,
+                    offset: offset,
                     cardWidth: cardWidth,
                     surfaceScale: surfaceScale,
                     onTap: handleTap,
@@ -297,7 +297,7 @@ struct NowPlayingArtworkSwipe<Content: View>: View {
             model.rotateAfterCommit(frozen)
         }
         if let incoming, let image = incoming.image {
-            model.heldImage = (incoming.trackID, image)
+            model.heldImage = (incoming.identityKey, image)
         }
         var jump = Transaction()
         jump.disablesAnimations = true
@@ -438,12 +438,19 @@ struct ArtworkSwipeCardsLayer<Current: View>: View {
     var neighborBaseScale: CGFloat = 1
     var motionCoverReady: Bool = false
     let liveImage: PlatformImage?
-    let liveTrackID: Int?
+    let liveIdentityKey: String?
+    /// The neighbour scale actually drawn. `neighborBaseScale`
+    /// flips with `isPlaying` the moment a commit starts playback
+    /// (paused 0.95 -> playing 1); drawn raw, the incoming card
+    /// jumped bigger mid-settle / on landing. Easing the drawn
+    /// value with the live card's own spring lands it at the live
+    /// card's scale exactly as the frozen trio hands over.
+    @State private var drawnNeighborScale: CGFloat?
     @ViewBuilder let current: (PlatformImage?) -> Current
 
     var body: some View {
         let displayedImage = liveImage
-            ?? model.heldImage.flatMap { $0.trackID == liveTrackID ? $0.image : nil }
+            ?? model.heldImage.flatMap { $0.identityKey == liveIdentityKey ? $0.image : nil }
         ArtworkSwipeCards(
             offset: model.offset,
             cardSize: cardSize,
@@ -455,7 +462,7 @@ struct ArtworkSwipeCardsLayer<Current: View>: View {
             shadowOpacity: shadowOpacity,
             shadowRadius: shadowRadius,
             shadowY: shadowY,
-            neighborBaseScale: neighborBaseScale,
+            neighborBaseScale: drawnNeighborScale ?? neighborBaseScale,
             motionCoverReady: motionCoverReady,
             presentationBox: model
         ) {
@@ -467,6 +474,10 @@ struct ArtworkSwipeCardsLayer<Current: View>: View {
             } else {
                 current(displayedImage)
             }
+        }
+        .onAppear { drawnNeighborScale = neighborBaseScale }
+        .onChange(of: neighborBaseScale) { scale in
+            withAnimation(AppAnimation.bouncy) { drawnNeighborScale = scale }
         }
     }
 }
@@ -573,10 +584,13 @@ struct ArtworkSwipeMotionLayer<Content: View>: View {
     }
 }
 
-/// Observing wrapper: the gesture surface tracks the card's offset
-/// (clamped) and matches its resting visual scale.
-private struct ArtworkSwipeGestureLayer: View {
-    @ObservedObject var model: ArtworkSwipeOffsetModel
+/// The gesture surface tracks the card's offset (clamped) and
+/// matches its resting visual scale. `Animatable` on the offset,
+/// like the cards: while a settle spring runs the surface follows
+/// the presentation (visual) position, not the animation's target,
+/// so a mid-settle grab lands on the card the user actually sees.
+private struct ArtworkSwipeGestureLayer: View, Animatable {
+    var offset: CGFloat
     let cardWidth: CGFloat
     let surfaceScale: CGFloat
     var onTap: () -> Void
@@ -585,6 +599,11 @@ private struct ArtworkSwipeGestureLayer: View {
     var onEnded: (CGFloat, CGFloat, CGFloat) -> Void
     var onCancelled: () -> Void
 
+    var animatableData: CGFloat {
+        get { offset }
+        set { offset = newValue }
+    }
+
     var body: some View {
         ArtworkSwipeGestureSurface(
             onTap: onTap, onBegan: onBegan, onChanged: onChanged,
@@ -592,7 +611,7 @@ private struct ArtworkSwipeGestureLayer: View {
         )
         .frame(width: cardWidth * surfaceScale,
                height: cardWidth * surfaceScale)
-        .offset(x: min(max(model.offset, -cardWidth * 0.5), cardWidth * 0.5))
+        .offset(x: min(max(offset, -cardWidth * 0.5), cardWidth * 0.5))
     }
 }
 

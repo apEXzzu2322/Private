@@ -11,6 +11,11 @@ final class AccountStore: ObservableObject {
     @Published var profile: UserProfile?
     @Published var likedTrackIDs: Set<Int> = []
     @Published var userPlaylists: [PlaylistSummary] = []
+    /// Whether each list has loaded for the current account. Empty +
+    /// loaded means the user really has none (authoritative); empty +
+    /// not loaded means still loading, so a cache may stand in.
+    @Published private(set) var playlistsLoaded = false
+    @Published private(set) var likedLoaded = false
     @Published var likedAlbums: [AlbumSummary] = []
     @Published var likedArtists: [ArtistSummary] = []
     @Published var isBootstrapped = false
@@ -116,6 +121,8 @@ final class AccountStore: ObservableObject {
             profile = snapshot.profile
             likedTrackIDs = snapshot.likedTrackIDs
             userPlaylists = snapshot.playlists
+            playlistsLoaded = true
+            likedLoaded = true
             profileBinding = snapshot.authenticationFingerprint
         }
     }
@@ -143,6 +150,8 @@ final class AccountStore: ObservableObject {
         profile = nil
         likedTrackIDs = seed?.likedIDs ?? []
         userPlaylists = seed?.playlists ?? []
+        playlistsLoaded = seed?.playlistsLoaded ?? false
+        likedLoaded = seed?.likedLoaded ?? false
         likedAlbums = []; likedArtists = []
         libraryRefresh.invalidate(); sublistsRefresh.invalidate()
         SidebarResources.resetAccount()
@@ -214,13 +223,19 @@ final class AccountStore: ObservableObject {
         guard libraryRefresh.accepts(ticket), binding == currentAuthenticationFingerprint, profile?.userId == uid else { return }
         if let fetchedPlaylists {
             userPlaylists = fetchedPlaylists.map(PlatformCatalogStore.shared.applyingLikedCover)
-            AggregateMode.shared.rememberBaseLibrary()
+            playlistsLoaded = true
         }
         let fetchedLiked = try? liked.get()
         let likesSettled = mutation == mutationRevision && pendingLikes == 0 && pendingPlatformLikes.isEmpty
         if let fetchedLiked, likesSettled {
             likedTrackIDs = Set(fetchedLiked)
+            likedLoaded = true
             NowPlayingManager.shared.refreshLikeState()
+        }
+        // Mirror after both lists settle, empty ones included, so a
+        // deleted-everything library clears the aggregate cache.
+        if fetchedPlaylists != nil || (fetchedLiked != nil && likesSettled) {
+            AggregateMode.shared.rememberBaseLibrary()
         }
         // A platform without liked songs has nothing to refresh there.
         let failures = [playlists.failure, liked.failure].compactMap { $0 }.filter {
@@ -323,6 +338,7 @@ final class AccountStore: ObservableObject {
         // A library fetch started before creation must not overwrite this result.
         libraryRefresh.invalidate()
         userPlaylists = [playlist] + userPlaylists.filter { $0.id != playlist.id }
+        AggregateMode.shared.rememberBaseLibrary()
     }
 
     func renameCreatedPlaylist(id: Int, name: String) {
@@ -331,6 +347,7 @@ final class AccountStore: ObservableObject {
         let owner = provider(for: id)
         guard owner == provider else { AggregateMode.shared.rename(playlistID: id, name: name, on: owner); return }
         if let index = userPlaylists.firstIndex(where: { $0.id == id }) { userPlaylists[index].name = name }
+        AggregateMode.shared.rememberBaseLibrary()
     }
 
     func removeCreatedPlaylist(id: Int) {
@@ -339,6 +356,7 @@ final class AccountStore: ObservableObject {
         let owner = provider(for: id)
         guard owner == provider else { AggregateMode.shared.remove(playlistID: id, on: owner); return }
         userPlaylists.removeAll { $0.id == id }
+        AggregateMode.shared.rememberBaseLibrary()
     }
 
     func isLiked(_ trackID: Int) -> Bool {
@@ -373,11 +391,13 @@ final class AccountStore: ObservableObject {
         let scope = offlineScope
         // Optimistic update
         if like { likedTrackIDs.insert(trackID) } else { likedTrackIDs.remove(trackID) }
+        AggregateMode.shared.rememberBaseLibrary()
         do {
             try await MusicLibrary.likeTrack(id: trackID, like: like)
         } catch {
             guard session == sessionRevision, scope == offlineScope else { return }
             if like { likedTrackIDs.remove(trackID) } else { likedTrackIDs.insert(trackID) }
+            AggregateMode.shared.rememberBaseLibrary()
             RunLog.error(.library, "\(like ? "收藏" : "取消收藏") 歌曲 \(trackID) 失败：\(RunLog.describe(error))")
             ToastCenter.shared.show(error.localizedDescription)
         }
@@ -434,6 +454,8 @@ final class AccountStore: ObservableObject {
             cancelPlaylistSync()
             likedTrackIDs = []
             userPlaylists = []
+            playlistsLoaded = false
+            likedLoaded = false
             likedAlbums = []
             likedArtists = []
         }
