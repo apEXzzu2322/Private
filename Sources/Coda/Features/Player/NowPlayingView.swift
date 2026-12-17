@@ -369,6 +369,11 @@ struct NowPlayingView: View {
         let previousPic: String?
         let nextKey: String?
         let nextPic: String?
+        /// A commit onto the same identity (single track looping)
+        /// changes none of the above, yet `rotateAfterCommit`
+        /// cleared the far preview; its generation forces the
+        /// reload that restores it.
+        let reloadGeneration: Int
     }
 
     private var swipeNeighborKey: SwipeNeighborKey {
@@ -376,7 +381,8 @@ struct NowPlayingView: View {
                          previousKey: swipePreviousTrack?.identityKey,
                          previousPic: swipePreviousTrack?.album.picUrl,
                          nextKey: swipeNextTrack?.identityKey,
-                         nextPic: swipeNextTrack?.album.picUrl)
+                         nextPic: swipeNextTrack?.album.picUrl,
+                         reloadGeneration: artworkSwipeOffset.neighborReloadGeneration)
     }
 
     /// Preloads both adjacent cards (image + palette) so a swipe
@@ -385,11 +391,18 @@ struct NowPlayingView: View {
     private func loadSwipeNeighbors() async {
         let previousTrack = swipePreviousTrack
         let nextTrack = swipeNextTrack
-        artworkSwipeOffset.previous = previousTrack.map {
-            ArtworkSwipeSnapshot(identityKey: $0.identityKey, title: $0.name, artist: $0.artistNames)
+        // Keep a same-identity snapshot's image/colors while the
+        // reload runs: clearing them first flashed the placeholder
+        // on a card that was already showing its cover.
+        artworkSwipeOffset.previous = previousTrack.map { track in
+            artworkSwipeOffset.previous?.identityKey == track.identityKey
+                ? artworkSwipeOffset.previous!
+                : ArtworkSwipeSnapshot(identityKey: track.identityKey, title: track.name, artist: track.artistNames)
         }
-        artworkSwipeOffset.next = nextTrack.map {
-            ArtworkSwipeSnapshot(identityKey: $0.identityKey, title: $0.name, artist: $0.artistNames)
+        artworkSwipeOffset.next = nextTrack.map { track in
+            artworkSwipeOffset.next?.identityKey == track.identityKey
+                ? artworkSwipeOffset.next!
+                : ArtworkSwipeSnapshot(identityKey: track.identityKey, title: track.name, artist: track.artistNames)
         }
         async let previousLoaded = Self.loadSwipeSnapshot(previousTrack)
         async let nextLoaded = Self.loadSwipeSnapshot(nextTrack)

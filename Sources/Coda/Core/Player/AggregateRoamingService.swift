@@ -60,6 +60,10 @@ final class AggregateRoamingService: ObservableObject {
     private static let modesKey = "settings.aggregateRoamingModes"
 
     private var seenTrackSignatures: Set<String> = []
+    /// Bumped by every `endSession()` and every fresh start, so a
+    /// fetch that was in flight while the queue was replaced (or a
+    /// newer start began) can tell it no longer owns the queue.
+    private var sessionGeneration = 0
 
     private init() {
         configuredProviders = UserDefaults.standard.stringArray(forKey: Self.providersKey) ?? []
@@ -157,8 +161,14 @@ final class AggregateRoamingService: ObservableObject {
         isLoading = true
         lastError = nil
         defer { isLoading = false }
+        sessionGeneration += 1
+        let generation = sessionGeneration
 
         let tracks = await fetchBatch(from: providers, excludingIdentityKeys: [], excludingSignatures: [])
+        // The queue was replaced while fetching (`endSession` ran,
+        // even though no session was active yet): whatever the user
+        // chose meanwhile wins; this batch must not take over.
+        guard generation == sessionGeneration else { return }
         guard !tracks.isEmpty else {
             lastError = "暂时没有拉取到电台推荐歌曲，请稍后重试"
             ToastCenter.shared.show("暂时没有获取到聚合电台歌曲，请稍后重试")
@@ -180,6 +190,10 @@ final class AggregateRoamingService: ObservableObject {
     /// the queue. Called by `PlayerService` on every non-roaming
     /// queue replacement.
     func endSession() {
+        // Always bump, even with no active session: a start still
+        // fetching is a session in the making, and replacing the
+        // queue during that window must cancel it too.
+        sessionGeneration += 1
         guard isActiveSession else { return }
         isActiveSession = false
         activeProviders = []
@@ -195,13 +209,16 @@ final class AggregateRoamingService: ObservableObject {
         guard !providers.isEmpty else { return }
         isLoading = true
         defer { isLoading = false }
+        let generation = sessionGeneration
 
         let existingKeys = Set(player.queue.map(\.identityKey) + player.playNextList.map(\.identityKey))
         let fresh = await fetchBatch(from: providers, excludingIdentityKeys: existingKeys,
                                      excludingSignatures: seenTrackSignatures)
         // The queue may have been replaced while fetching; appending
         // radio songs into someone else's queue is not a continuation.
-        guard isActiveSession else { return }
+        // The generation also catches end-then-restart, where
+        // `isActiveSession` is true again but for a different queue.
+        guard isActiveSession, generation == sessionGeneration else { return }
         guard !fresh.isEmpty else {
             ToastCenter.shared.show("已加载全部可用电台曲目")
             return

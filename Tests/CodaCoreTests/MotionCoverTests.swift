@@ -145,6 +145,35 @@ struct MotionCoverTests {
         #expect(FileManager.default.fileExists(atPath: fresh.path))
     }
 
+    @Test func videoFileValidationRejectsZeroByteAndTruncated() throws {
+        func box(_ type: String, payload: Int = 0) -> Data {
+            var data = Data()
+            var size = UInt32(8 + payload).bigEndian
+            withUnsafeBytes(of: &size) { data.append(contentsOf: $0) }
+            data.append(Data(type.utf8))
+            data.append(Data(repeating: 0, count: payload))
+            return data
+        }
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("motion-valid-\(UUID())", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let valid = box("ftyp", payload: 8) + box("moov") + box("mdat", payload: 4)
+        let cases: [(String, Data, Bool)] = [
+            ("valid.mp4", valid, true),
+            ("empty.mp4", Data(), false),
+            ("garbage.mp4", Data(repeating: 7, count: 64), false),
+            ("truncated.mp4", valid.dropLast(2), false),
+            ("no-mdat.mp4", box("ftyp", payload: 8) + box("moov"), false),
+        ]
+        for (name, data, expected) in cases {
+            let url = directory.appendingPathComponent(name)
+            try data.write(to: url)
+            #expect(MotionCoverStore.isValidVideoFile(at: url) == expected, "\(name)")
+        }
+        #expect(!MotionCoverStore.isValidVideoFile(at: directory.appendingPathComponent("missing.mp4")))
+    }
+
     // MARK: Live, opt-in
 
     /// `CODA_LIVE_MOTION=1 swift test --filter MotionCoverTests`

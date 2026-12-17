@@ -39,6 +39,12 @@ final class ArtworkSwipeOffsetModel: ObservableObject {
     /// committed flick still skips, just without a preview card.
     @Published var previous: ArtworkSwipeSnapshot?
     @Published var next: ArtworkSwipeSnapshot?
+    /// Bumped when `rotateAfterCommit` clears the far preview, so
+    /// the player page reloads the neighbours even when the commit
+    /// landed on the same identity it left (a single track looping,
+    /// duplicates): the neighbour key is identity-based and would
+    /// otherwise compare equal, leaving the cleared preview gone.
+    @Published private(set) var neighborReloadGeneration = 0
     /// The current song, kept in sync by the player page so a commit
     /// can freeze all three cards before the track actually changes.
     var current: ArtworkSwipeSnapshot?
@@ -112,6 +118,7 @@ final class ArtworkSwipeOffsetModel: ObservableObject {
             previous = nil
         }
         current = incoming
+        neighborReloadGeneration += 1
         if let image = incoming.image {
             heldImage = (incoming.identityKey, image)
         }

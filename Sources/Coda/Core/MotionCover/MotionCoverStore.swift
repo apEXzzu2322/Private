@@ -101,7 +101,47 @@ final class MotionCoverStore {
     private func cachedFile(forKey key: String) -> URL? {
         guard let file = entries[key]?.file else { return nil }
         let url = directory.appendingPathComponent(file)
-        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+        // Existence is not validity: a zero-byte or truncated file
+        // left behind must read as a miss so it gets re-downloaded,
+        // not be handed to the player forever.
+        return Self.isValidVideoFile(at: url) ? url : nil
+    }
+
+    /// Whether the file is a structurally complete MP4: top-level
+    /// boxes tile the file exactly, starting with `ftyp` and
+    /// including `moov` + `mdat`. Catches zero-byte, truncated and
+    /// garbage targets without decoding anything.
+    nonisolated static func isValidVideoFile(at url: URL) -> Bool {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { try? handle.close() }
+        guard let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value,
+              size >= 8 else { return false }
+        var offset: Int64 = 0
+        var sawMoov = false, sawMdat = false, first = true
+        while offset < size {
+            guard size - offset >= 8,
+                  (try? handle.seek(toOffset: UInt64(offset))) != nil,
+                  let header = try? handle.read(upToCount: 8), header.count == 8
+            else { return false }
+            let declared = header.prefix(4).reduce(Int64(0)) { ($0 << 8) | Int64($1) }
+            let type = String(decoding: header.suffix(4), as: UTF8.self)
+            if first, type != "ftyp" { return false }
+            first = false
+            sawMoov = sawMoov || type == "moov"
+            sawMdat = sawMdat || type == "mdat"
+            var boxSize = declared
+            if declared == 1 {
+                guard let extended = try? handle.read(upToCount: 8), extended.count == 8 else { return false }
+                let large = extended.reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
+                guard large >= 16, large <= UInt64(size - offset) else { return false }
+                boxSize = Int64(large)
+            } else if declared == 0 {
+                boxSize = size - offset
+            }
+            guard boxSize >= 8, boxSize <= size - offset else { return false }
+            offset += boxSize
+        }
+        return offset == size && sawMoov && sawMdat
     }
 
     /// The video for the song's album, matched and downloaded when needed.
@@ -187,7 +227,7 @@ final class MotionCoverStore {
         case .video(let mediaID, let playlist):
             let name = "\(mediaID).mp4"
             let url = directory.appendingPathComponent(name)
-            if !FileManager.default.fileExists(atPath: url.path) {
+            if !Self.isValidVideoFile(at: url) {
                 // Download beside the final name, never onto it: if
                 // the cache is cleared mid-download and a fresh
                 // lookup recreates the same file, this stale load
@@ -207,19 +247,33 @@ final class MotionCoverStore {
                     try? FileManager.default.removeItem(at: staging)
                     return nil
                 }
-                if FileManager.default.fileExists(atPath: url.path) {
+                // Right length is not right content: never let a
+                // corrupt download replace the target or be recorded.
+                guard Self.isValidVideoFile(at: staging) else {
+                    try? FileManager.default.removeItem(at: staging)
+                    throw Failure.badResponse
+                }
+                if Self.isValidVideoFile(at: url) {
                     // A concurrent lookup for the same video won.
                     try? FileManager.default.removeItem(at: staging)
                 } else {
+                    // A corrupt/zero-byte target is not a win: clear
+                    // it so the freshly downloaded staging replaces
+                    // it instead of being discarded for a broken file.
+                    try? FileManager.default.removeItem(at: url)
                     do {
                         try FileManager.default.moveItem(at: staging, to: url)
                     } catch {
+                        // Success only if the target that appeared is
+                        // a valid video; a broken file there must not
+                        // be recorded as this album's cover.
+                        let targetValid = Self.isValidVideoFile(at: url)
                         try? FileManager.default.removeItem(at: staging)
                         // The target appeared between the check and
                         // the move: that is success, not a failure —
                         // throwing would poison the failure cache
                         // for a video that is right there.
-                        if !FileManager.default.fileExists(atPath: url.path) {
+                        if !targetValid {
                             throw error
                         }
                     }

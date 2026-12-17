@@ -888,10 +888,12 @@ final class PlayerService: ObservableObject {
     /// Whether a manual `next()` would do anything at all: false at
     /// the queue end and while a Qishui batch / FM refill is loading
     /// (`next()` waits or is dropped), true for the no-preview
-    /// continuations a flick still skips into.
+    /// continuations a flick still skips into. Offline FM with no
+    /// candidate left is false too: `next()` there only runs the
+    /// offline scan, which clears the engine before finding nothing.
     var canAdvanceToNext: Bool {
         switch nextAdvanceStep {
-        case .personalFM: return fmLoadID == nil
+        case .personalFM: return fmLoadID == nil && (!usesOfflineQueue || !fmUpcoming.isEmpty)
         case .waitForQishui, .endOfQueue, .idle: return false
         case .offline, .playNext, .queue, .loadMoreQishui: return true
         }

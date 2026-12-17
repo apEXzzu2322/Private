@@ -207,17 +207,25 @@ final class AggregateMode: ObservableObject {
         let candidates = order.filter {
             isEnabled($0) && (saved.contains($0) || ($0 == account.provider && account.hasAuthCookie))
         }
-        guard let target = Self.base(order: order, candidates: candidates) else { return false }
-        guard target != account.provider || !account.hasAuthCookie else { return false }
-        let owned = manager.accounts.filter { $0.provider == target }
-        let live = manager.liveUserID(of: target)
-        // A live session belonging to no saved account is left alone:
-        // adopting the last saved one would silently switch accounts.
-        // With no live session, the last saved account is the candidate.
-        guard let item = live == nil ? owned.last
-            : owned.first(where: { $0.userID == live }) else { return false }
-        do { try await manager.makeBase(item) } catch { return false }
-        return true
+        // In the user's order; a candidate that cannot be adopted
+        // (below) must not block the ones after it.
+        for target in candidates {
+            guard target != account.provider || !account.hasAuthCookie else { return false }
+            let owned = manager.accounts.filter { $0.provider == target }
+            let live = manager.liveUserID(of: target)
+            // A live session belonging to no saved account is left
+            // alone: adopting the last saved one would silently
+            // switch accounts. Skip to the next candidate instead of
+            // giving up — the preferred platform being unadoptable
+            // must not strand the default context on a platform the
+            // user ranked below an adoptable one. With no live
+            // session, the last saved account is the candidate.
+            guard let item = live == nil ? owned.last
+                : owned.first(where: { $0.userID == live }) else { continue }
+            do { try await manager.makeBase(item) } catch { return false }
+            return true
+        }
+        return false
     }
 
     nonisolated static func base(order: [MusicProvider], candidates: [MusicProvider]) -> MusicProvider? {
@@ -393,7 +401,9 @@ final class AggregateMode: ObservableObject {
 
     private func set(_ trackID: Int, liked: Bool, on provider: MusicProvider) {
         if liked { libraries[provider]?.likedIDs.insert(trackID) } else { libraries[provider]?.likedIDs.remove(trackID) }
-        libraries[provider]?.likedLoaded = true
+        // Not `likedLoaded`: before the first load this set holds only
+        // the toggled song, and marking it loaded would make that
+        // partial list authoritative over the cache / a later load.
         likedRevision += 1
         account.objectWillChange.send()
     }
@@ -404,20 +414,19 @@ final class AggregateMode: ObservableObject {
         guard libraries[provider] != nil else { return }
         libraries[provider]?.playlists.removeAll { $0.id == playlist.id }
         libraries[provider]?.playlists.insert(playlist, at: 0)
-        libraries[provider]?.playlistsLoaded = true
+        // Not `playlistsLoaded`: an edit to a still-loading list must
+        // not promote the partial list to the complete one.
         gates[provider]?.invalidate()
     }
 
     func rename(playlistID: Int, name: String, on provider: MusicProvider) {
         guard let index = libraries[provider]?.playlists.firstIndex(where: { $0.id == playlistID }) else { return }
         libraries[provider]?.playlists[index].name = name
-        libraries[provider]?.playlistsLoaded = true
         gates[provider]?.invalidate()
     }
 
     func remove(playlistID: Int, on provider: MusicProvider) {
         libraries[provider]?.playlists.removeAll { $0.id == playlistID }
-        libraries[provider]?.playlistsLoaded = true
         gates[provider]?.invalidate()
     }
 }
