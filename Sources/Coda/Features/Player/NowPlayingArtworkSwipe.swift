@@ -2,27 +2,29 @@
 import SwiftUI
 import UIKit
 
-/// Carries the artwork swipe offset to a sibling view (the portrait layout
-/// draws the cover in an overlay above the gesture surface) without
-/// re-evaluating the whole player on every finger movement: only views
-/// observing this model redraw per frame.
-final class ArtworkSwipeOffsetModel: ObservableObject {
-    @Published var offset: CGFloat = 0
-    /// Latest presentation (visual) offset, written by the transform as an
-    /// animation runs; lets a new swipe take over mid-flight without a jump.
-    var presentationOffset: CGFloat = 0
+enum ArtworkSwipeMetrics {
+    /// Gap between the current card and the adjacent one, as in a
+    /// paging carousel: one page is card width + gap.
+    static let gap: CGFloat = 24
 }
 
-/// The now-playing artwork card that skips tracks with a horizontal swipe:
-/// left for the next song, right for the previous one. A tap still opens/
-/// closes as before. The card follows the finger with edge resistance, flies
-/// out on a committed swipe and the new song's card springs in from the
-/// other side carrying the flick's velocity.
+/// The now-playing artwork card that skips tracks with a horizontal
+/// swipe: left for the next song, right for the previous one. A tap
+/// still opens/closes as before.
 ///
-/// The gestures are UIKit recognizers rather than a SwiftUI `DragGesture`:
-/// the pan only begins when the drag is clearly horizontal, so a vertical
-/// drag started on the cover still reaches the sheet's swipe-to-dismiss,
-/// and a diagonal drag resolves to whichever axis clearly dominates.
+/// Paging feel: the card follows the finger 1:1, the adjacent song's
+/// card slides in with it (rendered by `ArtworkSwipeCards` from the
+/// shared model), and on release it either springs back or snaps one
+/// page over with the flick's velocity and a soft rebound. The track
+/// changes the moment a commit lifts off; the model freezes the
+/// three cards/title/colors so the visuals settle onto the incoming
+/// song and only then swap to the live state in one step.
+///
+/// The gestures are UIKit recognizers rather than a SwiftUI
+/// `DragGesture`: the pan only begins when the drag is clearly
+/// horizontal, so a vertical drag started on the cover still reaches
+/// the sheet's swipe-to-dismiss, and a diagonal drag resolves to
+/// whichever axis clearly dominates.
 struct NowPlayingArtworkSwipe<Content: View>: View {
     let cardWidth: CGFloat
     let canGoPrevious: Bool
@@ -30,8 +32,8 @@ struct NowPlayingArtworkSwipe<Content: View>: View {
     let onOpen: (() -> Void)?
     let onPrevious: () -> Void
     let onNext: () -> Void
-    /// When set, the offset is published here instead of transforming the
-    /// content (portrait: the visible cover is a sibling overlay).
+    /// When set, the offset and snapshots live here so sibling views
+    /// (portrait overlay cover, background tint, title) can follow.
     var offsetModel: ArtworkSwipeOffsetModel? = nil
     @ViewBuilder let content: () -> Content
 
@@ -44,7 +46,10 @@ struct NowPlayingArtworkSwipe<Content: View>: View {
     /// Offset when the current touch began, so a swipe can take over an
     /// in-flight settle animation from its visual position.
     @State private var dragBaseOffset: CGFloat = 0
-    @State private var presentationBox = ArtworkSwipeOffsetModel()
+    @StateObject private var internalModel = ArtworkSwipeOffsetModel()
+
+    private var model: ArtworkSwipeOffsetModel { offsetModel ?? internalModel }
+    private var pageWidth: CGFloat { cardWidth + ArtworkSwipeMetrics.gap }
 
     var body: some View {
         content()
@@ -59,9 +64,8 @@ struct NowPlayingArtworkSwipe<Content: View>: View {
                 )
                 .accessibilityHidden(true)
             }
-            .modifier(ArtworkSwipeTransform(offset: offsetModel == nil ? offset : 0,
-                                            cardWidth: cardWidth,
-                                            presentationBox: offsetModel == nil ? presentationBox : nil))
+            .onAppear { model.pageWidth = pageWidth }
+            .onChange(of: cardWidth) { _ in model.pageWidth = pageWidth }
             .onDisappear { resetSwipeState() }
             .accessibilityElement(children: .ignore)
             .accessibilityAddTraits(onOpen == nil ? [] : .isButton)
@@ -70,40 +74,64 @@ struct NowPlayingArtworkSwipe<Content: View>: View {
             .accessibilityAction(named: Text("上一首")) { if canGoPrevious { onPrevious() } }
     }
 
-    private var travel: CGFloat { cardWidth + 80 }
-
     private func publish(_ value: CGFloat) {
         offset = value
-        offsetModel?.offset = value
+        model.offset = value
     }
 
     private func resetSwipeState() {
         settleGeneration += 1
         isSettling = false
+        model.frozen = nil
+        model.tintHold = nil
         var jump = Transaction()
         jump.disablesAnimations = true
         withTransaction(jump) { publish(0) }
     }
 
-    /// Rubber-band resistance past the card's travel or toward a side with
-    /// no song, like a scroll view at its edge.
+    /// Whether a preview card exists toward `direction` (-1 next,
+    /// +1 previous). Without one (FM refill, Qishui continuation)
+    /// the card rubber-bands instead of paging into empty space,
+    /// but a committed flick still skips.
+    private func hasPreview(direction: CGFloat) -> Bool {
+        direction < 0 ? model.next != nil : model.previous != nil
+    }
+
+    /// Rubber-band resistance past one page or toward a side with no
+    /// preview card, like a scroll view at its edge.
     private func resisted(_ dx: CGFloat) -> CGFloat {
-        let blocked = (dx > 0 && !canGoPrevious) || (dx < 0 && !canGoNext)
+        let blocked = (dx > 0 && (!canGoPrevious || !hasPreview(direction: 1)))
+            || (dx < 0 && (!canGoNext || !hasPreview(direction: -1)))
         if blocked {
             return dx * 0.32
         }
-        let limit = travel
+        let limit = pageWidth
         guard abs(dx) > limit else { return dx }
         let excess = abs(dx) - limit
         return (dx < 0 ? -1 : 1) * (limit + 44 * (1 - exp(-excess / 90)))
     }
 
     private func dragBegan() {
-        // Take over any in-flight fly-out/spring from where the card is
+        // Take over any in-flight snap/spring from where the card is
         // visually, not from the animation's destination value.
         settleGeneration += 1
         isSettling = false
-        dragBaseOffset = offsetModel?.presentationOffset ?? presentationBox.presentationOffset
+        let presentation = model.presentationOffset
+        if let frozen = model.frozen {
+            // A commit already changed the track; rebase so the new
+            // current card sits exactly where the incoming frozen
+            // card was, then keep dragging from there. Dragging back
+            // now heads for the song just left, as it should.
+            if let incoming = frozen.direction < 0 ? frozen.next : frozen.previous,
+               let image = incoming.image {
+                model.heldImage = (incoming.trackID, image)
+            }
+            model.frozen = nil
+            model.tintHold = nil
+            dragBaseOffset = presentation - frozen.direction * pageWidth
+        } else {
+            dragBaseOffset = presentation
+        }
         var jump = Transaction()
         jump.disablesAnimations = true
         withTransaction(jump) { publish(dragBaseOffset) }
@@ -117,27 +145,37 @@ struct NowPlayingArtworkSwipe<Content: View>: View {
         springBack(velocity: 0)
     }
 
-    private func springBack(velocity vx: CGFloat) {
-        // Interpolating-spring initial velocity is relative to the
-        // remaining distance (velocity / distance), as in CoverFlowView.
-        // Stiffness/damping match response 0.42, dampingFraction 0.82.
-        let distance = -offset
+    /// Native-feeling snap spring: response 0.42 with a soft rebound
+    /// (damping fraction 0.86), carrying the release velocity.
+    /// Interpolating-spring initial velocity is relative to the
+    /// remaining distance (velocity / distance), as in CoverFlowView.
+    private func snapAnimation(velocity vx: CGFloat, target: CGFloat) -> Animation {
+        let distance = target - offset
         let initialVelocity = distance == 0 ? 0
             : min(max(Double(vx / distance), -10), 10)
-        settleGeneration += 1
-        let generation = settleGeneration
-        withAnimation(.interpolatingSpring(mass: 1, stiffness: 224, damping: 24.5,
-                                           initialVelocity: initialVelocity)) {
-            publish(0)
-        }
-        scheduleSettleEnd(generation: generation, after: 0.45)
+        return .interpolatingSpring(mass: 1, stiffness: 224, damping: 25.7,
+                                    initialVelocity: initialVelocity)
     }
 
-    private func scheduleSettleEnd(generation: Int, after delay: TimeInterval) {
+    private func springBack(velocity vx: CGFloat) {
+        settleGeneration += 1
+        let generation = settleGeneration
+        withAnimation(snapAnimation(velocity: vx, target: 0)) {
+            publish(0)
+        }
+        scheduleSettleEnd(generation: generation, after: 0.5)
+    }
+
+    private func scheduleSettleEnd(generation: Int, after delay: TimeInterval,
+                                   onFinish: (() -> Void)? = nil) {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
             guard generation == settleGeneration else { return }
             isSettling = false
-            if offset != 0 { publish(0) }
+            if let onFinish {
+                onFinish()
+            } else if offset != 0 {
+                publish(0)
+            }
         }
     }
 
@@ -147,7 +185,7 @@ struct NowPlayingArtworkSwipe<Content: View>: View {
         // Project where the flick would land, as scroll views do, so a short
         // fast swipe commits and a long slow drag past halfway also does.
         let projected = dx + vx * 0.22
-        let threshold = min(96, cardWidth * 0.26)
+        let threshold = min(110, pageWidth * 0.30)
         let commits = abs(dx) > 12
             && (abs(projected) > threshold || abs(dx) > cardWidth * 0.42)
             && (vx == 0 || (vx < 0) == (dx < 0) || abs(dx) > cardWidth * 0.42)
@@ -159,66 +197,304 @@ struct NowPlayingArtworkSwipe<Content: View>: View {
             springBack(velocity: vx)
             return
         }
+        commit(direction: direction, velocity: vx)
+    }
+
+    private func commit(direction: CGFloat, velocity vx: CGFloat) {
         let action = direction < 0 ? onNext : onPrevious
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        isSettling = true
         settleGeneration += 1
         let generation = settleGeneration
         if reduceMotion {
             action()
-            withAnimation(.easeOut(duration: 0.2)) { publish(0) }
-            scheduleSettleEnd(generation: generation, after: 0.22)
-            return
-        }
-        // Fly out at a pace matching the flick instead of a fixed duration.
-        let remaining = max(travel - abs(offset), 40)
-        let speed = max(abs(vx), 900)
-        let outDuration = min(max(Double(remaining / speed), 0.12), 0.26)
-        withAnimation(.easeOut(duration: outDuration)) {
-            publish(direction * travel)
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + outDuration) {
-            guard generation == settleGeneration else { return }
-            action()
             var jump = Transaction()
             jump.disablesAnimations = true
-            withTransaction(jump) { publish(-direction * travel) }
-            DispatchQueue.main.async {
+            withTransaction(jump) { publish(0) }
+            return
+        }
+        isSettling = true
+        // Freeze the trio before the track changes, then skip at
+        // once so the audio follows the gesture; the frozen cards
+        // snap one page over and hand back to the live state.
+        model.frozen = ArtworkSwipeOffsetModel.Frozen(
+            current: model.current, previous: model.previous,
+            next: model.next, direction: direction)
+        model.tintHold = nil
+        action()
+        let target = direction * pageWidth
+        withAnimation(snapAnimation(velocity: vx, target: target)) {
+            publish(target)
+        }
+        scheduleSettleEnd(generation: generation, after: 0.55) {
+            finishCommit(direction: direction, generation: generation)
+        }
+    }
+
+    private func finishCommit(direction: CGFloat, generation: Int) {
+        let incoming = direction < 0 ? model.frozen?.next : model.frozen?.previous
+        if let incoming, let image = incoming.image {
+            model.heldImage = (incoming.trackID, image)
+        }
+        var jump = Transaction()
+        jump.disablesAnimations = true
+        withTransaction(jump) {
+            publish(0)
+            model.frozen = nil
+        }
+        // The tint is already at the new song's colors; fade it out
+        // over the fluid background's own crossfade, no step.
+        if let colors = incoming?.colors {
+            model.tintHold = ArtworkSwipeOffsetModel.TintHold(colors: colors, opacity: 0.55)
+            withAnimation(.easeOut(duration: 0.5)) {
+                model.tintHold?.opacity = 0
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) {
                 guard generation == settleGeneration else { return }
-                // Incoming card springs in with a hint of overshoot; the
-                // background crossfades on the same track change.
-                withAnimation(.spring(response: 0.48, dampingFraction: 0.84)) {
-                    publish(0)
-                }
-                scheduleSettleEnd(generation: generation, after: 0.5)
+                model.tintHold = nil
             }
         }
     }
 }
 
-/// Follow-finger transform shared by the swipe content and the portrait
-/// overlay cover: slight shrink and fade as the card leaves center.
-struct ArtworkSwipeTransform: ViewModifier, Animatable {
+/// The three paging cards: previous, current (the caller's content)
+/// and next, all moving with the finger. Adjacent cards ease in
+/// scale/opacity as they approach center; corner radius and shadow
+/// match the current card so the trio reads as one floating set.
+/// `Animatable` on the offset so a snap spring interpolates here
+/// and the presentation offset can be recorded for mid-flight grabs.
+struct ArtworkSwipeCards<Current: View>: View, Animatable {
     var offset: CGFloat
-    let cardWidth: CGFloat
+    let cardSize: CGFloat
+    let pageWidth: CGFloat
+    let previous: ArtworkSwipeSnapshot?
+    let next: ArtworkSwipeSnapshot?
+    let cornerRadius: CGFloat
+    let shadowOpacity: Double
+    let shadowRadius: CGFloat
+    let shadowY: CGFloat
+    /// Scale of an adjacent card once centered (paused shrink).
+    var neighborBaseScale: CGFloat = 1
+    /// A motion cover owns the page at rest: the still current card
+    /// fades in only as a swipe pulls it away from center.
+    var motionCoverReady: Bool = false
     var presentationBox: ArtworkSwipeOffsetModel? = nil
+    @ViewBuilder let current: () -> Current
 
     var animatableData: CGFloat {
         get { offset }
         set { offset = newValue }
     }
 
-    func body(content: Content) -> some View {
+    var body: some View {
         // `offset` here is the presentation value while an animation runs.
         // A `let` statement, not a bare assignment: this body is a
         // ViewBuilder, where an assignment expression would be read as a
         // `()` view.
         let _ = { presentationBox?.presentationOffset = offset }()
-        let fraction = min(abs(offset) / max(cardWidth, 1), 1)
-        content
-            .scaleEffect(1 - fraction * 0.05)
-            .opacity(Double(1 - fraction * 0.55))
-            .offset(x: offset)
+        let progress = pageWidth > 0
+            ? min(abs(offset) / pageWidth, 1) : 0
+        ZStack {
+            // Only the heading side renders, so at rest no adjacent
+            // card peeks beside the current one in landscape layouts.
+            if offset > 0, let previous {
+                neighborCard(previous, progress: progress)
+                    .offset(x: offset - pageWidth)
+            }
+            current()
+                .opacity(motionCoverReady ? Double(progress) : 1)
+                .offset(x: offset)
+            if offset < 0, let next {
+                neighborCard(next, progress: progress)
+                    .offset(x: offset + pageWidth)
+            }
+        }
+        .frame(width: cardSize, height: cardSize)
+    }
+
+    private func neighborCard(_ snapshot: ArtworkSwipeSnapshot,
+                              progress: CGFloat) -> some View {
+        ArtworkSwipeSnapshotCard(snapshot: snapshot, cardSize: cardSize,
+                                 cornerRadius: cornerRadius,
+                                 shadowOpacity: shadowOpacity,
+                                 shadowRadius: shadowRadius, shadowY: shadowY)
+            .scaleEffect(neighborBaseScale * (0.96 + 0.04 * progress))
+            .opacity(Double(min(1, progress * 1.6)))
+    }
+}
+
+/// A still cover card with the player page's corner radius and
+/// floating shadow; placeholder while its image loads.
+struct ArtworkSwipeSnapshotCard: View {
+    let snapshot: ArtworkSwipeSnapshot
+    let cardSize: CGFloat
+    let cornerRadius: CGFloat
+    let shadowOpacity: Double
+    let shadowRadius: CGFloat
+    let shadowY: CGFloat
+
+    var body: some View {
+        Rectangle().fill(.white.opacity(0.06))
+            .overlay {
+                if let image = snapshot.image {
+                    Image(platformImage: image)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                } else {
+                    Image(systemName: "music.note")
+                        .font(.system(size: 48, weight: .light))
+                        .foregroundStyle(.white.opacity(0.3))
+                }
+            }
+            .frame(width: cardSize, height: cardSize)
+            .clipped()
+            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .shadow(color: .black.opacity(shadowOpacity), radius: shadowRadius, y: shadowY)
+    }
+}
+
+/// Observing wrapper around `ArtworkSwipeCards`: only this layer
+/// redraws per finger movement. While a commit settles, the frozen
+/// current card replaces the live content (the track has already
+/// changed underneath); afterwards the held incoming image covers
+/// until the page's own artwork load lands.
+struct ArtworkSwipeCardsLayer<Current: View>: View {
+    @ObservedObject var model: ArtworkSwipeOffsetModel
+    let cardSize: CGFloat
+    let cornerRadius: CGFloat
+    let shadowOpacity: Double
+    let shadowRadius: CGFloat
+    let shadowY: CGFloat
+    var neighborBaseScale: CGFloat = 1
+    var motionCoverReady: Bool = false
+    let liveImage: PlatformImage?
+    let liveTrackID: Int?
+    @ViewBuilder let current: (PlatformImage?) -> Current
+
+    var body: some View {
+        let displayedImage = liveImage
+            ?? model.heldImage.flatMap { $0.trackID == liveTrackID ? $0.image : nil }
+        ArtworkSwipeCards(
+            offset: model.offset,
+            cardSize: cardSize,
+            pageWidth: model.pageWidth > 0
+                ? model.pageWidth : cardSize + ArtworkSwipeMetrics.gap,
+            previous: model.frozen?.previous ?? model.previous,
+            next: model.frozen?.next ?? model.next,
+            cornerRadius: cornerRadius,
+            shadowOpacity: shadowOpacity,
+            shadowRadius: shadowRadius,
+            shadowY: shadowY,
+            neighborBaseScale: neighborBaseScale,
+            motionCoverReady: motionCoverReady,
+            presentationBox: model
+        ) {
+            if let frozenCurrent = model.frozen?.current {
+                ArtworkSwipeSnapshotCard(snapshot: frozenCurrent, cardSize: cardSize,
+                                         cornerRadius: cornerRadius,
+                                         shadowOpacity: shadowOpacity,
+                                         shadowRadius: shadowRadius, shadowY: shadowY)
+            } else {
+                current(displayedImage)
+            }
+        }
+    }
+}
+
+/// Background tint that follows swipe progress: the gradient colors
+/// interpolate from the current song's palette to the heading
+/// song's, fading in with progress, so the backdrop is already at
+/// the new song's colors when the card lands. Sits above the fluid
+/// background, below the motion cover.
+struct ArtworkSwipeTintLayer: View {
+    @ObservedObject var model: ArtworkSwipeOffsetModel
+    let currentColors: ArtworkColors
+
+    var body: some View {
+        ArtworkSwipeTint(offset: model.offset,
+                         pageWidth: model.pageWidth,
+                         from: model.frozen?.current?.colors ?? currentColors,
+                         to: model.headingSnapshot?.colors,
+                         hold: model.tintHold)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+    }
+}
+
+private struct ArtworkSwipeTint: View, Animatable {
+    var offset: CGFloat
+    let pageWidth: CGFloat
+    let from: ArtworkColors
+    let to: ArtworkColors?
+    let hold: ArtworkSwipeOffsetModel.TintHold?
+
+    var animatableData: CGFloat {
+        get { offset }
+        set { offset = newValue }
+    }
+
+    var body: some View {
+        let progress = pageWidth > 0 ? min(abs(offset) / pageWidth, 1) : 0
+        Group {
+            if let to, progress > 0 {
+                LinearGradient(
+                    colors: [Self.lerp(from.primary, to.primary, progress),
+                             Self.lerp(from.secondary, to.secondary, progress)],
+                    startPoint: .zero, endPoint: UnitPoint(x: 1, y: 1))
+                    .opacity(Double(progress) * 0.55)
+            } else if let hold {
+                LinearGradient(colors: [hold.colors.primary, hold.colors.secondary],
+                               startPoint: .zero, endPoint: UnitPoint(x: 1, y: 1))
+                    .opacity(hold.opacity)
+            }
+        }
+        .ignoresSafeArea()
+    }
+
+    private static func lerp(_ a: Color, _ b: Color, _ t: CGFloat) -> Color {
+        var ar: CGFloat = 0, ag: CGFloat = 0, ab: CGFloat = 0, aa: CGFloat = 0
+        var br: CGFloat = 0, bg: CGFloat = 0, bb: CGFloat = 0, ba: CGFloat = 0
+        UIColor(a).getRed(&ar, green: &ag, blue: &ab, alpha: &aa)
+        UIColor(b).getRed(&br, green: &bg, blue: &bb, alpha: &ba)
+        return Color(red: Double(ar + (br - ar) * t),
+                     green: Double(ag + (bg - ag) * t),
+                     blue: Double(ab + (bb - ab) * t))
+    }
+}
+
+/// Fades the motion cover out as a swipe leaves center (the still
+/// cards take over), and back in as it returns, tied to the same
+/// presentation offset as the cards.
+struct ArtworkSwipeMotionFade<Content: View>: View, Animatable {
+    var offset: CGFloat
+    let pageWidth: CGFloat
+    let immersive: Bool
+    @ViewBuilder let content: () -> Content
+
+    var animatableData: CGFloat {
+        get { offset }
+        set { offset = newValue }
+    }
+
+    var body: some View {
+        let progress = pageWidth > 0 ? min(abs(offset) / pageWidth, 1) : 0
+        content()
+            .opacity(immersive ? Double(1 - progress) : 0)
+    }
+}
+
+/// Observing wrapper for `ArtworkSwipeMotionFade`, so the fade
+/// follows the finger without re-evaluating the backdrop.
+struct ArtworkSwipeMotionLayer<Content: View>: View {
+    @ObservedObject var model: ArtworkSwipeOffsetModel
+    let immersive: Bool
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        ArtworkSwipeMotionFade(offset: model.offset,
+                               pageWidth: model.pageWidth,
+                               immersive: immersive) {
+            content()
+        }
     }
 }
 

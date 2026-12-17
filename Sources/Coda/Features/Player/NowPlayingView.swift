@@ -145,6 +145,9 @@ struct NowPlayingView: View {
         .task(id: currentArtworkURL) {
             await loadArtwork()
         }
+        .task(id: swipeNeighborKey) {
+            await loadSwipeNeighbors()
+        }
         .task(id: player.currentTrack?.id) {
             await player.loadCurrentLyricsIfNeeded()
         }
@@ -170,6 +173,16 @@ struct NowPlayingView: View {
         .onExitCommand {
             close()
         }
+        #endif
+    }
+
+    /// The artwork swipe model for metadata crossfades; iOS only,
+    /// macOS rows keep the plain metadata.
+    private var swipeModelForRow: ArtworkSwipeOffsetModel? {
+        #if os(iOS)
+        artworkSwipeOffset
+        #else
+        nil
         #endif
     }
 
@@ -237,15 +250,20 @@ struct NowPlayingView: View {
             .environment(\.colorScheme, backgroundColorScheme)
             #if os(iOS)
             .overlay {
+                // Swipe-progress tint: background colors travel to the
+                // heading song with the finger, under the motion cover.
+                ArtworkSwipeTintLayer(model: artworkSwipeOffset, currentColors: colors)
                 if let cover = motionCover.cover, usesPortraitLayout(size: size) {
                     // Mounted but paused behind the lyrics, so returning to the
-                    // artwork shows a frame at once.
-                    NowPlayingMotionCover(cover: cover, playing: immersive && player.isPlaying && player.showNowPlaying,
-                                          onReady: { motionCover.markReady(cover) })
-                        .opacity(immersive ? 1 : 0)
-                        .animation(.easeInOut(duration: 0.45), value: immersive)
-                        .id(cover.url)
-                        .transition(.opacity)
+                    // artwork shows a frame at once. A cover swipe fades it
+                    // out as the still cards take over.
+                    ArtworkSwipeMotionLayer(model: artworkSwipeOffset, immersive: immersive) {
+                        NowPlayingMotionCover(cover: cover, playing: immersive && player.isPlaying && player.showNowPlaying,
+                                              onReady: { motionCover.markReady(cover) })
+                    }
+                    .animation(.easeInOut(duration: 0.45), value: immersive)
+                    .id(cover.url)
+                    .transition(.opacity)
                 }
             }
             .animation(.easeInOut(duration: 0.45), value: motionCover.cover)
@@ -274,6 +292,7 @@ struct NowPlayingView: View {
     }
 
     private func loadArtwork() async {
+        syncSwipeCurrentSnapshot()
         guard let urlString = player.currentTrack?.album.picUrl,
               let url = currentArtworkURL else {
             loadedArtwork = CachedImageState()
@@ -289,6 +308,7 @@ struct NowPlayingView: View {
             guard !Task.isCancelled, currentArtworkURL == url else { return }
             loadedArtwork.finish(image, for: url)
             withAnimation(.easeInOut(duration: 0.45)) { loadedArtworkColors = extracted }
+            syncSwipeCurrentSnapshot(image: image, colors: extracted)
         }
     }
 
@@ -297,6 +317,105 @@ struct NowPlayingView: View {
         loadedArtwork.finish(image, for: url)
         let extracted = ArtworkPalette.extract(from: image, cacheKey: cacheKey)
         withAnimation(.easeInOut(duration: 0.45)) { loadedArtworkColors = extracted }
+        syncSwipeCurrentSnapshot(image: image, colors: extracted)
+    }
+
+    // MARK: - Artwork swipe neighbors
+
+    /// Keeps the swipe model's current snapshot in step with the
+    /// page, so a commit can freeze it before the track changes.
+    private func syncSwipeCurrentSnapshot(image: PlatformImage? = nil,
+                                          colors: ArtworkColors? = nil) {
+        guard let track = player.currentTrack else {
+            artworkSwipeOffset.current = nil
+            return
+        }
+        var snapshot = artworkSwipeOffset.current?.trackID == track.id
+            ? artworkSwipeOffset.current!
+            : ArtworkSwipeSnapshot(trackID: track.id, title: track.name,
+                                   artist: track.artistNames)
+        if snapshot.image == nil, let held = artworkSwipeOffset.heldImage,
+           held.trackID == track.id {
+            snapshot.image = held.image
+        }
+        if let image { snapshot.image = image }
+        if let colors { snapshot.colors = colors }
+        artworkSwipeOffset.current = snapshot
+    }
+
+    private var swipePreviousTrack: Track? {
+        PlaybackAdvancePlan.previousIndex(
+            queueCount: player.activeQueue.count, currentIndex: player.currentIndex,
+            isFM: player.isFMMode, repeatMode: player.repeatMode
+        ).map { player.activeQueue[$0] }
+    }
+
+    /// The song `next()` would land on, when knowable ahead of time.
+    /// FM refill and Qishui continuation have no preview; the card
+    /// rubber-bands there and a flick still skips.
+    private var swipeNextTrack: Track? {
+        if player.isFMMode { return player.fmUpcoming.first }
+        if let inserted = player.playNextList.first { return inserted }
+        if player.activeQueue.indices.contains(player.currentIndex + 1) {
+            return player.activeQueue[player.currentIndex + 1]
+        }
+        if player.repeatMode == .all, player.activeQueue.count > 1 {
+            return player.activeQueue.first
+        }
+        return nil
+    }
+
+    private struct SwipeNeighborKey: Equatable {
+        let currentID: Int?
+        let previousID: Int?
+        let previousPic: String?
+        let nextID: Int?
+        let nextPic: String?
+    }
+
+    private var swipeNeighborKey: SwipeNeighborKey {
+        SwipeNeighborKey(currentID: player.currentTrack?.id,
+                         previousID: swipePreviousTrack?.id,
+                         previousPic: swipePreviousTrack?.album.picUrl,
+                         nextID: swipeNextTrack?.id,
+                         nextPic: swipeNextTrack?.album.picUrl)
+    }
+
+    /// Preloads both adjacent cards (image + palette) so a swipe
+    /// never waits on the network mid-gesture. Titles land first;
+    /// images fill in as they arrive.
+    private func loadSwipeNeighbors() async {
+        let previousTrack = swipePreviousTrack
+        let nextTrack = swipeNextTrack
+        artworkSwipeOffset.previous = previousTrack.map {
+            ArtworkSwipeSnapshot(trackID: $0.id, title: $0.name, artist: $0.artistNames)
+        }
+        artworkSwipeOffset.next = nextTrack.map {
+            ArtworkSwipeSnapshot(trackID: $0.id, title: $0.name, artist: $0.artistNames)
+        }
+        async let previousLoaded = Self.loadSwipeSnapshot(previousTrack)
+        async let nextLoaded = Self.loadSwipeSnapshot(nextTrack)
+        let (previous, next) = await (previousLoaded, nextLoaded)
+        guard !Task.isCancelled else { return }
+        if let previous, artworkSwipeOffset.previous?.trackID == previous.trackID {
+            artworkSwipeOffset.previous = previous
+        }
+        if let next, artworkSwipeOffset.next?.trackID == next.trackID {
+            artworkSwipeOffset.next = next
+        }
+    }
+
+    private static func loadSwipeSnapshot(_ track: Track?) async -> ArtworkSwipeSnapshot? {
+        guard let track else { return nil }
+        var snapshot = ArtworkSwipeSnapshot(trackID: track.id, title: track.name,
+                                            artist: track.artistNames)
+        guard let picUrl = track.album.picUrl,
+              let url = picUrl.resizedImageURL(1024) else { return snapshot }
+        if let image = await ImageCache.shared.image(for: url) {
+            snapshot.image = image
+            snapshot.colors = await ArtworkPalette.extractAsync(from: image, cacheKey: picUrl)
+        }
+        return snapshot
     }
     #endif
 
@@ -644,7 +763,8 @@ struct NowPlayingView: View {
                 movesMoreToDeviceRow: true,
                 showsMoreBesideFavorite: true,
                 metadataWidth: max(0, controlsWidth - portraitMetadataActionsWidth),
-                onAddToPlaylist: togglePlaylistPanel
+                onAddToPlaylist: togglePlaylistPanel,
+                swipeModel: swipeModelForRow
             )
             .frame(width: controlsWidth, alignment: .leading)
             .frame(minHeight: iPadMetadataHeight)
@@ -668,17 +788,15 @@ struct NowPlayingView: View {
             let displayedFrame = frame.insetBy(dx: pausedInset, dy: pausedInset)
             let motionReady = motionCover.isReady(for: player.currentTrack)
             PortraitSwipeableArtwork(model: artworkSwipeOffset, image: artworkImage,
+                                     trackID: player.currentTrack?.id,
                                      isArtworkPage: expanded, isPlaying: player.isPlaying,
-                                     cardWidth: displayedFrame.width)
+                                     cardWidth: displayedFrame.width,
+                                     motionReady: expanded && motionReady)
                 .frame(width: displayedFrame.width, height: displayedFrame.height)
                 .position(x: displayedFrame.midX, y: displayedFrame.midY)
                 .animation(PortraitPageMotion.artwork(reduced: reducePlayerMotion), value: expanded)
                 .animation(reducePlayerMotion ? nil : PortraitPageMotion.smooth(duration: 0.48),
                            value: player.isPlaying)
-                // The motion cover takes over the page; the still cover comes
-                // back as it travels to the lyrics header.
-                .opacity(expanded && motionReady ? 0 : 1)
-                .animation(.easeInOut(duration: 0.35), value: expanded && motionReady)
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
         }
@@ -999,7 +1117,8 @@ struct NowPlayingView: View {
                                        showsMoreBesideFavorite: true,
                                        metadataWidth: max(0, coverSize - portraitMetadataActionsWidth),
                                        metadataLineSpacing: 1,
-                                       onAddToPlaylist: togglePlaylistPanel)
+                                       onAddToPlaylist: togglePlaylistPanel,
+                                       swipeModel: swipeModelForRow)
                     .frame(width: coverSize, height: iPadMetadataHeight)
                     .offset(y: -rowBottomInset)
             }
@@ -1214,7 +1333,8 @@ struct NowPlayingView: View {
                                        showsMoreBesideFavorite: true,
                                        metadataScale: plan.scale * iPadMetadataHeight
                                            / NowPlayingSplitColumnPlan.baseMetadataHeight,
-                                       onAddToPlaylist: onAddToPlaylist)
+                                       onAddToPlaylist: onAddToPlaylist,
+                                       swipeModel: swipeModelForRow)
                     .frame(height: plan.metadataHeight)
                     .padding(.bottom, plan.metadataGap)
                 NowPlayingScrubber(showsRemainingTime: true, rowHeight: plan.progressHeight,
@@ -1344,9 +1464,22 @@ struct NowPlayingView: View {
             canGoNext: canSwipeToNext,
             onOpen: { close() },
             onPrevious: { player.previous() },
-            onNext: { player.next() }
+            onNext: { player.next() },
+            offsetModel: artworkSwipeOffset
         ) {
-            artworkSurface(size: size, cornerRadius: cornerRadius)
+            ArtworkSwipeCardsLayer(
+                model: artworkSwipeOffset,
+                cardSize: size,
+                cornerRadius: cornerRadius ?? min(18, max(6, size * 18 / 340)),
+                shadowOpacity: 0.45,
+                shadowRadius: 36,
+                shadowY: 18,
+                neighborBaseScale: player.isPlaying ? 1 : 0.95,
+                liveImage: artworkImage,
+                liveTrackID: player.currentTrack?.id
+            ) { displayed in
+                artworkSurface(size: size, cornerRadius: cornerRadius, image: displayed)
+            }
         }
         .accessibilityLabel("收起正在播放")
         .accessibilityHint("左右滑动切换上一首或下一首")
@@ -1365,7 +1498,8 @@ struct NowPlayingView: View {
         .accessibilityLabel("收起正在播放")
     }
 
-    private func artworkSurface(size: CGFloat, cornerRadius: CGFloat? = nil) -> some View {
+    private func artworkSurface(size: CGFloat, cornerRadius: CGFloat? = nil,
+                                image: PlatformImage? = nil) -> some View {
         Rectangle()
             .fill(.white.opacity(0.06))
             .overlay {
@@ -1374,8 +1508,8 @@ struct NowPlayingView: View {
                     .foregroundStyle(.white.opacity(0.3))
             }
             .overlay {
-                if let artworkImage {
-                    Image(platformImage: artworkImage)
+                if let image = image ?? artworkImage {
+                    Image(platformImage: image)
                         .resizable()
                         .aspectRatio(contentMode: .fill)
                         .frame(width: size, height: size)
@@ -1557,6 +1691,9 @@ private struct NowPlayingTrackInfoRow: View {
     var metadataScale: CGFloat? = nil
     var metadataLineSpacing: CGFloat? = nil
     var onAddToPlaylist: (() -> Void)? = nil
+    /// When set (iOS artwork pages), title/artist crossfade to the
+    /// heading song with swipe progress, in step with the cards.
+    var swipeModel: ArtworkSwipeOffsetModel? = nil
 
     private var titleFont: Font {
         if usesQueueRowSizing { return Theme.Typography.body.weight(.medium) }
@@ -1617,7 +1754,7 @@ private struct NowPlayingTrackInfoRow: View {
         let trackID = player.currentTrack?.id ?? 0
         let trackName = player.currentTrack?.name ?? ""
         let artistNames = player.currentTrack?.artistNames ?? ""
-        return Group {
+        let base = Group {
             if let availableWidth = metadataWidth, availableWidth > 0 {
                 SyncedMarqueePair(
                     resetKey: "\(trackID)-\(trackName)-\(artistNames)-\(usesQueueRowSizing)",
@@ -1660,6 +1797,19 @@ private struct NowPlayingTrackInfoRow: View {
             }
         }
         .multilineTextAlignment(textAlignment)
+        return Group {
+            if let swipeModel {
+                SwipeMetadataFadeLayer(model: swipeModel, titleFont: titleFont,
+                                       subtitleFont: subtitleFont, alignment: alignment,
+                                       width: metadataWidth,
+                                       lineSpacing: metadataLineSpacing
+                                           ?? (usesPortraitHeaderSizing ? 1 : Theme.Spacing.tight)) {
+                    base
+                }
+            } else {
+                base
+            }
+        }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("immersiveTrackMetadata")
     }
@@ -1674,6 +1824,72 @@ private struct NowPlayingTrackInfoRow: View {
             onOpen: { if let onAddToPlaylist { onAddToPlaylist() } else { showAddToPlaylist = true } }
         )
         .accessibilityIdentifier("iPadAddToPlaylistButton")
+    }
+}
+
+/// Title/artist crossfade tied to artwork swipe progress: the live
+/// metadata fades out as the heading song's fades in, same rhythm
+/// as the cards. The heading artist is plain text during the swipe;
+/// the live row's destination links return once it lands. Only this
+/// layer observes the swipe model, never the whole row.
+private struct SwipeMetadataFadeLayer<Base: View>: View {
+    @ObservedObject var model: ArtworkSwipeOffsetModel
+    let titleFont: Font
+    let subtitleFont: Font
+    let alignment: HorizontalAlignment
+    let width: CGFloat?
+    let lineSpacing: CGFloat
+    @ViewBuilder let base: () -> Base
+
+    var body: some View {
+        SwipeMetadataFade(offset: model.offset, pageWidth: model.pageWidth,
+                          heading: model.headingSnapshot,
+                          titleFont: titleFont, subtitleFont: subtitleFont,
+                          alignment: alignment, width: width,
+                          lineSpacing: lineSpacing) {
+            base()
+        }
+    }
+}
+
+private struct SwipeMetadataFade<Base: View>: View, Animatable {
+    var offset: CGFloat
+    let pageWidth: CGFloat
+    let heading: ArtworkSwipeSnapshot?
+    let titleFont: Font
+    let subtitleFont: Font
+    let alignment: HorizontalAlignment
+    let width: CGFloat?
+    let lineSpacing: CGFloat
+    @ViewBuilder let base: () -> Base
+
+    var animatableData: CGFloat {
+        get { offset }
+        set { offset = newValue }
+    }
+
+    var body: some View {
+        let progress = pageWidth > 0 ? min(abs(offset) / pageWidth, 1) : 0
+        ZStack(alignment: Alignment(horizontal: alignment, vertical: .center)) {
+            base()
+                .opacity(Double(1 - progress))
+            if let heading, progress > 0 {
+                VStack(alignment: alignment, spacing: lineSpacing) {
+                    Text(heading.title)
+                        .font(titleFont)
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    Text(heading.artist)
+                        .font(subtitleFont)
+                        .foregroundStyle(.white.opacity(0.62))
+                        .lineLimit(1)
+                }
+                .frame(width: width, alignment: Alignment(horizontal: alignment, vertical: .center))
+                .opacity(Double(progress))
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+            }
+        }
     }
 }
 
@@ -2361,19 +2577,40 @@ private struct DesktopPlayerHandle: View {
 #if os(iOS)
 /// The shared portrait cover, observing only the swipe offset model so a
 /// finger drag redraws this cover alone, not the whole player page.
+/// On the artwork page it is the center card of the paging trio; as
+/// the lyrics header it stays a single small cover. The motion cover
+/// takes over the page at rest — the still cards fade in with swipe
+/// progress (see `ArtworkSwipeCards.motionCoverReady`).
 private struct PortraitSwipeableArtwork: View {
     @ObservedObject var model: ArtworkSwipeOffsetModel
     let image: PlatformImage?
+    let trackID: Int?
     let isArtworkPage: Bool
     let isPlaying: Bool
     let cardWidth: CGFloat
+    let motionReady: Bool
 
     var body: some View {
-        NowPlayingPortraitArtwork(image: image, isArtworkPage: isArtworkPage, isPlaying: isPlaying)
-            .modifier(ArtworkSwipeTransform(
-                offset: isArtworkPage ? model.offset : 0,
-                cardWidth: cardWidth,
-                presentationBox: model))
+        if isArtworkPage {
+            ArtworkSwipeCardsLayer(
+                model: model,
+                cardSize: cardWidth,
+                cornerRadius: 12,
+                shadowOpacity: isPlaying ? 0.34 : 0.18,
+                shadowRadius: isPlaying ? 26 : 14,
+                shadowY: isPlaying ? 15 : 8,
+                motionCoverReady: motionReady,
+                liveImage: image,
+                liveTrackID: trackID
+            ) { displayed in
+                NowPlayingPortraitArtwork(image: displayed, isArtworkPage: true,
+                                          isPlaying: isPlaying)
+            }
+            .animation(.easeInOut(duration: 0.35), value: motionReady)
+        } else {
+            NowPlayingPortraitArtwork(image: image, isArtworkPage: false,
+                                      isPlaying: isPlaying)
+        }
     }
 }
 #endif
