@@ -22,11 +22,19 @@ final class LockScreenArtworkRequest {
     private let generation: Int
     private var task: Task<URL?, Never>?
     private var isCancelled = false
-    /// A failed encode is final for this song: the system may ask
+    /// A failed encode may retry, but bounded: the system can ask
     /// for the video again on every Lock Screen wake, and retrying
-    /// a 1440×1920 encode each time is pure battery cost. The next
-    /// song (or the same cover on a later play) gets a fresh request.
-    private var hasFailed = false
+    /// a 1440×1920 encode each time is pure battery cost. At most
+    /// three attempts, at least 45s apart — a transient failure
+    /// (timeout, cache clear mid-encode) recovers within the song,
+    /// a deterministic one stops. The preview image stays up
+    /// throughout, so a failed video never shows a placeholder.
+    private var failureCount = 0
+    private var lastFailureAt: Date?
+    /// Identifies the in-flight attempt so concurrent system
+    /// requests awaiting the same task count one failure, not one
+    /// per caller.
+    private var attemptID: UUID?
     private static let logger = Logger(
         subsystem: "Coda",
         category: "LockScreenArtwork"
@@ -40,8 +48,12 @@ final class LockScreenArtworkRequest {
 
     @available(iOS 26.0, *)
     func fileURL() async -> URL? {
-        guard !isCancelled, !hasFailed else { return nil }
+        guard !isCancelled, failureCount < 3 else { return nil }
+        if let lastFailureAt, Date().timeIntervalSince(lastFailureAt) < 45 {
+            return nil
+        }
         if task == nil {
+            attemptID = UUID()
             let requestID = id
             let generation = generation
             task = Task { [data] in
@@ -75,9 +87,12 @@ final class LockScreenArtworkRequest {
                 }
             }
         }
+        let attempt = attemptID
         let url = await task?.value
-        if url == nil, !isCancelled {
-            hasFailed = true
+        if url == nil, !isCancelled, attemptID == attempt {
+            failureCount += 1
+            lastFailureAt = Date()
+            attemptID = nil
             task = nil
         }
         return isCancelled ? nil : url
@@ -88,6 +103,7 @@ final class LockScreenArtworkRequest {
         isCancelled = true
         task?.cancel()
         task = nil
+        attemptID = nil
         let requestID = id
         Task { await LockScreenArtworkStore.shared.deactivate(requestID: requestID) }
     }

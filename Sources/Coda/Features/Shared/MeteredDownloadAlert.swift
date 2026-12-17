@@ -79,6 +79,36 @@ final class MeteredDownloadCenter: ObservableObject {
         }
     }
 
+    /// One song picked from an inline menu (no source sheet): the same
+    /// consent and metered-network gates `chooseSource` + the picker's
+    /// download applied, deferred past menu dismissal so UIKit does not
+    /// drop the notice/metered alert while the menu is closing.
+    func downloadFromMenu(track: Track, quality: AudioQuality,
+                          pin: CustomSourcePin? = nil, preferOfficial: Bool = false) {
+        presentAfterMenuDismiss {
+            if CustomSourceStore.shared.hasEnabledSources && !self.hasAcceptedNotice {
+                self.notice = DownloadNoticePrompt { [weak self] in
+                    guard let self else { return }
+                    self.defaults.set(true, forKey: Self.noticeAcceptedKey)
+                    self.downloadFromMenu(track: track, quality: quality,
+                                          pin: pin, preferOfficial: preferOfficial)
+                }
+                return
+            }
+            self.confirmNetwork(bulk: false, count: 1, network: DownloadManager.shared.network) { metered in
+                Task {
+                    await DownloadManager.shared.enqueue(
+                        track: track,
+                        quality: quality.rawValue,
+                        allowsMetered: metered,
+                        pin: pin,
+                        preferOfficial: preferOfficial
+                    )
+                }
+            }
+        }
+    }
+
     func choosePlaybackSource(for track: Track) {
         playbackSourceRequest = nil
         presentAfterMenuDismiss {

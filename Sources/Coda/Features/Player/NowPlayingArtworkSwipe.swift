@@ -342,6 +342,11 @@ struct ArtworkSwipeCards<Current: View>: View, Animatable {
     /// A motion cover owns the page at rest: the still current card
     /// fades in only as a swipe pulls it away from center.
     var motionCoverReady: Bool = false
+    /// A known motion cover is still loading: like `motionCoverReady`
+    /// the still card stays hidden at rest (the blurred backdrop is
+    /// the placeholder) so it never flashes before the video, and
+    /// only fades in as a swipe pulls it away from center.
+    var stillSuppressed: Bool = false
     var presentationBox: ArtworkSwipeOffsetModel? = nil
     @ViewBuilder let current: () -> Current
 
@@ -358,6 +363,16 @@ struct ArtworkSwipeCards<Current: View>: View, Animatable {
         let _ = { presentationBox?.presentationOffset = offset }()
         let progress = pageWidth > 0
             ? min(abs(offset) / pageWidth, 1) : 0
+        // The two cards are always one page apart (card + 24pt gap),
+        // so they can never overlap; the outgoing card blurs and
+        // dims as it leaves, the incoming one starts blurred and
+        // clears as it centers. Blur radii are quantized to whole
+        // points and capped at 10 (under the gap, so the blur halo
+        // never reaches the other card) instead of re-filtering the
+        // large artwork at a new radius every frame. Without a
+        // heading card (rubber band) the current card stays clear.
+        let heading = offset < 0 ? next : previous
+        let currentBlur = heading == nil ? 0 : (progress * 10).rounded()
         ZStack {
             // Only the heading side renders, so at rest no adjacent
             // card peeks beside the current one in landscape layouts.
@@ -366,7 +381,11 @@ struct ArtworkSwipeCards<Current: View>: View, Animatable {
                     .offset(x: offset - pageWidth)
             }
             current()
-                .opacity(motionCoverReady ? Double(progress) : 1)
+                .scaleEffect(1 - 0.02 * progress)
+                .blur(radius: currentBlur)
+                .opacity(motionCoverReady || stillSuppressed
+                    ? Double(progress)
+                    : Double(1 - 0.18 * progress))
                 .offset(x: offset)
             if offset < 0, let next {
                 neighborCard(next, progress: progress)
@@ -383,6 +402,7 @@ struct ArtworkSwipeCards<Current: View>: View, Animatable {
                                  shadowOpacity: shadowOpacity,
                                  shadowRadius: shadowRadius, shadowY: shadowY)
             .scaleEffect(neighborBaseScale * (0.96 + 0.04 * progress))
+            .blur(radius: ((1 - progress) * 10).rounded())
             .opacity(Double(min(1, progress * 1.6)))
     }
 }
@@ -437,6 +457,7 @@ struct ArtworkSwipeCardsLayer<Current: View>: View {
     let shadowY: CGFloat
     var neighborBaseScale: CGFloat = 1
     var motionCoverReady: Bool = false
+    var stillSuppressed: Bool = false
     let liveImage: PlatformImage?
     let liveIdentityKey: String?
     /// The neighbour scale actually drawn. `neighborBaseScale`
@@ -464,6 +485,7 @@ struct ArtworkSwipeCardsLayer<Current: View>: View {
             shadowY: shadowY,
             neighborBaseScale: drawnNeighborScale ?? neighborBaseScale,
             motionCoverReady: motionCoverReady,
+            stillSuppressed: stillSuppressed,
             presentationBox: model
         ) {
             if let frozenCurrent = model.frozen?.current {
@@ -519,7 +541,11 @@ private struct ArtworkSwipeTint: View, Animatable {
     }
 
     var body: some View {
-        let progress = pageWidth > 0 ? min(abs(offset) / pageWidth, 1) : 0
+        // Smoothstepped so the palette eases away from the current
+        // song and settles into the heading one instead of tracking
+        // the finger linearly at both ends.
+        let raw = pageWidth > 0 ? min(abs(offset) / pageWidth, 1) : 0
+        let progress = raw * raw * (3 - 2 * raw)
         Group {
             if let to, progress > 0 {
                 LinearGradient(
@@ -623,25 +649,33 @@ private struct ArtworkSwipeGestureLayer: View, Animatable {
 /// it locks out earlier and at a shallower ratio than horizontal
 /// locks in. A sustained diagonal fails after 44pt either way.
 private final class ArtworkHorizontalPan: UIPanGestureRecognizer {
+    /// The one touch tracked; extra fingers never re-seed the
+    /// start point (a jump) or reach `super` (maximum one touch).
+    private weak var activeTouch: UITouch?
     private var startPoint: CGPoint?
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        guard activeTouch == nil, touches.count == 1,
+              let touch = touches.first else { return }
+        activeTouch = touch
         super.touchesBegan(touches, with: event)
-        if numberOfTouches == 1 {
-            startPoint = touches.first?.location(in: nil)
-        }
+        startPoint = touch.location(in: nil)
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
-        guard state == .possible else {
-            super.touchesMoved(touches, with: event)
+        guard let activeTouch, touches.contains(activeTouch) else {
+            if activeTouch == nil, state == .possible { state = .failed }
             return
         }
-        guard numberOfTouches == 1, let startPoint,
-              let point = touches.first?.location(in: nil) else {
+        guard state == .possible else {
+            super.touchesMoved([activeTouch], with: event)
+            return
+        }
+        guard let startPoint else {
             state = .failed
             return
         }
+        let point = activeTouch.location(in: nil)
         let dx = point.x - startPoint.x
         let dy = point.y - startPoint.y
         let ax = abs(dx), ay = abs(dy)
@@ -656,16 +690,21 @@ private final class ArtworkHorizontalPan: UIPanGestureRecognizer {
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        guard let activeTouch, touches.contains(activeTouch) else { return }
+        self.activeTouch = nil
         startPoint = nil
-        super.touchesEnded(touches, with: event)
+        super.touchesEnded([activeTouch], with: event)
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+        guard let activeTouch, touches.contains(activeTouch) else { return }
+        self.activeTouch = nil
         startPoint = nil
-        super.touchesCancelled(touches, with: event)
+        super.touchesCancelled([activeTouch], with: event)
     }
 
     override func reset() {
+        activeTouch = nil
         startPoint = nil
         super.reset()
     }

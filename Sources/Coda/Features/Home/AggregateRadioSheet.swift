@@ -20,10 +20,17 @@ struct AggregateRadioCard: View {
     @State private var isHovering = false
     @State private var hoverExit: Task<Void, Never>?
     @State private var showsConfig = false
+    /// Same featured-row tap suppression as the daily cards (see
+    /// `CardTapDragGuard`): this card had no drag observer at all,
+    /// so a shelf swipe starting on it could only end as its tap.
+    @State private var tapDragGuard = CardTapDragGuard()
+    /// True for the whole drag touch, however long the finger
+    /// rests on the card before releasing (see `CardTapDragGuard`).
+    @GestureState private var isDragActive = false
     private let player = PlayerService.shared
 
     var body: some View {
-        Button(action: start) {
+        Button(action: tapStart) {
             FeaturedCard(provider: provider, coverURL: coverURL,
                          headline: String(localized: "聚合电台"),
                          caption: roaming.isActiveSession
@@ -52,6 +59,15 @@ struct AggregateRadioCard: View {
             }
             Button("配置聚合电台…", systemImage: "slider.horizontal.3") { showsConfig = true }
         }
+        // Simultaneous, so the button, the context menu and the
+        // row's scrolling all keep their gestures; this only
+        // observes drag movement for tap suppression.
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 10)
+                .updating($isDragActive) { _, active, _ in active = true }
+                .onChanged { _ in tapDragGuard.noteDrag() }
+                .onEnded { _ in tapDragGuard.noteDrag() }
+        )
         .accessibilityLabel("聚合电台，\(detail)")
         .accessibilityAction(named: "播放聚合电台", start)
         .sheet(isPresented: $showsConfig) {
@@ -77,6 +93,14 @@ struct AggregateRadioCard: View {
         }
         .animation(AppAnimation.spring, value: isHovering)
         .animation(AppAnimation.spring, value: roaming.isLoading)
+    }
+
+    /// The card's own tap: suppressed right after a drag on the
+    /// card, so a shelf swipe never starts the radio. Context-menu
+    /// and play-button actions call `start()` directly.
+    private func tapStart() {
+        guard !tapDragGuard.suppressesTap(dragActive: isDragActive) else { return }
+        start()
     }
 
     private func start() {

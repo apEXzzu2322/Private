@@ -87,6 +87,29 @@ final class MotionCoverStore {
         return cachedFile(forKey: key)
     }
 
+    /// What is known about a track's motion cover without waiting:
+    /// a cached video, a current record that there is none (or a
+    /// recent lookup failure, which `resolve` also answers nil
+    /// for), or nothing yet — a lookup would actually search.
+    /// The player page holds the still cover back only for the
+    /// first, so unknown albums and albums known to have no
+    /// video show their still cover at once.
+    enum Knowledge { case cached, knownNone, unknown }
+
+    func knowledge(for track: Track) -> Knowledge {
+        guard let album = Self.albumKey(track) else { return .knownNone }
+        if cachedFile(forKey: album) != nil { return .cached }
+        let song = Self.songKey(track, album: album)
+        if isCurrent(entries[album]) || isCurrent(entries[song]) {
+            return .knownNone
+        }
+        if let failed = failures[song],
+           now().timeIntervalSince(failed) < Self.failureLifetime {
+            return .knownNone
+        }
+        return .unknown
+    }
+
     func cached(forAlbumName name: String, artist: String, tracks: [Track]) -> URL? {
         if let first = tracks.first, let url = cached(for: first) { return url }
         guard let key = Self.albumKey(name: name, artist: artist) else { return nil }

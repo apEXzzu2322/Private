@@ -183,6 +183,35 @@ private struct AggregateFeaturedRow: View, Equatable {
     }
 }
 
+/// Tap suppression for the featured-row cards (daily cards and the
+/// aggregate radio): a horizontal shelf swipe starting on a 250pt
+/// card routinely releases still inside the card, and nothing in
+/// the shelf/button stack reliably cancelled that press — the
+/// swipe ended as a tap and opened the card, near-always. The
+/// window tab-swipe recognizer now cancels the press on horizontal
+/// lock; this is the local belt-and-braces for the featured row:
+/// a drag on the card suppresses its tap for the whole touch —
+/// including a finger that stops moving on the card for a while
+/// and then releases inside it, which a last-movement window
+/// alone let through as a tap — plus a short window after the
+/// drag ends, in case the button action lands after the gesture
+/// state resets. A genuine tap (no drag) is untouched;
+/// context-menu and play actions do not pass through the guard.
+/// Reference type so per-frame drag notes never re-evaluate the
+/// card. The active flag is driven by `@GestureState` at the call
+/// sites, so a cancelled drag can never leave it stuck on.
+final class CardTapDragGuard {
+    private var lastDragAt: Date?
+
+    func noteDrag() { lastDragAt = Date() }
+
+    func suppressesTap(dragActive: Bool) -> Bool {
+        if dragActive { return true }
+        guard let lastDragAt else { return false }
+        return Date().timeIntervalSince(lastDragAt) < 0.25
+    }
+}
+
 private struct AggregateFeatureCard: View, Equatable {
     static func == (lhs: Self, rhs: Self) -> Bool { lhs.feature == rhs.feature }
 
@@ -203,6 +232,13 @@ private struct AggregateFeatureCard: View, Equatable {
     /// the card stayed raised above its neighbours for good after
     /// the menu closed (until a swipe happened to reset it).
     @State private var longPressReset: Task<Void, Never>?
+    /// Last drag movement on this card, for tap suppression (see
+    /// `CardTapDragGuard`). A box, not `@State` value: writing it
+    /// per drag frame must not re-evaluate the card mid-scroll.
+    @State private var tapDragGuard = CardTapDragGuard()
+    /// True for the whole drag touch, however long the finger
+    /// rests on the card before releasing (see `CardTapDragGuard`).
+    @GestureState private var isDragActive = false
     private let player = PlayerService.shared
 
     init(feature: AggregateFeature) { self.feature = feature }
@@ -253,8 +289,13 @@ private struct AggregateFeatureCard: View, Equatable {
                 }
         )
         .simultaneousGesture(
-            DragGesture(minimumDistance: 12)
-                .onChanged { _ in resetLongPress() }
+            DragGesture(minimumDistance: 10)
+                .updating($isDragActive) { _, active, _ in active = true }
+                .onChanged { _ in
+                    tapDragGuard.noteDrag()
+                    resetLongPress()
+                }
+                .onEnded { _ in tapDragGuard.noteDrag() }
         )
         .zIndex(isLongPressed ? 1 : 0)
         .id(resetGeneration)
@@ -299,6 +340,9 @@ private struct AggregateFeatureCard: View, Equatable {
     }
 
     private func open() {
+        // A swipe that started on this card must never end as its
+        // tap (see `CardTapDragGuard`).
+        guard !tapDragGuard.suppressesTap(dragActive: isDragActive) else { return }
         if case .open(let destination) = feature.action { openDestination(destination) } else { play() }
     }
 

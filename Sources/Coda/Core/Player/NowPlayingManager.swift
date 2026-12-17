@@ -54,6 +54,24 @@ final class NowPlayingManager {
     /// stored property cannot be availability-gated. Only written and
     /// read inside iOS 26 contexts, where it holds that type.
     private var pendingDynamicSquareArtwork: Any?
+    /// The motion lookup for this generation found a cached video, so
+    /// it should resolve quickly and take priority over the still
+    /// cover. An uncached lookup (network search) never holds the
+    /// still cover back.
+    private var dynamicExpectedFast = false
+    /// A fully prepared still cover (square + decoded 3:4 preview)
+    /// held back while a cached motion video is still resolving, so
+    /// the held previous fullscreen artwork is replaced exactly
+    /// once — by the motion video if it lands, otherwise by this —
+    /// instead of still-then-motion in two visible swaps. Flushed
+    /// by the dynamic outcome or a short timeout, whichever first.
+    private struct StagedStaticArtwork {
+        let image: UIImage
+        let preview: UIImage
+        let data: Data
+    }
+    private var stagedStaticArtwork: StagedStaticArtwork?
+    private var stagedStaticTimeoutTask: Task<Void, Never>?
     /// Warms the next song's cover + 3:4 preview after the current
     /// song's artwork is up, so a skip replaces fullscreen artwork
     /// in one step instead of waiting on fetch + framing.
@@ -325,6 +343,10 @@ final class NowPlayingManager {
         staticTallGeneration = nil
         squareArtworkGeneration = nil
         pendingDynamicSquareArtwork = nil
+        dynamicExpectedFast = false
+        stagedStaticArtwork = nil
+        stagedStaticTimeoutTask?.cancel()
+        stagedStaticTimeoutTask = nil
         staticOutcome = track.album.picUrl == nil ? .unavailable : .pending
         dynamicOutcome = motion ? .pending : .notApplicable
         if #available(iOS 26.0, *), !fullScreen,
@@ -455,8 +477,19 @@ final class NowPlayingManager {
             // the square layout (or the grey placeholder) until
             // the 3:4 preview was ready. Square + 3:4 are
             // published together in `publishStaticLockScreenArtwork`.
-            let image = await ImageCache.shared.image(
+            var image = await ImageCache.shared.image(
                 for: url, onCachedImage: fullScreen ? nil : apply)
+            if image == nil, !Task.isCancelled {
+                // One retry for a transient failure; the held
+                // previous artwork (or the withheld first publish)
+                // covers the wait, and a skip cancels the sleep.
+                // Failures are not negative-cached anywhere, so a
+                // later play of this song tries again regardless.
+                do { try await Task.sleep(for: .seconds(1.2)) } catch { return }
+                guard !Task.isCancelled else { return }
+                image = await ImageCache.shared.image(
+                    for: url, onCachedImage: fullScreen ? nil : apply)
+            }
             guard !Task.isCancelled, let self,
                   self.artworkGeneration == generation else { return }
             guard let image else {
@@ -529,6 +562,10 @@ final class NowPlayingManager {
         staticTallGeneration = nil
         squareArtworkGeneration = nil
         pendingDynamicSquareArtwork = nil
+        dynamicExpectedFast = false
+        stagedStaticArtwork = nil
+        stagedStaticTimeoutTask?.cancel()
+        stagedStaticTimeoutTask = nil
         staticOutcome = .notApplicable
         dynamicOutcome = .notApplicable
         if #available(iOS 26.0, *) {
@@ -613,6 +650,30 @@ final class NowPlayingManager {
     /// showing until the new artwork is ready.
     @available(iOS 26.0, *)
     func applyLockScreenArtworkPreference() {
+        // A staged still cover belongs to the current song. While
+        // fullscreen stays on, publish it before the generation
+        // bump so slot ownership below carries over instead of
+        // the cover being dropped and refetched; the motion task
+        // is restarted under the new generation and can still
+        // replace it. Turning fullscreen off must not commit it:
+        // that published the 3:4 still for one turn, then the
+        // branch below removed it — a fullscreen flash on the
+        // way out. Only its square carries over, unpublished,
+        // and the single publish below shows it.
+        if let staged = stagedStaticArtwork {
+            if lockScreenFullScreenSupported, representedTrack != nil, !info.isEmpty {
+                commitStagedStaticArtwork(generation: artworkGeneration)
+            } else {
+                stagedStaticArtwork = nil
+                stagedStaticTimeoutTask?.cancel()
+                stagedStaticTimeoutTask = nil
+                if representedTrack != nil, !info.isEmpty {
+                    info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(
+                        boundsSize: staged.image.size) { _ in staged.image }
+                    squareArtworkGeneration = artworkGeneration
+                }
+            }
+        }
         let oldGeneration = artworkGeneration
         artworkGeneration += 1
         let generation = artworkGeneration
@@ -623,6 +684,7 @@ final class NowPlayingManager {
         lockScreenPrewarmTask?.cancel()
         lockScreenPrewarmTask = nil
         pendingDynamicSquareArtwork = nil
+        dynamicExpectedFast = false
         guard let track = representedTrack, !info.isEmpty else {
             // No current song: still drop any stale animated artwork
             // instead of leaving it published.
@@ -825,15 +887,75 @@ final class NowPlayingManager {
             publishSquareBesideDynamicTall(square, generation: generation)
             return
         }
-        guard let previewData, let preview = UIImage(data: previewData) else {
+        guard let previewData, var preview = UIImage(data: previewData) else {
             staticOutcome = .failed
             resolveStaticUnavailable(generation: generation, squareImage: image)
             return
         }
+        // Decode before the swap, not when the system first draws
+        // the preview: an undecoded 1440×1920 PNG is the
+        // grey-frame window on the Lock Screen. Foreground too:
+        // a skip committed in the app and locked a moment later
+        // must land on a decoded preview, not decode then.
+        preview = await preview.byPreparingForDisplay() ?? preview
+        guard artworkGeneration == generation else { return }
+        if dynamicTallGeneration == generation {
+            publishSquareBesideDynamicTall(square, generation: generation)
+            return
+        }
+        let decodedSquare = await image.byPreparingForDisplay() ?? image
+        guard artworkGeneration == generation else { return }
+        if dynamicTallGeneration == generation {
+            publishSquareBesideDynamicTall(square, generation: generation)
+            return
+        }
+        stagedStaticArtwork = StagedStaticArtwork(
+            image: decodedSquare, preview: preview, data: data)
+        staticOutcome = .ready
+        if dynamicOutcome == .pending, dynamicExpectedFast {
+            // A cached motion video is about to claim the 3:4 slot
+            // and outranks this still. Hold whatever is published
+            // (the previous song's fullscreen artwork, or nothing
+            // yet on the first song) a moment longer and replace
+            // it once, with whichever lands; the timeout bounds
+            // the wait so a stuck lookup cannot strand the old
+            // cover. Foreground too: publishing the still now and
+            // the video a moment later is exactly the second
+            // transition seen when the phone is locked between
+            // the two.
+            stagedStaticTimeoutTask?.cancel()
+            stagedStaticTimeoutTask = Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(1.5)) } catch { return }
+                guard let self, !Task.isCancelled,
+                      self.artworkGeneration == generation else { return }
+                self.commitStagedStaticArtwork(generation: generation)
+            }
+            return
+        }
+        commitStagedStaticArtwork(generation: generation)
+    }
+
+    /// Publishes a prepared still cover in one `nowPlayingInfo`
+    /// assignment: square, 3:4 preview and any deferred 1:1 motion
+    /// artwork move together, so no intermediate square-only or
+    /// placeholder state is ever published. No-op once consumed.
+    @available(iOS 26.0, *)
+    private func commitStagedStaticArtwork(generation: Int) {
+        guard artworkGeneration == generation,
+              let staged = stagedStaticArtwork else { return }
+        stagedStaticArtwork = nil
+        stagedStaticTimeoutTask?.cancel()
+        stagedStaticTimeoutTask = nil
+        let square = MPMediaItemArtwork(boundsSize: staged.image.size) { _ in staged.image }
+        guard dynamicTallGeneration != generation else {
+            publishSquareBesideDynamicTall(square, generation: generation)
+            return
+        }
+        let preview = staged.preview
         let request = LockScreenArtworkRequest(
-            id: UUID(), data: data, generation: generation)
+            id: UUID(), data: staged.data, generation: generation)
         let artwork = MPMediaItemAnimatedArtwork(
-            artworkID: LockScreenArtworkStore.identifier(data: data),
+            artworkID: LockScreenArtworkStore.identifier(data: staged.data),
             previewImageRequestHandler: { _ in preview },
             videoAssetFileURLRequestHandler: { _ in await request.fileURL() }
         )
@@ -854,6 +976,7 @@ final class NowPlayingManager {
         }
         publishInfoForcing()
         previousRequest?.cancel()
+        let data = staged.data
         Task {
             await LockScreenArtworkStore.shared.noteArtworkPublished(
                 data: data, generation: generation)
@@ -903,6 +1026,9 @@ final class NowPlayingManager {
             guard let self, !Task.isCancelled,
                   self.artworkGeneration == generation,
                   UIApplication.shared.applicationState != .active,
+                  !ProcessInfo.processInfo.isLowPowerModeEnabled,
+                  ProcessInfo.processInfo.thermalState == .nominal
+                    || ProcessInfo.processInfo.thermalState == .fair,
                   self.lockScreenFullScreenSupported,
                   let current = self.representedTrack,
                   let next = self.player?.upcomingTracks.first,
@@ -930,7 +1056,11 @@ final class NowPlayingManager {
         guard artworkGeneration == generation,
               dynamicOutcome == .pending else { return }
         dynamicOutcome = .none
-        if staticOutcome == .failed || staticOutcome == .unavailable {
+        if stagedStaticArtwork != nil {
+            // The still cover was waiting on this lookup; it is the
+            // replacement now.
+            commitStagedStaticArtwork(generation: generation)
+        } else if staticOutcome == .failed || staticOutcome == .unavailable {
             resolveStaticUnavailable(generation: generation, squareImage: nil)
         }
     }
@@ -945,6 +1075,7 @@ final class NowPlayingManager {
     private func startDynamicArtworkTask(for track: Track, generation: Int) {
         let supportedKeys = MPNowPlayingInfoCenter.supportedAnimatedArtworkKeys
         let cached = MotionCoverStore.shared.cached(for: track)
+        dynamicExpectedFast = cached != nil
         animatedArtworkTask = Task { [weak self] in
             if cached == nil {
                 // Skipping through songs should not trigger Apple Music lookups for each track.
@@ -981,9 +1112,26 @@ final class NowPlayingManager {
 
             let generator = AVAssetImageGenerator(asset: asset)
             generator.appliesPreferredTrackTransform = true
+            // Bound the preview decode; the video itself is untouched.
+            generator.maximumSize = CGSize(width: 1080, height: 1440)
             let previewCGImage = try? await generator.image(at: .zero).image
             guard !Task.isCancelled else { return }
-            let previewImage = previewCGImage.map { UIImage(cgImage: $0) }
+            // No preview frame, no publish: animated artwork whose
+            // preview handler answers nil is exactly the grey /
+            // square-fallback flash while the video loads. The
+            // still cover (held previous, then this song's) stays
+            // up instead, and the lookup is not cached as dead —
+            // the next play retries it.
+            guard let previewCGImage else {
+                self?.resolveDynamicNone(generation: generation)
+                return
+            }
+            // Pre-decode in the foreground too, so locking the
+            // phone right after this publish does not decode the
+            // preview on the Lock Screen's first frame.
+            let previewImage = await UIImage(cgImage: previewCGImage)
+                .byPreparingForDisplay() ?? UIImage(cgImage: previewCGImage)
+            guard !Task.isCancelled else { return }
 
             let artworkID = "\(track.album.id)-\(videoURL.lastPathComponent)"
             let animatedArtwork = MPMediaItemAnimatedArtwork(
@@ -1008,6 +1156,18 @@ final class NowPlayingManager {
                 self.lockScreenArtworkRequest = nil
                 self.staticTallGeneration = nil
                 self.info[MPNowPlayingInfoProperty3x4AnimatedArtwork] = animatedArtwork
+                if let staged = self.stagedStaticArtwork {
+                    // The still cover was held for this video; its
+                    // square rides along in the same publish and
+                    // the staged 3:4 is discarded unpublished.
+                    self.stagedStaticArtwork = nil
+                    self.stagedStaticTimeoutTask?.cancel()
+                    self.stagedStaticTimeoutTask = nil
+                    self.info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(
+                        boundsSize: staged.image.size) { _ in staged.image }
+                    self.squareArtworkGeneration = generation
+                    self.staticOutcome = .ready
+                }
                 if self.dynamicSquareGeneration != generation {
                     self.info.removeValue(
                         forKey: MPNowPlayingInfoProperty1x1AnimatedArtwork)
@@ -1037,6 +1197,14 @@ final class NowPlayingManager {
                     // Publish together with the still cover, not
                     // mixed with the previous song's held artwork.
                     self.pendingDynamicSquareArtwork = animatedArtwork
+                    return
+                }
+                if self.stagedStaticArtwork != nil {
+                    // Still cover prepared but held for a tall
+                    // video that turned out square: publish both
+                    // together in the commit.
+                    self.pendingDynamicSquareArtwork = animatedArtwork
+                    self.commitStagedStaticArtwork(generation: generation)
                     return
                 }
                 self.info[MPNowPlayingInfoProperty1x1AnimatedArtwork] = animatedArtwork

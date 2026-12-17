@@ -430,7 +430,40 @@ private struct DownloadTaskRow: View {
     }
 }
 
+/// Inline (now-playing … menu) form observes nothing itself: the
+/// download model's deduplicated snapshot drives the row, so
+/// unrelated download-state flips never rebuild the open menu.
+/// Other menus keep the state-observing form below.
 struct TrackDownloadActions: View {
+    let track: Track
+    var showsIcons = false
+    var inlineSources = false
+    var onOpenDestination: ((Destination) -> Void)? = nil
+
+    var body: some View {
+        if track.platformSong?.kugou?.cloud == nil {
+            if inlineSources {
+                // One download row in every state: sources expand
+                // in place and 查看/暂停/取消/移除 live in the same
+                // submenu (see `InlineDownloadSourceMenu`).
+                InlineDownloadSourceMenu(
+                    track: track,
+                    title: LocalizedStringKey("下载"),
+                    downloadedTitle: LocalizedStringKey("下载…"),
+                    systemImage: "arrow.down.circle",
+                    downloadedSystemImage: "arrow.down.circle.fill",
+                    showsIcon: showsIcons,
+                    onOpenDestination: onOpenDestination)
+            } else {
+                TrackDownloadActionsObserved(
+                    track: track, showsIcons: showsIcons,
+                    onOpenDestination: onOpenDestination)
+            }
+        }
+    }
+}
+
+private struct TrackDownloadActionsObserved: View {
     let track: Track
     var showsIcons = false
     var onOpenDestination: ((Destination) -> Void)? = nil
@@ -438,7 +471,8 @@ struct TrackDownloadActions: View {
     @Environment(\.openDestination) private var openDestination
     private var downloads: DownloadManager { .shared }
 
-    init(track: Track, showsIcons: Bool = false, onOpenDestination: ((Destination) -> Void)? = nil) {
+    init(track: Track, showsIcons: Bool = false,
+         onOpenDestination: ((Destination) -> Void)? = nil) {
         self.track = track
         self.showsIcons = showsIcons
         self.onOpenDestination = onOpenDestination

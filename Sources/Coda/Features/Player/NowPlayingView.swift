@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 
 #if os(iOS)
@@ -58,6 +59,13 @@ struct NowPlayingView: View {
     @State private var loadedArtwork = CachedImageState()
     @State private var loadedArtworkColors: ArtworkColors = .fallback
     @StateObject private var motionCover = MotionCoverModel()
+    /// Track whose square still cover is already on screen because a
+    /// swipe commit showed it as the incoming card: it stays until
+    /// the motion cover is ready instead of vanishing at landing
+    /// into the placeholder. Cleared on any other track change and
+    /// when the player closes, so opening/button skips still hold
+    /// the square back.
+    @State private var stillCoverShownTrackKey: String?
     /// Swipe offset for the expanded portrait cover, observed only by the
     /// cover overlay so finger movement never re-evaluates the whole page.
     @StateObject private var artworkSwipeOffset = ArtworkSwipeOffsetModel()
@@ -157,6 +165,25 @@ struct NowPlayingView: View {
             // while the closing page animates away.
             guard player.showNowPlaying else { return }
             await motionCover.load(motionCoverEnabled ? player.currentTrack : nil)
+        }
+        .onChange(of: player.currentTrack?.identityKey) { key in
+            // Only the swipe commit's own incoming song has already
+            // shown its square card; every other arrival may hold
+            // it back for the motion cover. A different song
+            // arriving mid-settle (auto-advance, a button skip)
+            // was not shown by the frozen trio and must not be
+            // marked as if it had been.
+            let frozen = artworkSwipeOffset.frozen
+            let incoming = frozen.map { $0.direction < 0 ? $0.next : $0.previous }
+            stillCoverShownTrackKey = incoming?.identityKey == key ? key : nil
+        }
+        .onChange(of: player.showNowPlaying) { shown in
+            if !shown {
+                stillCoverShownTrackKey = nil
+                // Same-album reopen must recompute still-cover
+                // suppression and re-arm its release timer.
+                motionCover.playerClosed()
+            }
         }
         #endif
         .onAppear {
@@ -798,11 +825,19 @@ struct NowPlayingView: View {
             let pausedInset = expanded && !player.isPlaying ? frame.width * (1 - 0.74) / 2 : 0
             let displayedFrame = frame.insetBy(dx: pausedInset, dy: pausedInset)
             let motionReady = motionCover.isReady(for: player.currentTrack)
+            // Known motion cover still loading: hold the square
+            // still cover back (blurred backdrop placeholder) so it
+            // does not flash before the video fades in. The lyrics
+            // header's small cover is never held back.
+            let suppressStill = motionCoverEnabled
+                && stillCoverShownTrackKey != player.currentTrack?.identityKey
+                && motionCover.suppressesStillCover(for: player.currentTrack)
             PortraitSwipeableArtwork(model: artworkSwipeOffset, image: artworkImage,
                                      identityKey: player.currentTrack?.identityKey,
                                      isArtworkPage: expanded, isPlaying: player.isPlaying,
                                      cardWidth: displayedFrame.width,
-                                     motionReady: expanded && motionReady)
+                                     motionReady: expanded && motionReady,
+                                     suppressStill: expanded && suppressStill)
                 .frame(width: displayedFrame.width, height: displayedFrame.height)
                 .position(x: displayedFrame.midX, y: displayedFrame.midY)
                 .animation(PortraitPageMotion.artwork(reduced: reducePlayerMotion), value: expanded)
@@ -1842,9 +1877,9 @@ private struct NowPlayingTrackInfoRow: View {
     }
 }
 
-/// Title/artist crossfade tied to artwork swipe progress: the live
-/// metadata fades out as the heading song's fades in, same rhythm
-/// as the cards. The heading artist is plain text during the swipe;
+/// Title/artist fade tied to artwork swipe progress: the live
+/// metadata fades fully out before the heading song's fades in,
+/// so the two never overlap. The heading artist is plain text during the swipe;
 /// the live row's destination links return once it lands. Only this
 /// layer observes the swipe model, never the whole row.
 private struct SwipeMetadataFadeLayer<Base: View>: View {
@@ -1859,6 +1894,8 @@ private struct SwipeMetadataFadeLayer<Base: View>: View {
     var body: some View {
         SwipeMetadataFade(offset: model.offset, pageWidth: model.pageWidth,
                           heading: model.headingSnapshot,
+                          frozenOutgoing: model.frozen?.current,
+                          isSettling: model.frozen != nil,
                           titleFont: titleFont, subtitleFont: subtitleFont,
                           alignment: alignment, width: width,
                           lineSpacing: lineSpacing) {
@@ -1871,6 +1908,15 @@ private struct SwipeMetadataFade<Base: View>: View, Animatable {
     var offset: CGFloat
     let pageWidth: CGFloat
     let heading: ArtworkSwipeSnapshot?
+    /// The song being left, frozen at commit. While settling the
+    /// live `base` already shows the incoming song, so fading
+    /// `base` out over the first half and the heading in over the
+    /// second faded the new title out and back in (a fast flick
+    /// committed at low progress made it flash twice). The frozen
+    /// outgoing snapshot is the one that fades out; `base` stays
+    /// hidden (layout only) until the settle lands.
+    let frozenOutgoing: ArtworkSwipeSnapshot?
+    let isSettling: Bool
     let titleFont: Font
     let subtitleFont: Font
     let alignment: HorizontalAlignment
@@ -1889,25 +1935,58 @@ private struct SwipeMetadataFade<Base: View>: View, Animatable {
             // Without a heading snapshot (FM/Qishui continuation)
             // there is nothing to crossfade to: dim slightly with
             // the rubber band instead of fading the title away.
+            // With one, the titles never overlap: the outgoing
+            // title fades fully out over the first half of the
+            // swipe, the incoming one only fades in over the
+            // second half (smoothstepped at both ends).
+            // Settling toward a known heading: the frozen outgoing
+            // title continues the exact fade the finger started
+            // (same curve, same progress), so commit changes
+            // nothing on screen however fast the flick was. With
+            // no frozen outgoing snapshot there is nothing to fade
+            // out: `base` already shows the incoming song, so it
+            // stays fully up instead of leaving the title blank
+            // for the first half of the settle.
+            let settlingToHeading = isSettling && heading != nil && frozenOutgoing != nil
+            let settlingWithoutFrozen = isSettling && frozenOutgoing == nil
             base()
-                .opacity(Double(heading == nil ? 1 - progress * 0.35 : 1 - progress))
-            if let heading, progress > 0 {
-                VStack(alignment: alignment, spacing: lineSpacing) {
-                    Text(heading.title)
-                        .font(titleFont)
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-                    Text(heading.artist)
-                        .font(subtitleFont)
-                        .foregroundStyle(.white.opacity(0.62))
-                        .lineLimit(1)
-                }
-                .frame(width: width, alignment: Alignment(horizontal: alignment, vertical: .center))
-                .opacity(Double(progress))
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
+                .opacity(Double(settlingToHeading ? 0
+                    : settlingWithoutFrozen ? 1
+                    : heading == nil
+                    ? 1 - progress * 0.35
+                    : 1 - Self.smoothstep(progress * 2)))
+                .allowsHitTesting(!isSettling
+                    && (heading == nil || progress < 0.5))
+            if settlingToHeading, let frozenOutgoing, progress < 0.5 {
+                snapshotText(frozenOutgoing)
+                    .opacity(Double(1 - Self.smoothstep(progress * 2)))
+            }
+            if let heading, progress > 0.5, !settlingWithoutFrozen {
+                snapshotText(heading)
+                    .opacity(Double(Self.smoothstep(progress * 2 - 1)))
             }
         }
+    }
+
+    private func snapshotText(_ snapshot: ArtworkSwipeSnapshot) -> some View {
+        VStack(alignment: alignment, spacing: lineSpacing) {
+            Text(snapshot.title)
+                .font(titleFont)
+                .foregroundStyle(.white)
+                .lineLimit(1)
+            Text(snapshot.artist)
+                .font(subtitleFont)
+                .foregroundStyle(.white.opacity(0.62))
+                .lineLimit(1)
+        }
+        .frame(width: width, alignment: Alignment(horizontal: alignment, vertical: .center))
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    private static func smoothstep(_ value: CGFloat) -> CGFloat {
+        let clamped = min(max(value, 0), 1)
+        return clamped * clamped * (3 - 2 * clamped)
     }
 }
 
@@ -2049,9 +2128,13 @@ struct NowPlayingTrackMoreMenu: View, Equatable {
         #if os(iOS)
         Divider()
         SleepTimerMenu(player: player)
-        #endif
+        #else
         Divider()
-        TrackDownloadActions(track: track, showsIcons: true, onOpenDestination: onOpenDestination)
+        #endif
+        StudioPresetMenu()
+        Divider()
+        TrackDownloadActions(track: track, showsIcons: true, inlineSources: true,
+                             onOpenDestination: onOpenDestination)
         Divider()
         if track.album.id != 0 {
             let album = track.album
@@ -2089,7 +2172,12 @@ struct NowPlayingTrackMoreMenu: View, Equatable {
                 Label("添加到歌单", systemImage: "text.badge.plus")
             }
         }
-        TrackDownloadActions(track: track, showsIcons: true, onOpenDestination: onOpenDestination)
+        // Same 音效预设 + inline download submenus as the portrait
+        // menu: the standard menu (iPad split / desktop popover)
+        // must not fall back to the sheet picker or lose Studio.
+        StudioPresetMenu()
+        TrackDownloadActions(track: track, showsIcons: true, inlineSources: true,
+                             onOpenDestination: onOpenDestination)
         Divider()
         Button {
             Platform.copyToPasteboard(string: track.musicShareURL?.absoluteString ?? "")
@@ -2453,48 +2541,254 @@ struct NowPlayingScrubber: View {
 // MARK: - Mini lyrics (compact now-playing)
 
 
-/// Shared by the iPad/iPhone detail controls and the desktop detail menu.
+/// Lyrics sources in the … menu, as a native submenu exactly like
+/// `StudioPresetMenu` and the download menu: the system expands
+/// it in place inside the same menu (no separate capsule panel
+/// over the menu), rotates the chevron, and keeps it mutually
+/// exclusive with the 音效预设/下载 submenus — expanding one
+/// collapses the others. Shared by the iPad/iPhone detail
+/// controls and the desktop detail menu.
+///
+/// It must not observe `PlayerService`/`PluginManager` directly:
+/// playback and lyric ticks publish constantly, and each publish
+/// rebuilt the open `UIMenu`, collapsing the expanded submenu
+/// back to its row (the same hazard `NowPlayingTrackMoreMenu`
+/// avoids). `LyricsSourceMenuModel` republishes only when a
+/// lyrics-source field actually changes.
 private struct LyricsSourceMenu: View {
-    @EnvironmentObject private var player: PlayerService
-    @ObservedObject private var plugins = PluginManager.shared
-
-    private var selectedSourceTitle: String {
-        let mode = LyricsSource.saved(for: player.currentTrack?.id ?? 0)
-        if mode == .automatic && player.lyricsSourceLoading { return "自动优选中…" }
-        guard let source = player.resolvedLyricsSource else { return "" }
-        let wordTimed = player.lyrics?.lines.contains { ($0.words?.count ?? 0) > 1 } == true
-        let format = player.lyrics?.isInstrumental == true ? "纯音乐" : (wordTimed ? "逐字歌词" : "逐行歌词")
-        return "当前：\(source.title) · \(format)"
-    }
-
-    private var sources: [LyricsSource] {
-        _ = plugins.lyricProviders
-        return LyricsSource.menuSources(including: [player.lyricsSource, player.resolvedLyricsSource].compactMap { $0 })
-    }
+    @ObservedObject private var model = LyricsSourceMenuModel.shared
 
     var body: some View {
         Menu {
-            ForEach(sources) { source in
+            ForEach(model.currentSources) { source in
                 Button {
-                    Task { await player.selectLyricsSource(source) }
+                    Task { await PlayerService.shared.selectLyricsSource(source) }
                 } label: {
-                    if source == player.lyricsSource {
+                    if source == model.snapshot.selected {
                         Label(source.title, systemImage: "checkmark")
                     } else {
                         Text(source.title)
                     }
                 }
-                .disabled(player.lyricsSourcesWithoutLyrics.contains(source))
+                .disabled(model.snapshot.withoutLyrics.contains(source))
             }
-            if !selectedSourceTitle.isEmpty {
-                Divider()
-                Text(selectedSourceTitle)
-            }
+            // Always present: the title row appearing when a parse
+            // lands changed the row count and rebuilt the open
+            // menu, collapsing this expanded submenu.
+            Divider()
+            Text(model.currentTitle.isEmpty ? "当前：—" : model.currentTitle)
         } label: {
             Label("歌词来源", systemImage: "quote.bubble")
         }
-        .disabled(player.currentTrack == nil)
+        .disabled(!model.snapshot.hasTrack)
         .accessibilityIdentifier("lyricsSourceMenu")
+    }
+}
+
+/// Deduplicated lyrics-source state for `LyricsSourceMenu`:
+/// subscribes only to the fields the submenu shows and publishes
+/// only when the structural snapshot changes, so an expanded
+/// submenu is never rebuilt by playback ticks or by a lyrics
+/// parse landing. The 当前 title is kept outside the published
+/// snapshot for exactly that reason: a parse finishing (interim
+/// then final, format settling, loading flipping) changed only
+/// the title, and publishing it rebuilt the open menu and
+/// collapsed the expanded submenu. It — and the source list,
+/// which a parse can append the resolved source to — updates
+/// silently and is read fresh whenever the menu is presented
+/// or the snapshot does publish.
+@MainActor
+private final class LyricsSourceMenuModel: ObservableObject {
+    static let shared = LyricsSourceMenuModel()
+
+    struct Snapshot: Equatable {
+        var selected: LyricsSource = .automatic
+        var withoutLyrics: Set<LyricsSource> = []
+        var hasTrack = false
+    }
+
+    @Published private(set) var snapshot = Snapshot()
+    private(set) var currentSources: [LyricsSource] = []
+    private(set) var currentTitle = ""
+    private var subscriptions: [AnyCancellable] = []
+
+    private init() {
+        snapshot = Self.makeSnapshot()
+        currentSources = Self.makeSources()
+        currentTitle = Self.makeTitle()
+        let player = PlayerService.shared
+        // `@Published` sends before the value is stored, so hop a
+        // turn before re-reading the fields. No `$lyrics`: the
+        // parse itself changes only the title, which the
+        // resolved/loading flips after it already refresh.
+        let refresh: () -> Void = { [weak self] in
+            DispatchQueue.main.async { self?.refresh() }
+        }
+        subscriptions = [
+            player.$currentTrack.sink { _ in refresh() },
+            player.$lyricsSource.sink { _ in refresh() },
+            player.$resolvedLyricsSource.sink { _ in refresh() },
+            player.$lyricsSourcesWithoutLyrics.sink { _ in refresh() },
+            player.$lyricsSourceLoading.sink { _ in refresh() },
+            PluginManager.shared.$lyricProviders.sink { _ in refresh() },
+        ]
+    }
+
+    private func refresh() {
+        currentSources = Self.makeSources()
+        currentTitle = Self.makeTitle()
+        let next = Self.makeSnapshot()
+        if next != snapshot { snapshot = next }
+    }
+
+    private static func makeSnapshot() -> Snapshot {
+        let player = PlayerService.shared
+        var snapshot = Snapshot()
+        snapshot.selected = player.lyricsSource
+        snapshot.withoutLyrics = player.lyricsSourcesWithoutLyrics
+        snapshot.hasTrack = player.currentTrack != nil
+        return snapshot
+    }
+
+    private static func makeSources() -> [LyricsSource] {
+        let player = PlayerService.shared
+        return LyricsSource.menuSources(
+            including: [player.lyricsSource, player.resolvedLyricsSource].compactMap { $0 })
+    }
+
+    private static func makeTitle() -> String {
+        let player = PlayerService.shared
+        let mode = LyricsSource.saved(for: player.currentTrack?.id ?? 0)
+        if mode == .automatic && player.lyricsSourceLoading {
+            return "自动优选中…"
+        }
+        guard let source = player.resolvedLyricsSource else { return "" }
+        let wordTimed = player.lyrics?.lines.contains { ($0.words?.count ?? 0) > 1 } == true
+        let format = player.lyrics?.isInstrumental == true ? "纯音乐" : (wordTimed ? "逐字歌词" : "逐行歌词")
+        return "当前：\(source.title) · \(format)"
+    }
+}
+
+/// Studio 调音 presets in the … menu, as a native submenu exactly like
+/// `LyricsSourceMenu`: the system expands it in place, rotates the
+/// chevron, keeps it mutually exclusive with the 歌词来源/下载 submenus, and
+/// scrolls the long preset list within the menu's height. The row shows
+/// no current preset name, only the chevron. Picking a preset enables
+/// Studio tuning with it (关闭 disables it); both persist through
+/// `StudioTuningController`, the same state Settings → 通用 edits.
+private struct StudioPresetMenu: View {
+    // Deduplicated snapshot, not the controller: its `custom`
+    // publishes on every settings-slider edit, and each publish
+    // rebuilt the open menu and collapsed this submenu.
+    @ObservedObject private var model = StudioPresetMenuModel.shared
+    private var controller: StudioTuningController { .shared }
+
+    /// Grouped once, as in `StudioTuningSettingsSection`.
+    private static let groupedPresets: [(category: AudioEffectCategory, presets: [AudioEffectPreset])] =
+        AudioEffectCategory.allCases.filter { $0 != .custom }.map { category in
+            (category, AudioEffectPreset.builtInPresets.filter { $0.category == category })
+        }
+
+    /// The preset a checkmark belongs on while tuning is enabled; an
+    /// unknown saved id falls back to flat, as `controller.preset` does.
+    private var checkedPresetID: String? { model.snapshot.checkedPresetID }
+
+    var body: some View {
+        Menu {
+            Button {
+                controller.enabled = false
+            } label: {
+                presetLabel("关闭", checked: !model.snapshot.enabled)
+            }
+            Divider()
+            presetButton(id: AudioEffectPreset.flat.id, name: AudioEffectPreset.flat.name)
+            ForEach(Self.groupedPresets, id: \.category) { group in
+                Section {
+                    ForEach(group.presets) { preset in
+                        presetButton(id: preset.id, name: preset.name)
+                    }
+                } header: {
+                    Text(group.category.rawValue)
+                }
+            }
+            Divider()
+            presetButton(id: StudioTuningController.customID, name: "自定义")
+        } label: {
+            Label("音效预设", systemImage: "slider.horizontal.3")
+        }
+        .accessibilityIdentifier("studioPresetMenu")
+    }
+
+    private func presetButton(id: String, name: String) -> some View {
+        Button {
+            // Preset first, then enable, so the broadcast on enabling
+            // already carries the picked preset.
+            if controller.presetID != id { controller.presetID = id }
+            if !controller.enabled { controller.enabled = true }
+        } label: {
+            presetLabel(name, checked: checkedPresetID == id)
+        }
+    }
+
+    @ViewBuilder
+    private func presetLabel(_ name: String, checked: Bool) -> some View {
+        if checked {
+            Label(name, systemImage: "checkmark")
+        } else {
+            Text(name)
+        }
+    }
+}
+
+/// Deduplicated preset state for `StudioPresetMenu`: subscribes
+/// only to the two fields the submenu shows and publishes only
+/// when the visible snapshot changes.
+@MainActor
+private final class StudioPresetMenuModel: ObservableObject {
+    static let shared = StudioPresetMenuModel()
+
+    struct Snapshot: Equatable {
+        var enabled = false
+        /// The preset a checkmark belongs on while tuning is
+        /// enabled; an unknown saved id falls back to flat, as
+        /// `StudioTuningController.preset` does.
+        var checkedPresetID: String?
+    }
+
+    @Published private(set) var snapshot = Snapshot()
+    private var subscriptions: [AnyCancellable] = []
+
+    private init() {
+        snapshot = Self.makeSnapshot()
+        let controller = StudioTuningController.shared
+        // `@Published` sends before the value is stored, so hop a
+        // turn before re-reading the fields.
+        let refresh: () -> Void = { [weak self] in
+            DispatchQueue.main.async { self?.refresh() }
+        }
+        subscriptions = [
+            controller.$enabled.sink { _ in refresh() },
+            controller.$presetID.sink { _ in refresh() },
+        ]
+    }
+
+    private func refresh() {
+        let next = Self.makeSnapshot()
+        if next != snapshot { snapshot = next }
+    }
+
+    private static func makeSnapshot() -> Snapshot {
+        let controller = StudioTuningController.shared
+        var snapshot = Snapshot(enabled: controller.enabled)
+        if controller.enabled {
+            snapshot.checkedPresetID =
+                controller.presetID == StudioTuningController.customID
+                || controller.presetID == AudioEffectPreset.flat.id
+                || AudioEffectPreset.builtInPresets.contains { $0.id == controller.presetID }
+                ? controller.presetID
+                : AudioEffectPreset.flat.id
+        }
+        return snapshot
     }
 }
 
@@ -2608,6 +2902,7 @@ private struct PortraitSwipeableArtwork: View {
     let isPlaying: Bool
     let cardWidth: CGFloat
     let motionReady: Bool
+    var suppressStill: Bool = false
 
     var body: some View {
         if isArtworkPage {
@@ -2619,13 +2914,14 @@ private struct PortraitSwipeableArtwork: View {
                 shadowRadius: isPlaying ? 26 : 14,
                 shadowY: isPlaying ? 15 : 8,
                 motionCoverReady: motionReady,
+                stillSuppressed: suppressStill,
                 liveImage: image,
                 liveIdentityKey: identityKey
             ) { displayed in
                 NowPlayingPortraitArtwork(image: displayed, isArtworkPage: true,
                                           isPlaying: isPlaying)
             }
-            .animation(.easeInOut(duration: 0.35), value: motionReady)
+            .animation(.easeInOut(duration: 0.35), value: motionReady || suppressStill)
         } else {
             NowPlayingPortraitArtwork(image: image, isArtworkPage: false,
                                       isPlaying: isPlaying)
