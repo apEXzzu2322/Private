@@ -13,11 +13,22 @@ extension LibraryAccountEntry {
     @MainActor static var enabled: [LibraryAccountEntry] {
         let mode = AggregateMode.shared, account = AccountStore.shared
         return mode.providers.compactMap { provider in
+            // The saved account leads for every platform, base included:
+            // reading the base from the live profile instead changed the
+            // entry's nickname/avatar URL mid-cycle (the profile clears and
+            // reloads on a base switch), restarting the avatar spring and
+            // flashing the placeholder. The saved copy is kept in step with
+            // the profile, so the entry now only moves, never changes.
+            if let item = mode.account(of: provider)
+                ?? MusicAccountManager.shared.accounts.first(where: {
+                    $0.provider == provider && $0.userID == MusicAccountManager.shared.liveUserID(of: provider)
+                }) {
+                return LibraryAccountEntry(provider: provider, nickname: item.nickname, avatarURL: item.avatarURL)
+            }
             if provider == account.provider, let profile = account.profile {
                 return LibraryAccountEntry(provider: provider, nickname: profile.nickname, avatarURL: profile.avatarUrl)
             }
-            guard let item = mode.account(of: provider) else { return nil }
-            return LibraryAccountEntry(provider: provider, nickname: item.nickname, avatarURL: item.avatarURL)
+            return nil
         }
     }
 }

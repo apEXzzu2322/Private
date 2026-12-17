@@ -666,6 +666,11 @@ struct AggregateLibrarySections: View {
                 .frame(width: Theme.Layout.cardSize, alignment: .leading)
                 .padding(.horizontal, inset)
         }
+        // The aggregate shelf always leads and never moves in a reorder, so
+        // it stays out of the shelves' slide: animating its card (a
+        // `drawingGroup` bitmap) with the siblings left a white frame
+        // around the cover after an avatar swipe.
+        .animation(nil, value: mode.order)
         .accessibilityElement(children: .contain)
     }
 
@@ -678,7 +683,11 @@ struct AggregateLibrarySections: View {
             .padding(.horizontal, inset)
             if entries.isEmpty {
                 Group {
-                    if mode.loadingProviders.contains(provider) {
+                    // The base platform loads through `AccountStore`, not
+                    // `loadingProviders`: while a base switch is in flight
+                    // its shelf is loading, not empty.
+                    if mode.loadingProviders.contains(provider)
+                        || (provider == account.provider && MusicAccountManager.shared.isSwitching) {
                         ProgressView()
                     } else if let error {
                         HStack(spacing: Theme.Spacing.small) {

@@ -132,6 +132,16 @@ final class AccountStore: ObservableObject {
         profileBinding = nil
         profile = nil
         likedTrackIDs = []; userPlaylists = []; likedAlbums = []; likedArtists = []
+        // The new base platform's playlists were showing from the aggregate
+        // cache a moment ago; carry them over instead of blanking its shelf
+        // (「暂无歌单」) until bootstrap's network refresh lands. Only the
+        // same account's cache seeds: a sign-out has no live user and a
+        // different account's lists must never stand in.
+        if let live = MusicAccountManager.shared.liveUserID(of: value),
+           let cached = AggregateMode.shared.libraries[value], cached.userID == live {
+            userPlaylists = cached.playlists
+            likedTrackIDs = cached.likedIDs
+        }
         libraryRefresh.invalidate(); sublistsRefresh.invalidate()
         SidebarResources.resetAccount()
         await bootstrap()
@@ -408,7 +418,10 @@ final class AccountStore: ObservableObject {
         else if let oldID, let newID = value?.userId, oldID != newID { RunLog.info(.account, "\(provider.name) 切换为另一账号") }
         profile = value
         profileBinding = binding
-        if oldID != value?.userId {
+        // Only an account change or a sign-out clears the lists. The first
+        // profile after a base switch keeps the playlists seeded from the
+        // aggregate cache in `changeProvider`; the refresh replaces them.
+        if let oldID, oldID != value?.userId {
             libraryRefresh.invalidate(); sublistsRefresh.invalidate()
             SidebarResources.resetAccount()
             sublistsError = nil

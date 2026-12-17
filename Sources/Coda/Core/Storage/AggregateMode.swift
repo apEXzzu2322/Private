@@ -118,7 +118,16 @@ final class AggregateMode: ObservableObject {
     }
 
     func userID(of provider: MusicProvider) -> String? {
-        if provider == account.provider { return account.isLoggedIn ? account.displayUserID : nil }
+        if provider == account.provider {
+            if account.isLoggedIn { return account.displayUserID }
+            // A base switch clears the profile until bootstrap reloads it,
+            // but the session is already the new platform's: the platform is
+            // still signed in, so it must not drop out of `providers` (its
+            // shelf and avatar vanished, then flickered back) meanwhile.
+            guard account.hasAuthCookie else { return nil }
+            return manager.liveUserID(of: provider)
+                ?? manager.accounts.last(where: { $0.provider == provider })?.userID
+        }
         guard let live = manager.liveUserID(of: provider),
               manager.accounts.contains(where: { $0.provider == provider && $0.userID == live }) else { return nil }
         return live
