@@ -5,8 +5,10 @@ extension AggregateMode {
     /// A platform's 「我喜欢」 list, if it has loaded.
     func likedPlaylist(of provider: MusicProvider) -> PlaylistSummary? {
         let account = AccountStore.shared
-        if provider == account.provider { return account.likedSongsPlaylist }
-        let playlists = libraries[provider]?.playlists ?? []
+        if provider == account.provider, let liked = account.likedSongsPlaylist { return liked }
+        // Falls through to the same-account cache while a base switch
+        // reloads, so the aggregate card/count do not blank meanwhile.
+        let playlists = self.playlists(of: provider)
         if let flagged = playlists.first(where: \.isLikedSongsList) { return flagged }
         // Favorites fallback: some platforms' favorites list carries no
         // specialType flag away from the main platform. Mirror the main
@@ -191,8 +193,12 @@ struct LikedSongsView: View {
     }
 
     private func rememberAggregateCover(_ cover: String?) {
-        guard aggregatePlaylist, let cover, cover != aggregateStoredCover else { return }
-        aggregateStoredCover = cover
+        guard aggregatePlaylist, let cover else { return }
+        // Scoped to the current account set, so switching accounts never
+        // shows this cover on another set's aggregate card.
+        let stored = AggregateLikedPlaylist.storingCover(cover, scope: AggregateLikedPlaylist.coverScope)
+        guard stored != aggregateStoredCover else { return }
+        aggregateStoredCover = stored
     }
 
     /// 「随机封面」: a random track with a cover is pinned to the top of the

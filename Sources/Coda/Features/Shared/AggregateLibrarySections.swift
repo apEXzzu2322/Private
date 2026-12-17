@@ -56,6 +56,30 @@ enum AggregateLikedPlaylist {
 
     static var defaultName: String { String(localized: "我喜欢的音乐") }
 
+    /// The signed-in, enabled account set a stored cover belongs to,
+    /// order-independent (an avatar swipe must not invalidate it). A cover
+    /// remembered for any other set — a switched or disabled account — is
+    /// never shown, so the card cannot wear a previous account's artwork.
+    @MainActor static var coverScope: String {
+        let mode = AggregateMode.shared
+        return mode.providers
+            .map { "\($0.rawValue):\(mode.userID(of: $0) ?? "")" }
+            .sorted()
+            .joined(separator: "|")
+    }
+
+    /// `scope\turl`; a bare URL from an older build has no scope and is
+    /// treated as belonging to no account set.
+    static func storedCover(_ stored: String, scope: String) -> String? {
+        guard !scope.isEmpty, let tab = stored.firstIndex(of: "\t"),
+              stored[..<tab] == scope[...] else { return nil }
+        return strippedCover(String(stored[stored.index(after: tab)...]))
+    }
+
+    static func storingCover(_ cover: String, scope: String) -> String {
+        "\(scope)\t\(cover)"
+    }
+
     static func displayName(custom: String) -> String {
         let name = custom.trimmingCharacters(in: .whitespacesAndNewlines)
         return name.isEmpty ? defaultName : name
@@ -484,12 +508,28 @@ struct AggregateLibrarySections: View {
     /// track cover, as last computed by the detail page and kept locally;
     /// before that, the first platform liked list's own cover stands in.
     /// Either way the heart marker is stripped: no big white heart.
-    private var aggregateLiked: (coverURL: String?, trackCount: Int)? {
+    private var aggregateLiked: (coverURL: String?, trackCount: Int?)? {
         let lists = mode.providers.compactMap { mode.likedPlaylist(of: $0) }
         guard !lists.isEmpty else { return nil }
         let fallback = lists.lazy.compactMap { AggregateLikedPlaylist.strippedCover($0.coverURL) }.first
-        return (AggregateLikedPlaylist.strippedCover(aggregateStoredCover) ?? fallback,
-                lists.reduce(0) { $0 + $1.trackCount })
+        let cover = AggregateLikedPlaylist.storedCover(aggregateStoredCover,
+                                                       scope: AggregateLikedPlaylist.coverScope) ?? fallback
+        // The count is shown only once every platform has answered: a
+        // partial sum jumped upward as each library landed. Until then the
+        // badge reads 加载中 instead of a wrong number.
+        let complete = lists.count == mode.providers.count
+            || mode.providers.allSatisfy { librarySettled($0) }
+        return (cover, complete ? lists.reduce(0) { $0 + $1.trackCount } : nil)
+    }
+
+    /// Whether a platform's library has answered (loaded, failed, or
+    /// legitimately empty), as opposed to still being on its way.
+    private func librarySettled(_ provider: MusicProvider) -> Bool {
+        if provider == account.provider {
+            return !MusicAccountManager.shared.isSwitching
+                && (!account.userPlaylists.isEmpty || account.isBootstrapped)
+        }
+        return mode.libraries[provider] != nil && !mode.loadingProviders.contains(provider)
     }
 
     private var aggregateTitle: String {
@@ -502,11 +542,10 @@ struct AggregateLibrarySections: View {
     /// list, there is no placeholder.
     private var aggregatePlaceholder: Bool {
         guard aggregateLiked == nil, !mode.providers.isEmpty else { return false }
-        return mode.providers.contains { provider in
-            if provider == account.provider { return account.userPlaylists.isEmpty }
-            return mode.loadingProviders.contains(provider)
-                || (mode.libraries[provider]?.playlists.isEmpty ?? true)
-        }
+        // Only while a library is genuinely still loading. A platform that
+        // answered with no liked list (or failed) must not keep the card —
+        // and its +1 in the playlist count — in 加载中 forever.
+        return mode.providers.contains { !librarySettled($0) }
     }
 
     private func customName(for entry: LibraryPlaylistEntry, in customNames: [String: String]) -> String? {
@@ -627,7 +666,8 @@ struct AggregateLibrarySections: View {
     private var aggregateCard: some View {
         Button { openDestination(.aggregateLiked) } label: {
             CoverCardBody(coverURL: (aggregateLiked?.coverURL
-                                     ?? AggregateLikedPlaylist.strippedCover(aggregateStoredCover))?.resizedImageURL(384),
+                                     ?? AggregateLikedPlaylist.storedCover(
+                                        aggregateStoredCover, scope: AggregateLikedPlaylist.coverScope))?.resizedImageURL(384),
                           playlistID: nil,
                           title: aggregateTitle,
                           subtitle: nil,
@@ -635,7 +675,7 @@ struct AggregateLibrarySections: View {
                           cornerRadius: Theme.Radius.cover,
                           reservesTitleSpace: true,
                           badge: nil,
-                          badgeLabel: aggregateLiked.map { String(localized: "\($0.trackCount) 首") }
+                          badgeLabel: aggregateLiked?.trackCount.map { String(localized: "\($0) 首") }
                               ?? String(localized: "加载中"),
                           showsBadgeHeart: false)
         }
@@ -658,15 +698,22 @@ struct AggregateLibrarySections: View {
     /// platform in settings (and the library header's front avatar).
     private func platformShelves(_ entries: [LibraryPlaylistEntry], showAggregate: Bool) -> some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.section) {
+            // The aggregate group always leads and never moves in a reorder,
+            // so it lives outside the animated subtree altogether (an
+            // `.animation(nil)` inside was not enough: animating its card
+            // with the siblings left a white frame around the cover).
             if showAggregate { aggregateShelf }
-            ForEach(mode.providers) { provider in
-                platformShelf(provider, entries: entries.filter { $0.provider == provider })
+            VStack(alignment: .leading, spacing: Theme.Spacing.section) {
+                ForEach(mode.providers) { provider in
+                    platformShelf(provider, entries: entries.filter { $0.provider == provider })
+                }
             }
+            // Keyed to the order, not the providers: reordering (settings
+            // drag or an avatar swipe) slides the shelves into place, while
+            // signing in or enabling a platform does not animate a shelf in
+            // mid-load.
+            .animation(.spring(response: 0.42, dampingFraction: 0.86), value: mode.order)
         }
-        // Keyed to the order, not the providers: reordering (settings drag or
-        // an avatar swipe) slides the shelves into place, while signing in or
-        // enabling a platform does not animate a shelf in mid-load.
-        .animation(.spring(response: 0.42, dampingFraction: 0.86), value: mode.order)
     }
 
     /// The aggregate liked playlist as its own group, with the same card,
@@ -679,11 +726,6 @@ struct AggregateLibrarySections: View {
                 .frame(width: Theme.Layout.cardSize, alignment: .leading)
                 .padding(.horizontal, inset)
         }
-        // The aggregate shelf always leads and never moves in a reorder, so
-        // it stays out of the shelves' slide: animating its card (a
-        // `drawingGroup` bitmap) with the siblings left a white frame
-        // around the cover after an avatar swipe.
-        .animation(nil, value: mode.order)
         .accessibilityElement(children: .contain)
     }
 

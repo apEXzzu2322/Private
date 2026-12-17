@@ -11,7 +11,23 @@ struct AggregateHomeView: View {
     /// The featured （每日推荐大卡） row itself is never reordered or hidden.
     @AppStorage(HomeSectionLayout.orderKey) private var sectionOrder = ""
     @AppStorage(HomeSectionLayout.hiddenKey) private var hiddenSections = ""
+    @AppStorage(AggregateLikedPlaylist.coverKey) private var aggregateStoredCover = ""
     @State private var showsSectionEditor = false
+
+    /// The aggregate radio card for the featured row: the aggregate liked
+    /// playlist's cover (account-scoped, heart stripped), or nil before any
+    /// platform is signed in. It leads the row and is never part of the
+    /// theme sections' reorder/hide; the daily cards are unchanged.
+    private var radioCoverURL: URL?? {
+        guard !mode.providers.isEmpty else { return nil }
+        let fallback = mode.providers.lazy
+            .compactMap { mode.likedPlaylist(of: $0) }
+            .compactMap { AggregateLikedPlaylist.strippedCover($0.coverURL) }
+            .first
+        let cover = AggregateLikedPlaylist.storedCover(aggregateStoredCover,
+                                                       scope: AggregateLikedPlaylist.coverScope) ?? fallback
+        return cover?.resizedImageURL(512)
+    }
 
     private var providerKey: String {
         mode.browsingProviders.map { "\($0.rawValue):\(mode.userID(of: $0) ?? "")" }.joined(separator: "|")
@@ -37,6 +53,7 @@ struct AggregateHomeView: View {
                         emptyPage
                     } else {
                         AggregateFeaturedRow(slots: slots, resetKey: providerKey,
+                                             radioCover: radioCoverURL,
                                              background: Theme.LikedMusic.background(colorScheme))
                             .equatable()
                             .pageSection(kind: "home-featured", estimatedHeight: 380)
@@ -105,29 +122,39 @@ struct AggregateHomeView: View {
 /// 「专属精选推荐」: one row of tall cards across all platforms.
 private struct AggregateFeaturedRow: View, Equatable {
     static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.slots == rhs.slots && lhs.resetKey == rhs.resetKey && lhs.background == rhs.background
+        lhs.slots == rhs.slots && lhs.resetKey == rhs.resetKey
+            && lhs.radioCover == rhs.radioCover && lhs.background == rhs.background
     }
 
     private let slots: [AggregateFeatureSlot]
     private let resetKey: String
+    /// Outer nil: no radio card (nobody signed in). Inner nil: no cover yet.
+    private let radioCover: URL??
     private let background: Color
     private var phoneLayout = PhonePageLayout()
 
     /// Before the first platform's page exists, the row is all placeholders.
-    init(slots: [AggregateFeatureSlot], resetKey: String, background: Color) {
+    init(slots: [AggregateFeatureSlot], resetKey: String, radioCover: URL??, background: Color) {
         self.slots = slots.isEmpty ? (0..<5).map { .placeholder(id: "initial\($0)") } : slots
         self.resetKey = resetKey
+        self.radioCover = radioCover
         self.background = background
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.control) {
-            HorizontalPagingScrollView(itemCount: slots.count, resetKey: resetKey,
+            HorizontalPagingScrollView(itemCount: slots.count + (radioCover == nil ? 0 : 1),
+                                       resetKey: resetKey,
                                        pageSize: 10, horizontalInset: phoneLayout.contentInset,
                                        spacing: Theme.Spacing.control,
                                        paginatesLocally: false) { visibleCount in
                 LazyHStack(spacing: Theme.Spacing.control) {
-                    ForEach(slots.prefix(visibleCount)) { slot in
+                    // The aggregate radio leads the daily row; it is not a
+                    // theme section and never joins reorder/hide.
+                    if let radioCover {
+                        AggregateRadioCard(coverURL: radioCover)
+                    }
+                    ForEach(slots.prefix(max(0, visibleCount - (radioCover == nil ? 0 : 1)))) { slot in
                         if let feature = slot.feature {
                             AggregateFeatureCard(feature: feature)
                                 .equatable()
@@ -338,6 +365,11 @@ private struct AggregateSection: Identifiable, Equatable {
         }
     }
 
+    nonisolated static func isRecommendedPlaylistsTitle(_ title: String) -> Bool {
+        let normalized = title.components(separatedBy: .whitespacesAndNewlines).joined()
+        return normalized == "推荐歌单" || normalized == String(localized: "推荐歌单")
+    }
+
     @MainActor
     private static func modules(of home: AggregateProviderHome, featured: Set<Int>) -> [AggregateSection] {
         let discovery = home.discovery
@@ -353,9 +385,13 @@ private struct AggregateSection: Identifiable, Equatable {
         }
         for module in home.provider.homeModules {
             let content: Content?
-            // 「推荐歌单」no longer appears on the recommendation page.
+            // 「推荐歌单」no longer appears on the recommendation page. The
+            // plugin declares no stable slot for it, so the title is the
+            // only signal; match it normalized (spacing/localization) and
+            // only on a playlist shelf, never a song row of the same name.
             if case .discovery(let slot) = module,
-               home.provider.homeTitle(for: slot).trimmingCharacters(in: .whitespaces) == "推荐歌单" {
+               home.provider.homeFeedBlock(slot)?.layout == .playlists,
+               Self.isRecommendedPlaylistsTitle(home.provider.homeTitle(for: slot)) {
                 continue
             }
             switch module {
@@ -541,6 +577,10 @@ struct AggregateSectionHeader: View {
         }
         .frame(maxWidth: .infinity, minHeight: HomeLayout.songHeaderHeight, alignment: .leading)
         .padding(.horizontal, Theme.Layout.contentInset)
+        // The whole header row is the long-press target, not just the
+        // title's glyphs: without a shape, the mark and the empty stretch
+        // beside the title swallowed the layout context menu.
+        .contentShape(Rectangle())
         .aboveHorizontalScroller()
     }
 }
@@ -554,8 +594,9 @@ struct HomeSectionLayoutContext {
     let onEdit: () -> Void
 
     func hide() {
+        let encoded = HomeSectionLayout.encoded(key)
         var keys = HomeSectionLayout.keys(in: hidden.wrappedValue)
-        if !keys.contains(key) { keys.append(key) }
+        if !keys.contains(encoded) { keys.append(encoded) }
         hidden.wrappedValue = keys.joined(separator: ",")
     }
 }
@@ -570,9 +611,20 @@ private enum HomeSectionLayout {
         stored.split(separator: ",").map(String.init).filter { !$0.isEmpty }
     }
 
+    /// A layout key as stored. A plugin's slot name may itself contain a
+    /// comma, which used to split one key into fragments that matched
+    /// nothing; `%` and `,` are escaped. Keys without either (every key
+    /// stored so far) pass through unchanged.
+    static func encoded(_ key: String) -> String {
+        key.replacingOccurrences(of: "%", with: "%25")
+            .replacingOccurrences(of: ",", with: "%2C")
+    }
+
     /// Editable sections in the user's order (hidden ones included, for the
-    /// editor). Sections the stored order does not know yet — a newly enabled
-    /// platform, say — follow in their default order.
+    /// editor). Sections the stored order does not know yet — one that
+    /// finished loading after the user sorted, a newly enabled platform —
+    /// keep their default place relative to their neighbours instead of
+    /// being pressed to the end.
     static func editable(_ sections: [AggregateSection], order: String) -> [AggregateSection] {
         sorted(sections.filter(\.isEditable), order: order)
     }
@@ -583,28 +635,51 @@ private enum HomeSectionLayout {
     static func visible(_ sections: [AggregateSection], order: String, hidden: String) -> [AggregateSection] {
         let hiddenKeys = Set(keys(in: hidden))
         let failures = sections.filter { !$0.isEditable }
-        let shown = sections.filter { $0.isEditable && !hiddenKeys.contains($0.layoutKey) }
+        let shown = sections.filter { $0.isEditable && !hiddenKeys.contains(encoded($0.layoutKey)) }
         return failures + sorted(shown, order: order)
     }
 
     private static func sorted(_ sections: [AggregateSection], order: String) -> [AggregateSection] {
         let stored = keys(in: order)
         guard !stored.isEmpty else { return sections }
-        let rank = Dictionary(stored.enumerated().map { ($0.element, $0.offset) },
-                              uniquingKeysWith: { first, _ in first })
-        return sections.enumerated()
-            .sorted { lhs, rhs in
-                let l = rank[lhs.element.layoutKey] ?? Int.max
-                let r = rank[rhs.element.layoutKey] ?? Int.max
-                return l != r ? l < r : lhs.offset < rhs.offset
+        let known = Dictionary(stored.enumerated().map { ($0.element, Double($0.offset)) },
+                               uniquingKeysWith: { first, _ in first })
+        // Unknown sections interpolate between the stored ranks of their
+        // nearest known neighbours in default order; beyond either end
+        // they step just past that neighbour, in default order.
+        func rank(at index: Int) -> Double {
+            if let rank = known[encoded(sections[index].layoutKey)] { return rank }
+            var previous: (index: Int, rank: Double)?
+            for i in stride(from: index - 1, through: 0, by: -1) {
+                if let rank = known[encoded(sections[i].layoutKey)] { previous = (i, rank); break }
             }
+            var next: (index: Int, rank: Double)?
+            for i in (index + 1)..<sections.count {
+                if let rank = known[encoded(sections[i].layoutKey)] { next = (i, rank); break }
+            }
+            switch (previous, next) {
+            case let (.some(prev), .some(next)):
+                let span = Double(next.index - prev.index)
+                return prev.rank + (next.rank - prev.rank) * Double(index - prev.index) / span
+            case let (.some(prev), .none):
+                return prev.rank + Double(index - prev.index) * 0.1
+            case let (.none, .some(next)):
+                return next.rank - Double(next.index - index) * 0.1
+            case (.none, .none):
+                return Double(index)
+            }
+        }
+        return sections.enumerated()
+            .map { (element: $0.element, offset: $0.offset, rank: rank(at: $0.offset)) }
+            .sorted { $0.rank != $1.rank ? $0.rank < $1.rank : $0.offset < $1.offset }
             .map(\.element)
     }
 }
 
 /// Drag to reorder, eye to hide/show. Works on a snapshot taken when opened,
 /// so sections finishing loading underneath never reshuffle the list mid-edit;
-/// keys of sections not currently present are preserved in storage.
+/// sections not currently present are left out of the stored order, so a
+/// late arrival is seated by its default neighbours, not pressed last.
 private struct HomeSectionLayoutEditor: View {
     @Environment(\.dismiss) private var dismiss
     @State private var items: [AggregateSection]
@@ -655,7 +730,7 @@ private struct HomeSectionLayoutEditor: View {
     }
 
     private func row(_ section: AggregateSection) -> some View {
-        let isHidden = hiddenKeys.contains(section.layoutKey)
+        let isHidden = hiddenKeys.contains(HomeSectionLayout.encoded(section.layoutKey))
         return HStack(spacing: Theme.Spacing.control) {
             PlatformMark(provider: section.home.provider, size: 24)
             VStack(alignment: .leading, spacing: 2) {
@@ -684,17 +759,19 @@ private struct HomeSectionLayoutEditor: View {
 
     private func move(fromOffsets: IndexSet, toOffset: Int) {
         items.move(fromOffsets: fromOffsets, toOffset: toOffset)
-        let present = items.map(\.layoutKey)
-        let absent = HomeSectionLayout.keys(in: order).filter { !present.contains($0) }
-        order = (present + absent).joined(separator: ",")
+        // Only present sections are stored. Appending absent keys after
+        // them pressed every late-arriving section to the end when it
+        // returned; left out, `sorted` seats it by its default neighbours.
+        order = items.map { HomeSectionLayout.encoded($0.layoutKey) }.joined(separator: ",")
     }
 
     private func toggleHidden(_ key: String) {
+        let encoded = HomeSectionLayout.encoded(key)
         var keys = HomeSectionLayout.keys(in: hidden)
-        if let index = keys.firstIndex(of: key) {
+        if let index = keys.firstIndex(of: encoded) {
             keys.remove(at: index)
         } else {
-            keys.append(key)
+            keys.append(encoded)
         }
         hidden = keys.joined(separator: ",")
     }

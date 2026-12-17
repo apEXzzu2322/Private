@@ -12,6 +12,8 @@ struct FeaturedCard: View {
     let detail: String
     /// The hover play button takes the mark's corner.
     var hidesMark = false
+    /// Replaces the platform mark (the aggregate radio has no one platform).
+    var markIcon: String? = nil
 
     var body: some View {
         ZStack(alignment: .bottomLeading) {
@@ -62,8 +64,13 @@ struct FeaturedCard: View {
 
     private var mark: some View {
         HStack(spacing: 6) {
-            PlatformMark(provider: provider, size: 20)
-            Text(provider.shortName).font(.system(size: 14, weight: .bold, design: .rounded))
+            if let markIcon {
+                Image(systemName: markIcon)
+                    .font(.system(size: 17, weight: .bold))
+            } else {
+                PlatformMark(provider: provider, size: 20)
+                Text(provider.shortName).font(.system(size: 14, weight: .bold, design: .rounded))
+            }
         }
         .shadow(color: .black.opacity(0.45), radius: 4)
         .padding(.top, 17)

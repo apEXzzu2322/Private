@@ -219,7 +219,12 @@ final class AggregateMode: ObservableObject {
     func refresh(force: Bool = false) async {
         manager.restoreInactiveSessions()
         let active = providers.filter { $0 != account.provider }
-        for provider in libraries.keys where !active.contains(provider) { libraries[provider] = nil }
+        // The base platform's cached library is kept, not dropped: when the
+        // order rotates away and back, `changeProvider` seeds from it, so
+        // its shelf (汽水 especially, whose list is slow to refetch) shows
+        // its covers at once instead of reloading from blank. Only a
+        // platform that left the signed-in, enabled set loses its cache.
+        for provider in libraries.keys where !providers.contains(provider) { libraries[provider] = nil }
         await withTaskGroup(of: Void.self) { group in
             for provider in active { group.addTask { await self.load(provider, force: force) } }
         }
@@ -277,9 +282,26 @@ final class AggregateMode: ObservableObject {
         isEnabled(provider) && gate.accepts(ticket) && libraries[provider]?.userID == userID
     }
 
+    /// Mirrors the base platform's freshly loaded library into the cache, so
+    /// rotating the order away and back seeds from it (see `refresh`).
+    func rememberBaseLibrary() {
+        guard let userID = userID(of: account.provider), !account.userPlaylists.isEmpty else { return }
+        var library = libraries[account.provider]?.userID == userID
+            ? libraries[account.provider]! : Library(userID: userID)
+        library.playlists = account.userPlaylists
+        if !account.likedTrackIDs.isEmpty { library.likedIDs = account.likedTrackIDs }
+        libraries[account.provider] = library
+    }
+
     /// A platform's whole library: 「我喜欢」 first, then created, then saved playlists.
     func playlists(of provider: MusicProvider) -> [PlaylistSummary] {
-        let all = provider == account.provider ? account.userPlaylists : libraries[provider]?.playlists ?? []
+        // While a base switch reloads, the same account's cached library
+        // stands in so covers never blank; a different account's cache
+        // (userID mismatch) never does.
+        let cached = libraries[provider].flatMap { $0.userID == userID(of: provider) ? $0.playlists : nil } ?? []
+        let all = provider == account.provider
+            ? (account.userPlaylists.isEmpty ? cached : account.userPlaylists)
+            : libraries[provider]?.playlists ?? []
         let liked = provider == account.provider ? account.likedSongsPlaylist?.id : all.first(where: \.isLikedSongsList)?.id
         return all.filter { $0.id == liked }
             + all.filter { $0.id != liked && isCreated($0, on: provider) }
@@ -310,7 +332,10 @@ final class AggregateMode: ObservableObject {
     func isLiked(_ trackID: Int) -> Bool { libraries.values.contains { $0.likedIDs.contains(trackID) } }
 
     func likedIDs(of provider: MusicProvider) -> Set<Int> {
-        provider == account.provider ? account.likedTrackIDs : libraries[provider]?.likedIDs ?? []
+        guard provider == account.provider else { return libraries[provider]?.likedIDs ?? [] }
+        if !account.likedTrackIDs.isEmpty { return account.likedTrackIDs }
+        let cached = libraries[provider]
+        return cached?.userID == userID(of: provider) ? cached?.likedIDs ?? [] : []
     }
 
     func toggleLike(trackID: Int, on provider: MusicProvider) async {

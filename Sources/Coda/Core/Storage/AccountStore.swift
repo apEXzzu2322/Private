@@ -126,22 +126,24 @@ final class AccountStore: ObservableObject {
         cancelPlaylistSync()
         sessionMaintenance?.cancel()
         sessionMaintenance = nil
+        // The new base platform's playlists were showing from the aggregate
+        // cache a moment ago; carry them over instead of blanking its shelf
+        // (「暂无歌单」) until bootstrap's network refresh lands. Only the
+        // same account's cache seeds: a sign-out has no live user and a
+        // different account's lists must never stand in. The seed is
+        // resolved before anything is cleared and assigned in one step, so
+        // no intermediate empty state ever renders (covers included).
+        let seed = MusicAccountManager.shared.liveUserID(of: value).flatMap { live in
+            AggregateMode.shared.libraries[value].flatMap { $0.userID == live ? $0 : nil }
+        }
         provider = value
         sessionRevision = UUID()
         pendingPlatformLikes = [:]
         profileBinding = nil
         profile = nil
-        likedTrackIDs = []; userPlaylists = []; likedAlbums = []; likedArtists = []
-        // The new base platform's playlists were showing from the aggregate
-        // cache a moment ago; carry them over instead of blanking its shelf
-        // (「暂无歌单」) until bootstrap's network refresh lands. Only the
-        // same account's cache seeds: a sign-out has no live user and a
-        // different account's lists must never stand in.
-        if let live = MusicAccountManager.shared.liveUserID(of: value),
-           let cached = AggregateMode.shared.libraries[value], cached.userID == live {
-            userPlaylists = cached.playlists
-            likedTrackIDs = cached.likedIDs
-        }
+        likedTrackIDs = seed?.likedIDs ?? []
+        userPlaylists = seed?.playlists ?? []
+        likedAlbums = []; likedArtists = []
         libraryRefresh.invalidate(); sublistsRefresh.invalidate()
         SidebarResources.resetAccount()
         await bootstrap()
@@ -210,7 +212,10 @@ final class AccountStore: ObservableObject {
         let fetchedPlaylists = try? playlists.get()
         let liked = await Self.attempt { try await MusicLibrary.likedTrackIDs(uid: uid, among: fetchedPlaylists ?? userPlaylists) }
         guard libraryRefresh.accepts(ticket), binding == currentAuthenticationFingerprint, profile?.userId == uid else { return }
-        if let fetchedPlaylists { userPlaylists = fetchedPlaylists.map(PlatformCatalogStore.shared.applyingLikedCover) }
+        if let fetchedPlaylists {
+            userPlaylists = fetchedPlaylists.map(PlatformCatalogStore.shared.applyingLikedCover)
+            AggregateMode.shared.rememberBaseLibrary()
+        }
         let fetchedLiked = try? liked.get()
         let likesSettled = mutation == mutationRevision && pendingLikes == 0 && pendingPlatformLikes.isEmpty
         if let fetchedLiked, likesSettled {

@@ -91,19 +91,31 @@ struct LibraryAccountHeader: View {
         guard cycle.count > 1 else { return }
         let rotated = next ? Array(cycle.dropFirst()) + [cycle[0]]
                            : [cycle[cycle.count - 1]] + Array(cycle.dropLast())
-        let rest = mode.order.filter { !cycle.contains($0) }
-        withAnimation(Self.cycleSpring) { mode.setOrder(rotated + rest) }
+        // Rotate only the signed-in, enabled platforms within the slots they
+        // already occupy: guest, disabled and signed-out platforms keep their
+        // exact places instead of being permanently demoted behind the cycle.
+        var queue = rotated[...]
+        let order = mode.order.map { cycle.contains($0) ? queue.removeFirst() : $0 }
+        withAnimation(Self.cycleSpring) { mode.setOrder(order) }
         Task { await adoptBaseUntilSettled() }
     }
 
-    /// `adoptBase` stands down while another switch is in flight, so a burst
-    /// of swipes can leave the default context behind the order; retry a few
-    /// times until it catches up (or plainly cannot).
+    /// `adoptBase` stands down while another switch is in flight, and a base
+    /// switch lasts as long as its bootstrap (network included), so a burst
+    /// of swipes used to strand the default context on an intermediate
+    /// platform once a short retry budget ran out. Wait out any switch in
+    /// flight, then adopt whatever the order's front is by then; give up
+    /// only when no switch is running and adoption plainly cannot move.
     private func adoptBaseUntilSettled() async {
-        for attempt in 0..<4 {
-            if attempt > 0 { try? await Task.sleep(nanoseconds: 350_000_000) }
-            _ = await AggregateMode.shared.adoptBase()
+        for _ in 0..<120 {
             if AggregateMode.shared.providers.first == AccountStore.shared.provider { return }
+            if MusicAccountManager.shared.isSwitching {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                continue
+            }
+            let adopted = await AggregateMode.shared.adoptBase()
+            if AggregateMode.shared.providers.first == AccountStore.shared.provider { return }
+            if !adopted && !MusicAccountManager.shared.isSwitching { return }
         }
     }
 
@@ -364,7 +376,10 @@ extension View {
     /// the glass does not take taps, so the shape does (see AGENTS.md).
     func libraryGlass(in shape: some Shape, interactive: Bool = false) -> some View {
         #if os(macOS)
-        compatGlass(in: shape)
+        // The three shortcut buttons rely on the glass's own press response
+        // (plain style, as on iOS); dropping `interactive` here left macOS
+        // with no press feedback at all.
+        compatGlass(interactive: interactive, in: shape)
             .contentShape(Rectangle())
         #else
         compatGlass(interactive: interactive, in: shape)
@@ -399,14 +414,21 @@ private struct LibraryAvatarStack: View {
                     .frame(width: side, height: side)
                     .clipShape(Circle())
             }
-            ForEach(Array(entries.prefix(behind + 1).enumerated()), id: \.element.id) { depth, entry in
+            // Every avatar stays mounted, keyed by platform: rendering only
+            // the visible prefix inserted/removed the tail avatar on each
+            // cycle, which flickered at the back of the stack. Avatars past
+            // the visible depth sit at the tail slot, fully transparent,
+            // and slide/fade through it as the order rotates.
+            ForEach(Array(entries.enumerated()), id: \.element.id) { depth, entry in
+                let shown = min(depth, behind)
                 avatar(entry)
                     .frame(width: side, height: side)
                     .clipShape(Circle())
-                    .overlay(Circle().strokeBorder(.background, lineWidth: depth == 0 ? 0 : 2))
-                    .scaleEffect(fansOut ? 1 : 1 - CGFloat(depth) * 0.12, anchor: .trailing)
-                    .offset(x: CGFloat(depth) * step)
-                    .opacity(fansOut || depth == 0 ? 1 : 0.75 - Double(depth) * 0.15)
+                    .overlay(Circle().strokeBorder(.background, lineWidth: shown == 0 ? 0 : 2))
+                    .scaleEffect(fansOut ? 1 : 1 - CGFloat(shown) * 0.12, anchor: .trailing)
+                    .offset(x: CGFloat(shown) * step)
+                    .opacity(fansOut || depth == 0 ? 1
+                             : depth > behind ? 0 : 0.75 - Double(depth) * 0.15)
                     .zIndex(Double(entries.count - depth))
             }
         }
@@ -432,13 +454,20 @@ private struct LibraryAvatarStack: View {
         DragGesture(minimumDistance: 14)
             .onChanged { value in
                 let dx = value.translation.width, dy = value.translation.height
-                dragOffset = abs(dx) >= abs(dy) ? min(max(dx * 0.35, -34), 34) : 0
+                // Clearly horizontal only: a diagonal scroll must not lean
+                // the stack, let alone cycle it.
+                dragOffset = abs(dx) >= abs(dy) * 1.4 ? min(max(dx * 0.35, -34), 34) : 0
             }
             .onEnded { value in
                 let dx = value.translation.width, dy = value.translation.height
                 let flick = value.predictedEndTranslation.width
-                let commit = abs(dx) >= abs(dy)
-                    && (abs(dx) >= 40 || (abs(dx) >= 18 && abs(flick) >= 110))
+                // The flick must agree with the drag: a reverse flick is
+                // the user throwing the swipe back to cancel it, and a
+                // diagonal flick must not cycle against its direction.
+                let flickAgrees = flick * dx > 0
+                let flickCancels = flick * dx < 0 && abs(flick) >= 110
+                let commit = abs(dx) >= abs(dy) * 1.4 && !flickCancels
+                    && (abs(dx) >= 44 || (abs(dx) >= 18 && flickAgrees && abs(flick) >= 110))
                 withAnimation(reduceMotion ? nil : LibraryAccountHeader.cycleSpring) { dragOffset = 0 }
                 if commit { onCycle(dx < 0) }
             }
