@@ -122,6 +122,7 @@ final class MotionCoverStore {
             return url
         }
         if isCurrent(entries[cacheKey]) || isCurrent(entries[unmatchedKey]) { return nil }
+        pruneFailures()
         if let failed = failures[unmatchedKey], now().timeIntervalSince(failed) < Self.failureLifetime { return nil }
 
         // Not tied to the caller: navigating away quickly must not throw away a
@@ -133,10 +134,28 @@ final class MotionCoverStore {
         defer { if inflight[unmatchedKey] == task { inflight[unmatchedKey] = nil } }
         do {
             return try await task.value
+        } catch is CancellationError {
+            // Cancelled by a cache clear, not a lookup failure: it
+            // must not poison the failure cache for the next attempt.
+            return nil
         } catch {
             failures[unmatchedKey] = now()
+            pruneFailures()
             RunLog.warning(.playback, "动态封面查找失败：\(RunLog.describe(error))")
             return nil
+        }
+    }
+
+    /// Failure notes expire after `failureLifetime`; without pruning
+    /// the dictionary grows by one entry per failed album forever.
+    private func pruneFailures() {
+        let cutoff = now().addingTimeInterval(-Self.failureLifetime)
+        failures = failures.filter { $0.value > cutoff }
+        // A burst of failures inside one lifetime window is bounded
+        // too, oldest first.
+        while failures.count > 200,
+              let oldest = failures.min(by: { $0.value < $1.value })?.key {
+            failures.removeValue(forKey: oldest)
         }
     }
 
@@ -150,13 +169,35 @@ final class MotionCoverStore {
             let name = "\(mediaID).mp4"
             let url = directory.appendingPathComponent(name)
             if !FileManager.default.fileExists(atPath: url.path) {
-                try await fetcher.download(playlist, to: url)
+                // Download beside the final name, never onto it: if
+                // the cache is cleared mid-download and a fresh
+                // lookup recreates the same file, this stale load
+                // must only ever remove its own staging file, not
+                // the new lookup's video. The `.partial` suffix also
+                // keeps `trim` (mp4 only) away from it.
+                let staging = directory
+                    .appendingPathComponent("staging-\(UUID().uuidString)")
+                    .appendingPathExtension("partial")
+                do {
+                    try await fetcher.download(playlist, to: staging)
+                } catch {
+                    try? FileManager.default.removeItem(at: staging)
+                    throw error
+                }
+                guard generation == started else {
+                    try? FileManager.default.removeItem(at: staging)
+                    return nil
+                }
+                if FileManager.default.fileExists(atPath: url.path) {
+                    // A concurrent lookup for the same video won.
+                    try? FileManager.default.removeItem(at: staging)
+                } else {
+                    try FileManager.default.moveItem(at: staging, to: url)
+                }
             }
-            // Cleared meanwhile: leave nothing behind.
-            guard generation == started else {
-                try? FileManager.default.removeItem(at: url)
-                return nil
-            }
+            // Cleared meanwhile: leave nothing behind. (The file at
+            // `url` may belong to a post-clear lookup, so it stays.)
+            guard generation == started else { return nil }
             entries[cacheKey] = Entry(file: name, matched: true, checkedAt: now())
             trim(keeping: name)
             save()
@@ -183,7 +224,10 @@ final class MotionCoverStore {
         entries = [:]
         failures = [:]
         // A lookup started before the clear must not be joined by the
-        // next resolve; its generation guard already drops its result.
+        // next resolve; cancelling it also stops its network work
+        // instead of letting it download into the cleared folder.
+        // Its generation guard drops any result that still lands.
+        for task in inflight.values { task.cancel() }
         inflight = [:]
         try? FileManager.default.removeItem(at: directory)
     }

@@ -83,7 +83,12 @@ final class MotionCoverModel: ObservableObject {
     }
 
     func markReady(_ cover: MotionCover) {
-        if self.cover == cover { isReady = true }
+        // Guard the repeat: `@Published` sends even for an unchanged
+        // value, and the video view re-reports readiness on every
+        // SwiftUI update — unguarded, each report triggered the
+        // next update and the page republished in a loop.
+        guard self.cover == cover, !isReady else { return }
+        isReady = true
     }
 
     private func show(_ cover: MotionCover?) {
@@ -136,6 +141,7 @@ struct LoopingVideo: UIViewRepresentable {
 
     func updateUIView(_ view: LoopingVideoView, context: Context) {
         view.onReady = onReady
+        view.setURL(url)
         view.playing = playing
         // `playing` only fires on change; a view mounted paused
         // (behind the lyrics) still has to preroll its first frame,
@@ -162,8 +168,13 @@ final class LoopingVideoView: UIView {
     private var readiness: NSKeyValueObservation?
     private var activation: NSObjectProtocol?
     private var stopped = false
+    private var currentURL: URL
+    /// Readiness is reported once per video: re-reporting on every
+    /// SwiftUI update fed a republish loop in the model.
+    private var reportedReady = false
 
     init(url: URL) {
+        currentURL = url
         super.init(frame: .zero)
         player.isMuted = true
         player.allowsExternalPlayback = false
@@ -177,7 +188,7 @@ final class LoopingVideoView: UIView {
             guard layer.isReadyForDisplay else { return }
             DispatchQueue.main.async {
                 guard let self, !self.stopped else { return }
-                self.onReady()
+                self.reportReadyOnce()
                 // Preroll only: hold the first frame while paused.
                 if !self.playing { self.player.pause() }
             }
@@ -208,11 +219,31 @@ final class LoopingVideoView: UIView {
         }
     }
 
+    /// SwiftUI may reuse this view for a different cover; the player
+    /// must follow the URL instead of looping the previous video.
+    func setURL(_ url: URL) {
+        guard url != currentURL, !stopped else { return }
+        currentURL = url
+        reportedReady = false
+        looper?.disableLooping()
+        player.pause()
+        player.removeAllItems()
+        looper = AVPlayerLooper(player: player, templateItem: AVPlayerItem(url: url))
+        refreshPlayback()
+    }
+
+    private func reportReadyOnce() {
+        guard !reportedReady else { return }
+        reportedReady = true
+        onReady()
+    }
+
     func reportReadyIfNeeded() {
-        guard !stopped, (layer as? AVPlayerLayer)?.isReadyForDisplay == true else { return }
+        guard !stopped, !reportedReady,
+              (layer as? AVPlayerLayer)?.isReadyForDisplay == true else { return }
         DispatchQueue.main.async { [weak self] in
             guard let self, !self.stopped else { return }
-            self.onReady()
+            self.reportReadyOnce()
         }
     }
 

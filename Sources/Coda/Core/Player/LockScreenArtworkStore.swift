@@ -25,33 +25,113 @@ actor LockScreenArtworkStore {
         category: "LockScreenArtwork"
     )
 
+    private static let maximumPreviewBytes = 30 * 1_024 * 1_024
+
     private let encoder = LockScreenArtworkVideoEncoder()
     private var activeRequest: UUID?
     private var activeFileURL: URL?
+    /// Partial files an encode is writing right now. Clearing the image
+    /// cache must not delete one from under the writer — the encode
+    /// then fails and the song gets no fullscreen artwork at all.
+    private var activePartialURLs: Set<URL> = []
     /// The video file currently published on the Lock Screen. Trimming and
     /// clearing must never remove it while it is showing; the file the
     /// next song pre-warms is not this one (see `activeFileURL`).
     private var onScreenFileURL: URL?
+    /// Newest artwork generation that set or cleared `onScreenFileURL`.
+    /// Publish/remove notes arrive as unstructured tasks whose actor
+    /// order is not guaranteed, so a stale note from an older song
+    /// must not unprotect (or re-protect) the current song's file.
+    private var protectionGeneration = -1
     private var hasRemovedIncompleteFiles = false
     /// Recently computed 3:4 previews, keyed by artwork identifier.
     /// The preview handler and the video encode both need the same
     /// crop; without this each switch ran the Vision framing +
     /// 1440×1920 render twice, serially, before the fullscreen
-    /// artwork could appear.
+    /// artwork could appear. The same crop is also kept on disk
+    /// (`<identifier>.preview`) so a repeat album — this launch or a
+    /// later one — never pays the Vision framing again.
     private var previewCache: [String: Data] = [:]
     private var previewCacheOrder: [String] = []
 
-    func previewData(from data: Data) async throws -> Data {
+    /// A previously computed preview, memory first then disk, without
+    /// ever running the framing. Callers check this before deciding
+    /// the crop is worth computing at all.
+    func cachedPreviewData(from data: Data) -> Data? {
         let key = Self.identifier(data: data)
-        if let cached = previewCache[key] { return cached }
+        if let cached = previewCache[key] {
+            previewCacheOrder.removeAll { $0 == key }
+            previewCacheOrder.append(key)
+            return cached
+        }
+        let url = previewFileURL(key: key)
+        guard let preview = try? Data(contentsOf: url),
+              Self.isPNG(preview) else {
+            // A torn or foreign file must not poison the slot: the
+            // caller would publish it as the preview image.
+            removeIfPresent(url)
+            return nil
+        }
+        try? touch(url)
+        rememberPreview(preview, key: key)
+        return preview
+    }
+
+    func previewData(from data: Data) async throws -> Data {
+        if let cached = cachedPreviewData(from: data) { return cached }
         let preview = try await encoder.previewData(from: data)
+        let key = Self.identifier(data: data)
+        rememberPreview(preview, key: key)
+        storePreviewOnDisk(preview, key: key)
+        return preview
+    }
+
+    private func rememberPreview(_ preview: Data, key: String) {
         previewCache[key] = preview
         previewCacheOrder.removeAll { $0 == key }
         previewCacheOrder.append(key)
         while previewCacheOrder.count > 3 {
             previewCache.removeValue(forKey: previewCacheOrder.removeFirst())
         }
-        return preview
+    }
+
+    private func previewFileURL(key: String) -> URL {
+        CodaPaths.lockScreenArtworks
+            .appendingPathComponent(key)
+            .appendingPathExtension("preview")
+    }
+
+    private static func isPNG(_ data: Data) -> Bool {
+        data.count > 8 && data.prefix(8).elementsEqual(
+            [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+    }
+
+    /// Best-effort: a preview that cannot be stored is recomputed
+    /// next time, exactly as before the disk tier existed.
+    private func storePreviewOnDisk(_ preview: Data, key: String) {
+        let directory = CodaPaths.lockScreenArtworks
+        guard (try? FileManager.default.createDirectory(
+            at: directory, withIntermediateDirectories: true)) != nil,
+              (try? preview.write(
+                  to: previewFileURL(key: key), options: .atomic)) != nil
+        else { return }
+        trimPreviews(directory: directory)
+    }
+
+    private func trimPreviews(directory: URL) {
+        let keys: [URLResourceKey] = [.fileSizeKey, .contentModificationDateKey]
+        let files = ((try? FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: keys)) ?? [])
+            .filter { $0.pathExtension == "preview" }
+        let entries = files.map { url in
+            let values = try? url.resourceValues(forKeys: Set(keys))
+            return (url: url, size: values?.fileSize ?? 0,
+                    date: values?.contentModificationDate ?? .distantPast)
+        }.sorted { $0.date < $1.date }
+        var total = entries.reduce(0) { $0 + $1.size }
+        for entry in entries where total > Self.maximumPreviewBytes {
+            if removeIfPresent(entry.url) { total -= entry.size }
+        }
     }
 
     nonisolated static func identifier(data: Data) -> String {
@@ -76,6 +156,7 @@ actor LockScreenArtworkStore {
     func prepare(
         data: Data,
         requestID: UUID,
+        generation: Int = -1,
         onScreen: Bool = false
     ) async throws -> URL {
         try Task.checkCancellation()
@@ -93,27 +174,38 @@ actor LockScreenArtworkStore {
             )
             for url in leftovers where ["partial", "download"].contains(url.pathExtension)
                 || url.lastPathComponent.hasSuffix(".download.mp4") {
+                // Never a partial another prepare is writing now.
+                guard !activePartialURLs.contains(url) else { continue }
                 removeIfPresent(url)
             }
         }
-        let preview = try await previewData(from: data)
-        try Task.checkCancellation()
         let key = Self.identifier(data: data)
         let output = directory.appendingPathComponent(key).appendingPathExtension("mp4")
         guard activeRequest == requestID else { throw CancellationError() }
         activeFileURL = output
-        if onScreen {
+        if onScreen, generation >= protectionGeneration {
+            // A stale request finishing after a newer song took the
+            // screen must not move the protection back to its file.
+            protectionGeneration = generation
             onScreenFileURL = output
         }
+        // The finished video first: a cached file needs no preview
+        // crop at all, and computing one anyway (Vision framing +
+        // 1440×1920 render) was pure battery cost on every repeat.
         if FileManager.default.fileExists(atPath: output.path) {
             try touch(output)
             try trim(directory: directory)
             return output
         }
+        let preview = try await previewData(from: data)
+        try Task.checkCancellation()
+        guard activeRequest == requestID else { throw CancellationError() }
 
         let partial = directory.appendingPathComponent(UUID().uuidString)
             .appendingPathExtension("partial")
+        activePartialURLs.insert(partial)
         defer {
+            activePartialURLs.remove(partial)
             removeIfPresent(partial)
         }
         try await encoder.encode(previewData: preview, to: partial)
@@ -145,7 +237,9 @@ actor LockScreenArtworkStore {
     /// only by `activeFileURL`, which the next song's pre-warm
     /// overwrites — and its trim could then evict the video that is
     /// showing, forcing a re-encode.
-    func noteArtworkPublished(data: Data) {
+    func noteArtworkPublished(data: Data, generation: Int) {
+        guard generation >= protectionGeneration else { return }
+        protectionGeneration = generation
         onScreenFileURL = CodaPaths.lockScreenArtworks
             .appendingPathComponent(Self.identifier(data: data))
             .appendingPathExtension("mp4")
@@ -153,8 +247,12 @@ actor LockScreenArtworkStore {
 
     /// The published fullscreen artwork was removed (track with no cover,
     /// feature turned off, playback cleared): the file that was showing is
-    /// no longer protected from trimming or clearing.
-    func noteArtworkRemoved() {
+    /// no longer protected from trimming or clearing. A removal noted
+    /// for an older generation than the one now protected is stale —
+    /// the notes are unstructured tasks and can land out of order.
+    func noteArtworkRemoved(generation: Int) {
+        guard generation >= protectionGeneration else { return }
+        protectionGeneration = generation
         onScreenFileURL = nil
     }
 
@@ -171,12 +269,21 @@ actor LockScreenArtworkStore {
         var deleted: Int64 = 0
         for url in files where url.pathExtension == "mp4"
             || url.pathExtension == "partial"
+            || url.pathExtension == "preview"
             || url.lastPathComponent.hasSuffix(".download.mp4") {
-            guard url != onScreenFileURL, url != activeFileURL else { continue }
+            // The on-screen video, the file being prepared and any
+            // partial an encode is writing survive the clear; the
+            // encode finishes and its result is cached as usual.
+            guard url != onScreenFileURL, url != activeFileURL,
+                  !activePartialURLs.contains(url) else { continue }
             let values = try? url.resourceValues(forKeys: [.totalFileAllocatedSizeKey, .fileAllocatedSizeKey, .fileSizeKey])
             let size = Int64(max(0, values?.totalFileAllocatedSize ?? values?.fileAllocatedSize ?? values?.fileSize ?? 0))
             if removeIfPresent(url) { deleted += size }
         }
+        // The in-memory tier goes too, including previews whose
+        // disk write never landed.
+        previewCache = [:]
+        previewCacheOrder = []
         return deleted
     }
 

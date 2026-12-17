@@ -17,23 +17,33 @@ import OSLog
 final class LockScreenArtworkRequest {
     let id: UUID
     private let data: Data
+    /// Artwork generation this request belongs to, so the store can
+    /// tell its on-screen protection apart from a newer song's.
+    private let generation: Int
     private var task: Task<URL?, Never>?
     private var isCancelled = false
+    /// A failed encode is final for this song: the system may ask
+    /// for the video again on every Lock Screen wake, and retrying
+    /// a 1440×1920 encode each time is pure battery cost. The next
+    /// song (or the same cover on a later play) gets a fresh request.
+    private var hasFailed = false
     private static let logger = Logger(
         subsystem: "Coda",
         category: "LockScreenArtwork"
     )
 
-    init(id: UUID, data: Data) {
+    init(id: UUID, data: Data, generation: Int) {
         self.id = id
         self.data = data
+        self.generation = generation
     }
 
     @available(iOS 26.0, *)
     func fileURL() async -> URL? {
-        guard !isCancelled else { return nil }
+        guard !isCancelled, !hasFailed else { return nil }
         if task == nil {
             let requestID = id
+            let generation = generation
             task = Task { [data] in
                 do {
                     let url = try await withThrowingTaskGroup(of: URL.self) { group in
@@ -41,6 +51,7 @@ final class LockScreenArtworkRequest {
                             try await LockScreenArtworkStore.shared.prepare(
                                 data: data,
                                 requestID: requestID,
+                                generation: generation,
                                 onScreen: true
                             )
                         }
@@ -65,6 +76,10 @@ final class LockScreenArtworkRequest {
             }
         }
         let url = await task?.value
+        if url == nil, !isCancelled {
+            hasFailed = true
+            task = nil
+        }
         return isCancelled ? nil : url
     }
 

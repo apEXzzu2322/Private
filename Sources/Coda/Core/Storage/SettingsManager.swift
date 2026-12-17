@@ -520,6 +520,7 @@ final class SettingsManager: ObservableObject {
     /// default; an explicit choice is kept.
     @Published var motionCoverEnabled: Bool {
         didSet {
+            guard oldValue != motionCoverEnabled else { return }
             RunLog.setting("动态封面", oldValue, motionCoverEnabled)
             UserDefaults.standard.set(motionCoverEnabled, forKey: Keys.motionCover)
             if #available(iOS 26.0, *) { NowPlayingManager.shared.applyLockScreenArtworkPreference() }
@@ -532,6 +533,7 @@ final class SettingsManager: ObservableObject {
     /// default; below iOS 26 the square cover shows as before.
     @Published var lockScreenFullScreenArtworkEnabled: Bool {
         didSet {
+            guard oldValue != lockScreenFullScreenArtworkEnabled else { return }
             RunLog.setting("锁屏全屏封面", oldValue, lockScreenFullScreenArtworkEnabled)
             UserDefaults.standard.set(lockScreenFullScreenArtworkEnabled, forKey: Keys.lockScreenFullScreenArtwork)
             if #available(iOS 26.0, *) { NowPlayingManager.shared.applyLockScreenArtworkPreference() }
