@@ -1,5 +1,85 @@
 import SwiftUI
 
+/// Local custom names for platform playlists, kept on this device only;
+/// the platform data is never renamed. Keyed `provider:playlistID`, one
+/// `key\tname` per line; an empty name clears the entry.
+enum LibraryPlaylistCustomNames {
+    static let storageKey = "libraryPlaylistCustomNames"
+
+    static func key(provider: MusicProvider, playlistID: Int) -> String {
+        "\(provider.rawValue):\(playlistID)"
+    }
+
+    static func decode(_ stored: String) -> [String: String] {
+        var names: [String: String] = [:]
+        for line in stored.split(separator: "\n") {
+            guard let tab = line.firstIndex(of: "\t") else { continue }
+            let name = String(line[line.index(after: tab)...])
+            if !name.isEmpty { names[String(line[..<tab])] = name }
+        }
+        return names
+    }
+
+    static func encode(_ names: [String: String]) -> String {
+        names.keys.sorted().map { "\($0)\t\(names[$0]!)" }.joined(separator: "\n")
+    }
+
+    static func name(in stored: String, provider: MusicProvider, playlistID: Int) -> String? {
+        decode(stored)[key(provider: provider, playlistID: playlistID)]
+    }
+
+    /// Sets or (with an empty name) clears one custom name.
+    static func setting(_ name: String, provider: MusicProvider, playlistID: Int, in stored: String) -> String {
+        var names = decode(stored)
+        let cleaned = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            .components(separatedBy: CharacterSet(charactersIn: "\n\t")).joined(separator: " ")
+        let key = key(provider: provider, playlistID: playlistID)
+        if cleaned.isEmpty { names[key] = nil } else { names[key] = cleaned }
+        return encode(names)
+    }
+}
+
+/// The aggregate 「我喜欢的音乐」 playlist's local preferences: its custom
+/// name, the track pinned to the top by 「随机封面」, and the cover the
+/// detail page last computed from the merged queue, so the library card
+/// shows the same artwork without loading every liked list.
+enum AggregateLikedPlaylist {
+    static let nameKey = "aggregateLiked.customName"
+    static let pinnedTrackKey = "aggregateLiked.pinnedTrackID"
+    static let coverKey = "aggregateLiked.coverURL"
+
+    static var defaultName: String { String(localized: "我喜欢的音乐") }
+
+    static func displayName(custom: String) -> String {
+        let name = custom.trimmingCharacters(in: .whitespacesAndNewlines)
+        return name.isEmpty ? defaultName : name
+    }
+
+    /// A cover URL without the liked-playlist heart marker, or nil when the
+    /// candidate is empty or not a usable image URL.
+    static func strippedCover(_ cover: String?) -> String? {
+        guard let valid = PlaylistCoverSource.firstValid([cover]) else { return nil }
+        return URL(string: valid)?.removingLikedPlaylistCoverMarker.absoluteString ?? valid
+    }
+
+    /// The first track in the merged queue that has a cover.
+    static func firstCover(in tracks: [Track]) -> String? {
+        for track in tracks {
+            if let cover = strippedCover(track.album.picUrl) { return cover }
+        }
+        return nil
+    }
+
+    /// The pinned track leads the queue, wherever the reload put it.
+    static func pinnedFirst(_ tracks: [Track], pinnedID: String) -> [Track] {
+        guard let id = Int(pinnedID),
+              let index = tracks.firstIndex(where: { $0.id == id }), index > 0 else { return tracks }
+        var reordered = tracks
+        reordered.insert(reordered.remove(at: index), at: 0)
+        return reordered
+    }
+}
+
 extension AggregateMode {
     /// 「我喜欢」 leads, then the lists the user made, then the saved ones.
     func orderedPlaylists(of provider: MusicProvider, likedID: Int?) -> [PlaylistSummary] {
@@ -77,6 +157,9 @@ struct PlatformPlaylistsView: View {
     @ObservedObject private var mode = AggregateMode.shared
     @AppStorage(LibraryPlaylistOrder.storageKey) private var storedOrder = ""
     @AppStorage(LibraryHiddenPlaylists.storageKey) private var storedHidden = ""
+    @AppStorage(LibraryPlaylistCustomNames.storageKey) private var storedCustomNames = ""
+    @State private var customRenaming: PlaylistSummary?
+    @State private var customNameText = ""
 
     var body: some View {
         let likedID = provider == account.provider ? account.likedSongsPlaylist?.id : nil
@@ -99,10 +182,16 @@ struct PlatformPlaylistsView: View {
                     CardGrid {
                         ForEach(playlists) { playlist in
                             NavigationLink(value: Destination.playlist(playlist.id)) {
-                                PlaylistCoverCard(playlist: playlist, badge: provider,
+                                PlaylistCoverCard(playlist: playlist,
+                                                  title: LibraryPlaylistCustomNames.name(in: storedCustomNames, provider: provider, playlistID: playlist.id),
+                                                  badge: provider,
                                                   badgeLabel: String(localized: "\(playlist.trackCount) 首"))
                             }
                             .contextMenu {
+                                Button {
+                                    customNameText = LibraryPlaylistCustomNames.name(in: storedCustomNames, provider: provider, playlistID: playlist.id) ?? ""
+                                    customRenaming = playlist
+                                } label: { Label("自定义名称", systemImage: "pencil") }
                                 Button {
                                     storedHidden = LibraryHiddenPlaylists.encode(
                                         hiddenIDs.union(["\(provider.rawValue):\(playlist.id)"]))
@@ -118,6 +207,19 @@ struct PlatformPlaylistsView: View {
             .padding(.top, Theme.Spacing.component)
         }
         .loadingCrossfade(playlists.isEmpty && mode.loadingProviders.contains(provider))
+        .alert("自定义名称", isPresented: Binding(get: { customRenaming != nil },
+                                               set: { if !$0 { customRenaming = nil } })) {
+            TextField("歌单名称", text: $customNameText)
+            Button("保存") {
+                if let playlist = customRenaming {
+                    storedCustomNames = LibraryPlaylistCustomNames.setting(
+                        customNameText, provider: provider, playlistID: playlist.id, in: storedCustomNames)
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("仅在本机显示，不会修改平台上的歌单名称；留空清除自定义名称。")
+        }
         .navigationTitle(provider.name)
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
@@ -345,6 +447,13 @@ struct AggregateLibrarySections: View {
     @AppStorage(LibraryPlaylistOrder.storageKey) private var storedOrder = ""
     @AppStorage(LibraryPlaylistLayout.storageKey) private var layout = LibraryPlaylistLayout.merged
     @AppStorage(LibraryHiddenPlaylists.storageKey) private var storedHidden = ""
+    @AppStorage(LibraryPlaylistCustomNames.storageKey) private var storedCustomNames = ""
+    @AppStorage(AggregateLikedPlaylist.nameKey) private var aggregateCustomName = ""
+    @AppStorage(AggregateLikedPlaylist.coverKey) private var aggregateStoredCover = ""
+    @State private var showAggregateRename = false
+    @State private var aggregateRenameText = ""
+    @State private var customRenaming: LibraryPlaylistEntry?
+    @State private var customNameText = ""
     @State private var isReordering = false
     @State private var isManagingHidden = false
     @State private var renaming: LibraryPlaylistEntry?
@@ -364,13 +473,37 @@ struct AggregateLibrarySections: View {
     private var hiddenIDs: Set<String> { LibraryHiddenPlaylists.decode(storedHidden) }
 
     /// The merged 「我喜欢的音乐」 across enabled, signed-in platforms, or nil
-    /// when none has a liked list yet. Cover follows the other playlists'
-    /// rule (the list's own cover, here the first platform that has one).
+    /// when none has a liked list yet. The cover is the merged queue's first
+    /// track cover, as last computed by the detail page and kept locally;
+    /// before that, the first platform liked list's own cover stands in.
+    /// Either way the heart marker is stripped: no big white heart.
     private var aggregateLiked: (coverURL: String?, trackCount: Int)? {
         let lists = mode.providers.compactMap { mode.likedPlaylist(of: $0) }
         guard !lists.isEmpty else { return nil }
-        return (lists.first(where: { $0.coverURL != nil })?.coverURL,
+        let fallback = lists.lazy.compactMap { AggregateLikedPlaylist.strippedCover($0.coverURL) }.first
+        return (AggregateLikedPlaylist.strippedCover(aggregateStoredCover) ?? fallback,
                 lists.reduce(0) { $0 + $1.trackCount })
+    }
+
+    private var aggregateTitle: String {
+        AggregateLikedPlaylist.displayName(custom: aggregateCustomName)
+    }
+
+    /// Signed-in platforms exist but their libraries have not arrived yet:
+    /// the aggregate card shows as a placeholder instead of vanishing until
+    /// the first load lands. Once every library is in and none has a liked
+    /// list, there is no placeholder.
+    private var aggregatePlaceholder: Bool {
+        guard aggregateLiked == nil, !mode.providers.isEmpty else { return false }
+        return mode.providers.contains { provider in
+            if provider == account.provider { return account.userPlaylists.isEmpty }
+            return mode.loadingProviders.contains(provider)
+                || (mode.libraries[provider]?.playlists.isEmpty ?? true)
+        }
+    }
+
+    private func customName(for entry: LibraryPlaylistEntry) -> String? {
+        LibraryPlaylistCustomNames.name(in: storedCustomNames, provider: entry.provider, playlistID: entry.playlist.id)
     }
 
     private var playlistSection: some View {
@@ -378,41 +511,25 @@ struct AggregateLibrarySections: View {
         // and the reorder sheet (which receives these entries) all omit them.
         let entries = LibraryPlaylistOrder.apply(LibraryPlaylistOrder.decode(storedOrder),
                                                  to: defaultEntries.filter { !hiddenIDs.contains($0.id) })
+        let showAggregate = layout == .merged && (aggregateLiked != nil || aggregatePlaceholder)
         return VStack(alignment: .leading, spacing: sectionSpacing) {
-            controls(count: entries.count + (layout == .merged && aggregateLiked != nil ? 1 : 0))
+            controls(count: entries.count + (showAggregate ? 1 : 0))
                 .padding(.horizontal, inset)
             Group {
                 if layout == .byPlatform {
                     platformShelves(entries)
-                } else if entries.isEmpty && aggregateLiked == nil {
+                } else if entries.isEmpty && !showAggregate {
                     emptyState
                 } else {
                     CardGrid {
                         // The aggregate 「我喜欢的音乐」 leads the merged grid only;
                         // by-platform shelves and the reorder sheet never show it.
-                        if let aggregateLiked {
-                            Button { openDestination(.aggregateLiked) } label: {
-                                CoverCardBody(coverURL: aggregateLiked.coverURL?.resizedImageURL(384),
-                                              playlistID: nil,
-                                              title: String(localized: "我喜欢的音乐"),
-                                              subtitle: nil,
-                                              size: Theme.Layout.cardSize,
-                                              cornerRadius: Theme.Radius.cover,
-                                              reservesTitleSpace: true,
-                                              badge: nil,
-                                              badgeLabel: String(localized: "\(aggregateLiked.trackCount) 首"))
-                            }
-                            .buttonStyle(.interactiveCard)
-                            .contextMenu {
-                                Button { openDestination(.aggregateLiked) } label: {
-                                    Label("打开歌单", systemImage: "music.note.list")
-                                }
-                            }
-                        }
+                        if showAggregate { aggregateCard }
                         ForEach(entries) { entry in
                             Button { openDestination(.playlist(entry.playlist.id)) } label: {
                                 // The platform icon and song count share the cover's corner mark.
-                                PlaylistCoverCard(playlist: entry.playlist, badge: entry.provider,
+                                PlaylistCoverCard(playlist: entry.playlist, title: customName(for: entry),
+                                                  badge: entry.provider,
                                                   badgeLabel: String(localized: "\(entry.playlist.trackCount) 首"))
                             }
                             .buttonStyle(.interactiveCard)
@@ -427,6 +544,28 @@ struct AggregateLibrarySections: View {
                 TextField("歌单名称", text: $renameText)
                 Button("保存") { if let entry = renaming { rename(entry) } }
                 Button("取消", role: .cancel) {}
+            }
+            .alert("修改名称", isPresented: $showAggregateRename) {
+                TextField("我喜欢的音乐", text: $aggregateRenameText)
+                Button("保存") {
+                    aggregateCustomName = aggregateRenameText.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("留空恢复默认名称「\(AggregateLikedPlaylist.defaultName)」。")
+            }
+            .alert("自定义名称", isPresented: Binding(get: { customRenaming != nil },
+                                                 set: { if !$0 { customRenaming = nil } })) {
+                TextField("歌单名称", text: $customNameText)
+                Button("保存") {
+                    if let entry = customRenaming {
+                        storedCustomNames = LibraryPlaylistCustomNames.setting(
+                            customNameText, provider: entry.provider, playlistID: entry.playlist.id, in: storedCustomNames)
+                    }
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("仅在本机显示，不会修改平台上的歌单名称；留空清除自定义名称。")
             }
             .confirmationDialog(removing.map { removalTitle($0) } ?? "",
                                 isPresented: Binding(get: { removing != nil },
@@ -467,6 +606,35 @@ struct AggregateLibrarySections: View {
         }
     }
 
+    /// The aggregate card, or its placeholder while libraries load. The
+    /// corner badge keeps the track count only, without a heart.
+    private var aggregateCard: some View {
+        Button { openDestination(.aggregateLiked) } label: {
+            CoverCardBody(coverURL: (aggregateLiked?.coverURL
+                                     ?? AggregateLikedPlaylist.strippedCover(aggregateStoredCover))?.resizedImageURL(384),
+                          playlistID: nil,
+                          title: aggregateTitle,
+                          subtitle: nil,
+                          size: Theme.Layout.cardSize,
+                          cornerRadius: Theme.Radius.cover,
+                          reservesTitleSpace: true,
+                          badge: nil,
+                          badgeLabel: aggregateLiked.map { String(localized: "\($0.trackCount) 首") }
+                              ?? String(localized: "加载中"),
+                          showsBadgeHeart: false)
+        }
+        .buttonStyle(.interactiveCard)
+        .contextMenu {
+            Button { openDestination(.aggregateLiked) } label: {
+                Label("打开歌单", systemImage: "music.note.list")
+            }
+            Button {
+                aggregateRenameText = aggregateCustomName
+                showAggregateRename = true
+            } label: { Label("修改名称", systemImage: "pencil") }
+        }
+    }
+
     // MARK: - By platform
 
     /// One shelf per signed-in platform, keeping the user's order within each.
@@ -504,7 +672,8 @@ struct AggregateLibrarySections: View {
             } else {
                 HomeCoverShelf(items: entries, cardWidth: Theme.Layout.cardSize, rows: 1) { entry in
                     Button { openDestination(.playlist(entry.playlist.id)) } label: {
-                        PlaylistCoverCard(playlist: entry.playlist, badge: entry.provider,
+                        PlaylistCoverCard(playlist: entry.playlist, title: customName(for: entry),
+                                          badge: entry.provider,
                                           badgeLabel: String(localized: "\(entry.playlist.trackCount) 首"))
                     }
                     .buttonStyle(.interactiveCard)
@@ -573,11 +742,15 @@ struct AggregateLibrarySections: View {
     @ViewBuilder
     private func playlistMenu(_ entry: LibraryPlaylistEntry) -> some View {
         Button {
-            CoverFlowPlayback.shared.play(.playlist(entry.playlist.id, name: entry.playlist.name))
+            CoverFlowPlayback.shared.play(.playlist(entry.playlist.id, name: customName(for: entry) ?? entry.playlist.name))
         } label: { Label("播放", systemImage: "play") }
         Button { openDestination(.playlist(entry.playlist.id)) } label: {
             Label("打开歌单", systemImage: "music.note.list")
         }
+        Button {
+            customNameText = customName(for: entry) ?? ""
+            customRenaming = entry
+        } label: { Label("自定义名称", systemImage: "pencil") }
         Button { hide(entry) } label: {
             Label("隐藏歌单", systemImage: "eye.slash")
         }
@@ -865,6 +1038,7 @@ private struct LibraryHiddenPlaylistsSheet: View {
     let showsPlatform: Bool
     /// IDs to unhide, or nil to unhide everything.
     let onRestore: (Set<String>?) -> Void
+    @AppStorage(LibraryPlaylistCustomNames.storageKey) private var storedCustomNames = ""
     @State private var restoredIDs: Set<String> = []
     @Environment(\.dismiss) private var dismiss
 
@@ -878,7 +1052,7 @@ private struct LibraryHiddenPlaylistsSheet: View {
                                 .frame(width: 44, height: 44)
                                 .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous))
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(entry.playlist.name)
+                                Text(LibraryPlaylistCustomNames.name(in: storedCustomNames, provider: entry.provider, playlistID: entry.playlist.id) ?? entry.playlist.name)
                                     .font(Theme.Typography.cardTitle)
                                     .lineLimit(1)
                                 Text(showsPlatform ? "\(entry.provider.name) · \(String(localized: "\(entry.playlist.trackCount) 首歌曲"))"
@@ -928,6 +1102,7 @@ private struct LibraryPlaylistOrderSheet: View {
     let showsPlatform: Bool
     /// The new order, or nil to go back to the default one.
     let onSave: ([LibraryPlaylistEntry]?) -> Void
+    @AppStorage(LibraryPlaylistCustomNames.storageKey) private var storedCustomNames = ""
     @State private var entries: [LibraryPlaylistEntry]
     @Environment(\.dismiss) private var dismiss
 
@@ -981,7 +1156,7 @@ private struct LibraryPlaylistOrderSheet: View {
                 .frame(width: 44, height: 44)
                 .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous))
             VStack(alignment: .leading, spacing: 2) {
-                Text(entry.playlist.name)
+                Text(LibraryPlaylistCustomNames.name(in: storedCustomNames, provider: entry.provider, playlistID: entry.playlist.id) ?? entry.playlist.name)
                     .font(Theme.Typography.cardTitle)
                     .lineLimit(1)
                 Text(showsPlatform ? "\(entry.provider.name) · \(String(localized: "\(entry.playlist.trackCount) 首歌曲"))"

@@ -89,13 +89,29 @@ final class StudioDeckProcessor {
     private weak var player: AudioPlayer?
     private var attachedNodes: [AVAudioNode] = []
     private var config: StudioRenderConfiguration = .bypass
+    /// Node-set change deferred while playing (see syncGraph); cancelled and
+    /// rescheduled by every newer apply/attach via `syncGeneration`.
+    private var pendingSyncTask: Task<Void, Never>?
+    private var syncGeneration = 0
 
     init() { StudioTuningController.shared.register(self) }
 
     /// 在 AudioPlaybackDeck.load() 里紧跟 autoMixEqualizer.attach(to: player) 调用。
     func attach(to player: AudioPlayer) {
-        self.player = player
+        // The chain's nodes are reused across songs: detach them from the
+        // previous player's engine first. Attaching a node that still belongs
+        // to another AVAudioEngine traps. If the old player already died, its
+        // engine is gone and the nodes' `engine` is nil, so nothing to do.
+        pendingSyncTask?.cancel()
+        pendingSyncTask = nil
+        syncGeneration += 1
+        if let oldPlayer = self.player, oldPlayer !== player {
+            for node in attachedNodes where node.engine != nil {
+                oldPlayer.detach(node: node)
+            }
+        }
         attachedNodes = []
+        self.player = player
         let controller = StudioTuningController.shared
         apply(enabled: controller.enabled, preset: controller.preset)
     }
@@ -130,9 +146,46 @@ final class StudioDeckProcessor {
         guard let player else { return }
         let wanted = chain.streamingNodes(for: config)
         guard wanted.count != attachedNodes.count
-                || zip(wanted, attachedNodes).contains(where: { $0 !== $1 }) else { return }
-        for node in attachedNodes { player.detach(node: node) }
-        attachedNodes = wanted
-        if !wanted.isEmpty { player.attach(nodes: wanted) }
+                || zip(wanted, attachedNodes).contains(where: { $0 !== $1 }) else {
+            pendingSyncTask?.cancel()
+            pendingSyncTask = nil
+            return
+        }
+        // Rewiring the graph (detach/attach/connect) while the manual-render
+        // engine is playing can trap or glitch; parameter/bypass changes from
+        // chain.apply() already took effect, so only the node set is deferred
+        // until playback pauses/stops (or the next song attaches). Slider
+        // drags therefore only tweak parameters of already-attached nodes.
+        if player.state == .playing || player.state == .running || player.state == .bufferring {
+            scheduleDeferredSync(for: player)
+            return
+        }
+        pendingSyncTask?.cancel()
+        pendingSyncTask = nil
+        for node in attachedNodes where node.engine != nil { player.detach(node: node) }
+        // Only nodes free of any engine may be attached; a node still owned
+        // elsewhere is skipped rather than trapping the whole graph change.
+        let attachable = wanted.filter { $0.engine == nil }
+        attachedNodes = attachable
+        if !attachable.isEmpty { player.attach(nodes: attachable) }
+    }
+
+    private func scheduleDeferredSync(for player: AudioPlayer) {
+        pendingSyncTask?.cancel()
+        syncGeneration += 1
+        let generation = syncGeneration
+        pendingSyncTask = Task { [weak self, weak player] in
+            // Poll briefly; give up after ~60s, the next apply/attach retries.
+            for _ in 0..<120 {
+                try? await Task.sleep(for: .milliseconds(500))
+                guard let self, !Task.isCancelled, self.syncGeneration == generation,
+                      let player, self.player === player else { return }
+                if player.state != .playing && player.state != .running && player.state != .bufferring {
+                    self.pendingSyncTask = nil
+                    self.syncGraph()
+                    return
+                }
+            }
+        }
     }
 }

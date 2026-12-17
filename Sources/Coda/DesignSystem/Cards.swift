@@ -60,6 +60,8 @@ struct CoverCard: View {
 
 struct PlaylistCoverCard: View {
     let playlist: PlaylistSummary
+    /// Local custom name overriding the platform name, when set.
+    var title: String?
     var subtitle: String?
     var size: CGFloat = Theme.Layout.cardSize
     var cornerRadius: CGFloat = Theme.Radius.cover
@@ -69,7 +71,7 @@ struct PlaylistCoverCard: View {
 
     var body: some View {
         CoverCardBody(coverURL: playlist.coverURL?.resizedImageURL(384),
-                      playlistID: playlist.id, title: playlist.name, subtitle: subtitle,
+                      playlistID: playlist.id, title: title ?? playlist.name, subtitle: subtitle,
                       playCount: playlist.playCount, size: size, cornerRadius: cornerRadius,
                       reservesTitleSpace: true, badge: badge, badgeLabel: badgeLabel, onPlay: onPlay)
     }

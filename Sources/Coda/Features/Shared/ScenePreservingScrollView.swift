@@ -575,14 +575,26 @@ private struct SceneScrollProbe: UIViewRepresentable {
         private var registrations: [Registration] = []
         private weak var registeredScrollView: UIScrollView?
         private var registrationScheduled = false
+        // connect() runs from updateUIView/layoutSubviews on every SwiftUI
+        // update and scroll layout pass; walking ancestors + the responder
+        // chain each time stutters settings scrolling. Cache the last
+        // successful connect and short-circuit while nothing relevant moved.
+        private weak var connectedScrollView: UIScrollView?
+        private weak var connectedSuperview: UIView?
+        private weak var connectedWindow: UIWindow?
+        private var connectedFlags: (primary: Bool, descendants: Bool, overflow: Bool)?
 
         override func didMoveToWindow() {
             super.didMoveToWindow()
             if window == nil {
                 unregisterPrimaryScrollView()
                 restoreClipping()
+                connectedScrollView = nil
+                connectedSuperview = nil
+                connectedWindow = nil
+                connectedFlags = nil
             }
-            connect()
+            connect(force: true)
             scheduleRegistration()
         }
 
@@ -591,8 +603,17 @@ private struct SceneScrollProbe: UIViewRepresentable {
             connect()
         }
 
-        func connect() {
-            guard window != nil else { return }
+        func connect(force: Bool = false) {
+            guard let window else { return }
+            let flags = (primary: isPrimaryContent, descendants: searchesDescendants,
+                         overflow: allowsChromeOverflow)
+            if !force, let cached = connectedScrollView, cached.window === window,
+               connectedSuperview === superview, connectedWindow === window,
+               connectedFlags?.primary == flags.primary,
+               connectedFlags?.descendants == flags.descendants,
+               connectedFlags?.overflow == flags.overflow {
+                return
+            }
             updateClipping()
             if !isPrimaryContent { unregisterPrimaryScrollView() }
             var ancestor = superview
@@ -600,15 +621,24 @@ private struct SceneScrollProbe: UIViewRepresentable {
                 if let scroll = view as? UIScrollView {
                     position?.attach(scroll)
                     registerPrimaryScrollView(scroll)
+                    connectedScrollView = scroll
+                    connectedSuperview = superview
+                    connectedWindow = window
+                    connectedFlags = flags
                     return
                 }
                 if searchesDescendants {
                     if let scroll = verticalScrollView(in: view) {
                         registerPrimaryScrollView(scroll)
+                        connectedScrollView = scroll
+                        connectedSuperview = superview
+                        connectedWindow = window
+                        connectedFlags = flags
                         return
                     }
                     // Stay inside this page's hosting controller; never attach
                     // a Form probe to another tab or a presented sheet.
+                    // Not cached: the descendant scroll view may appear later.
                     if view.next is UIViewController { return }
                 }
                 ancestor = view.superview
@@ -635,13 +665,13 @@ private struct SceneScrollProbe: UIViewRepresentable {
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.registrationScheduled = false
-                self.connect()
+                self.connect(force: true)
             }
         }
 
         @objc private func scrollGestureChanged(_ gesture: UIPanGestureRecognizer) {
             // Reconnect before UIKit processes a new scrolling interaction.
-            if gesture.state == .began { connect() }
+            if gesture.state == .began { connect(force: true) }
         }
 
         private func registerPrimaryScrollView(_ scroll: UIScrollView) {

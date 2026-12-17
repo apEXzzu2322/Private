@@ -57,12 +57,14 @@ struct LibraryView: View {
     }
 
     private func refresh(force: Bool) async {
-        if account.provider.supports(.profileStatistics), account.authenticatedAccountID != nil {
-            if isPhone { await account.refreshSublists(force: force) }
-            return
-        }
+        // Always refresh the library (which also loads the other platforms'
+        // aggregate libraries): returning early for profile-statistics
+        // platforms left the aggregate playlist card missing on launch.
         await account.refreshLibrary(force: force)
-        if account.provider.supports(.collectionArtists) { await account.refreshSublists(force: force) }
+        if account.provider.supports(.collectionArtists)
+            || (isPhone && account.provider.supports(.profileStatistics) && account.authenticatedAccountID != nil) {
+            await account.refreshSublists(force: force)
+        }
     }
 
     private var libraryPage: some View {

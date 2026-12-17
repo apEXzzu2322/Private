@@ -26,15 +26,20 @@ struct MusicAccountCardBackground: View {
 
     let style: Style
     let size: CGSize
+    /// Rounding the artwork itself lets its layer rasterize while still and
+    /// avoids a SwiftUI clip (masked offscreen pass) around the whole card
+    /// on every scroll frame in settings.
+    var cornerRadius: CGFloat = 0
 
     var body: some View {
         switch style {
         case .flowing(let provider):
-            FlowingMixArtwork(provider: provider, variant: 0, size: size)
+            FlowingMixArtwork(provider: provider, variant: 0, size: size, cornerRadius: cornerRadius)
         case .muted(let provider):
             LinearGradient(colors: [provider.palette[1], provider.palette[2]], startPoint: .top, endPoint: .bottom)
                 .saturation(0.22)
                 .overlay(Color.black.opacity(0.18))
+                .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
         }
     }
 

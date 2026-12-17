@@ -63,6 +63,7 @@ struct PlaylistDetailView: View {
     @State private var showRename = false
     @State private var isRenaming = false
     @State private var playlistName = ""
+    @AppStorage(LibraryPlaylistCustomNames.storageKey) private var storedCustomNames = ""
     @Environment(\.dismiss) private var dismiss
     @State private var searchFocused = false
     #if os(iOS)
@@ -105,8 +106,25 @@ struct PlaylistDetailView: View {
     /// The platform this playlist belongs to.
     private var provider: MusicProvider { account.provider(for: playlistID) }
 
+    /// The local custom name when set, else the platform name.
+    private func displayName(_ detail: PlaylistDetail) -> String {
+        LibraryPlaylistCustomNames.name(in: storedCustomNames, provider: provider, playlistID: playlistID) ?? detail.name
+    }
+
     private var isLikedPlaylist: Bool {
         isLikedList || (displayedDetail?.specialType == 5 && isOwnPlaylist)
+    }
+
+    /// Track removal is offered on own playlists and on the account's own
+    /// 「我喜欢」 (base or aggregate platform), whose creator may not match
+    /// the profile, so `isOwnPlaylist` alone would hide it there. Removing
+    /// from 「我喜欢」 unlikes the track (`MusicLibrary.playlistTracks`).
+    private var canRemoveTracks: Bool {
+        if isOwnPlaylist || isLikedPlaylist { return true }
+        if playlistID == account.likedSongsPlaylist?.id { return true }
+        return AggregateMode.shared.libraries[provider]?.playlists.contains {
+            $0.id == playlistID && $0.isLikedSongsList && !$0.subscribed
+        } ?? false
     }
 
     private var isCompact: Bool { phoneLayout.isEnabled }
@@ -139,7 +157,7 @@ struct PlaylistDetailView: View {
                 }
 
         }
-        .phoneCoverFlow(title: displayedDetail?.name ?? "", tracks: model.loadedScope == account.offlineScope ? playable : [],
+        .phoneCoverFlow(title: displayedDetail.map(displayName) ?? "", tracks: model.loadedScope == account.offlineScope ? playable : [],
                         isLoading: model.isLoading, cover: displayedDetail?.coverURL, source: displayedDetail?.playSource ?? .playlist(playlistID),
                         context: displayedDetail.map { .playlist(id: playlistID, name: $0.name) })
         .onAppear {
@@ -255,7 +273,7 @@ struct PlaylistDetailView: View {
                             playbackQueue: playable,
                             showsLikeButton: !isLikedPlaylist,
                             showsMoreMenu: true,
-                            removableFromPlaylistID: isOwnPlaylist ? playlistID : nil,
+                            removableFromPlaylistID: canRemoveTracks ? playlistID : nil,
                             onRemoved: { track in Task { await model.remove(track) } },
                             recommendationContext: recommendationContext,
                             onRecommendationReduced: { model.replaceRecommendation($0, with: $1) }
@@ -294,7 +312,7 @@ struct PlaylistDetailView: View {
         .id("playlistTop")
         .loadingCrossfade(model.isLoading)
         .modifier(DetailArtworkBackground(artworkURL: displayedDetail?.coverURL))
-        .musicLibraryNavigationTitle(displayedDetail?.name ?? String(localized: "歌单"), enabled: true)
+        .musicLibraryNavigationTitle(displayedDetail.map(displayName) ?? String(localized: "歌单"), enabled: true)
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         .scrollDismissesKeyboard(.interactively)
@@ -364,7 +382,7 @@ struct PlaylistDetailView: View {
     private func collectionHeader(_ detail: PlaylistDetail) -> some View {
         PlaylistHeader(
             artworkURL: detail.coverURL,
-            title: detail.name,
+            title: displayName(detail),
             subtitle: detail.creator?.nickname ?? provider.name,
             avatarURL: detail.creator?.avatarUrl,
             metadataText: detail.playCount > 0

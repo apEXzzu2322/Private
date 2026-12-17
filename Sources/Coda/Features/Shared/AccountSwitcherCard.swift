@@ -84,14 +84,15 @@ struct SwitcherCard: View {
                 MusicAccountCardSwitchMark(isOn: isOn, size: 22)
             }
         }
-        .shadow(color: .black.opacity(0.12), radius: 4, y: 1)
         .padding(.horizontal, Theme.Spacing.control)
         .frame(maxWidth: .infinity, minHeight: 60)
         .foregroundStyle(.white)
         .background {
-            GeometryReader { MusicAccountCardBackground(style: background, size: $0.size) }
+            GeometryReader { MusicAccountCardBackground(style: background, size: $0.size, cornerRadius: 16) }
         }
-        .clipShape(shape)
+        // No clipShape/shadow here: the background rounds (and rasterizes)
+        // itself; a card-wide clip + shadow forced offscreen passes while
+        // the settings list scrolls. Content stays inside the card bounds.
         .overlay { shape.strokeBorder(.primary.opacity(0.08), lineWidth: 0.5) }
         .contentShape(shape)
     }

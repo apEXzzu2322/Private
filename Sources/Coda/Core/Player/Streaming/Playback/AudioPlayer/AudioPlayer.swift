@@ -627,10 +627,13 @@ open class AudioPlayer {
     /// - Note: The nodes will be added after the default rate node
     /// - Parameter node: An array of `AVAudioNode` instances
     public func attach(nodes: [AVAudioNode]) {
-        for node in nodes {
-            customAttachedNodes.append(node)
-        }
-        nodes.forEach(audioEngine.attach)
+        // AVAudioEngine.attach traps when the node already belongs to an
+        // engine (e.g. a reused effect chain still on the previous song's
+        // engine). Skip such nodes instead of crashing.
+        let attachable = nodes.filter { $0.engine == nil && !customAttachedNodes.contains($0) }
+        guard !attachable.isEmpty else { return }
+        customAttachedNodes.append(contentsOf: attachable)
+        attachable.forEach(audioEngine.attach)
 
         reattachCustomNodes()
     }
@@ -642,16 +645,17 @@ open class AudioPlayer {
             return
         }
         customAttachedNodes.removeAll(where: { $0 == node })
-        audioEngine.detach(node)
+        if node.engine === audioEngine { audioEngine.detach(node) }
         reattachCustomNodes()
     }
 
     /// Detaches the given `AVAudioNode`s from the engine
     /// - Parameter node: An array of `AVAudioNode` instances
     public func detachCustomAttachedNodes() {
-        for node in customAttachedNodes {
+        for node in customAttachedNodes where node.engine === audioEngine {
             audioEngine.detach(node)
         }
+        customAttachedNodes.removeAll()
         attachAndConnectDefaultNodes()
     }
 
@@ -739,7 +743,7 @@ open class AudioPlayer {
     /// Attaches and connect nodes to the `AudioEngine`.
     private func attachAndConnectDefaultNodes() {
         rateNode.bypass = abs(rateNode.rate - 1.0) <= 0.001
-        audioEngine.attach(rateNode)
+        if rateNode.engine == nil { audioEngine.attach(rateNode) }
 
         audioEngine.connect(audioEngine.inputNode, to: rateNode, format: nil)
         audioEngine.connect(rateNode, to: audioEngine.mainMixerNode, format: nil)

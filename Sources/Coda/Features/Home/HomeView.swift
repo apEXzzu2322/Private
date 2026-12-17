@@ -310,6 +310,8 @@ struct CoverCardBody: View {
     var badge: MusicProvider?
     /// Shown after the badge, in the same capsule.
     var badgeLabel: String?
+    /// Off for the aggregate liked playlist: count only, no heart.
+    var showsBadgeHeart = true
     var onPlay: (() -> Void)?
 
     @State private var isHovering = false
@@ -331,7 +333,7 @@ struct CoverCardBody: View {
                 }
                 .overlay(alignment: .topLeading) {
                     if let badgeLabel {
-                        CoverInfoBadge(provider: badge, text: badgeLabel)
+                        CoverInfoBadge(provider: badge, text: badgeLabel, showsHeart: showsBadgeHeart)
                             .padding(Theme.Spacing.small)
                     } else if let badge {
                         CoverPlatformMarks(providers: [badge])

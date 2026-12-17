@@ -619,6 +619,12 @@ struct MusicLibraryHeader: View {
     /// Manual re-sync offered in the more menu (aggregate liked playlist).
     var sync: (() -> Void)? = nil
     var isSyncing = false
+    /// Header artwork overriding the first track's cover (aggregate liked
+    /// playlist: first track that has a cover).
+    var coverURL: String? = nil
+    /// Rename / random-cover actions in the more menu (aggregate liked playlist).
+    var rename: (() -> Void)? = nil
+    var randomCover: (() -> Void)? = nil
     var showSearch: Binding<Bool>? = nil
     var searchPrompt: String = String(localized: "搜索歌曲")
     let play: () -> Void
@@ -637,7 +643,7 @@ struct MusicLibraryHeader: View {
 
     var body: some View {
         PlaylistHeader(
-            artworkURL: tracks.first?.album.picUrl, title: title,
+            artworkURL: coverURL ?? tracks.first?.album.picUrl, title: title,
             subtitle: account.profile?.nickname ?? String(localized: "我的音乐"),
             avatarURL: account.profile?.avatarUrl,
             metadataText: subtitle.map { "\(tracks.count) 首歌曲 · \($0)" } ?? "\(tracks.count) 首歌曲",
@@ -711,6 +717,13 @@ struct MusicLibraryHeader: View {
                     Label(isSyncing ? "正在同步…" : "同步喜欢的音乐", systemImage: "arrow.triangle.2.circlepath")
                 }
                 .disabled(isSyncing)
+            }
+            if let rename {
+                Button(action: rename) { Label("修改名称", systemImage: "pencil") }
+            }
+            if let randomCover {
+                Button(action: randomCover) { Label("随机封面", systemImage: "shuffle") }
+                    .disabled(!tracks.contains { PlaylistCoverSource.firstValid([$0.album.picUrl]) != nil })
             }
         }
     }

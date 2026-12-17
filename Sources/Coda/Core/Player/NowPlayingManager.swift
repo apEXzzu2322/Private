@@ -13,6 +13,10 @@ final class NowPlayingManager {
 
     private weak var player: PlayerService?
     private var artworkTask: Task<Void, Never>?
+    /// Track the latest updateMetadata was for; stale artwork completions
+    /// (cancelled task whose cached-image callback still fires) must not
+    /// overwrite a newer track's artwork.
+    private var metadataTrackID: Int?
     #if os(iOS)
     private var animatedArtworkTask: Task<Void, Never>?
     #endif
@@ -160,6 +164,7 @@ final class NowPlayingManager {
     }
 
     func updateMetadata(for track: Track, duration: TimeInterval) {
+        metadataTrackID = track.id
         #if os(iOS)
         baseTitle = track.name
         baseArtist = track.artistNames
@@ -203,9 +208,10 @@ final class NowPlayingManager {
         // 1024px: the lock screen's tap-to-fullscreen artwork presentation
         // needs high-resolution art to engage.
         guard let url = track.album.picUrl?.resizedImageURL(1024) else { return }
+        let trackID = track.id
         artworkTask = Task { [weak self] in
             let apply: ImageCache.CachedImageHandler = { [weak self] image in
-                guard let self, !Task.isCancelled else { return }
+                guard let self, !Task.isCancelled, self.metadataTrackID == trackID else { return }
                 let artwork = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
                 self.info[MPMediaItemPropertyArtwork] = artwork
                 MPNowPlayingInfoCenter.default().nowPlayingInfo = self.info
@@ -232,6 +238,7 @@ final class NowPlayingManager {
     }
 
     func clear() {
+        metadataTrackID = nil
         artworkTask?.cancel()
         artworkTask = nil
         #if os(iOS)
@@ -336,7 +343,7 @@ final class NowPlayingManager {
                 }
             )
 
-            guard let self, !Task.isCancelled else { return }
+            guard let self, !Task.isCancelled, self.metadataTrackID == track.id else { return }
             self.info[key] = animatedArtwork
             MPNowPlayingInfoCenter.default().nowPlayingInfo = self.info
         }

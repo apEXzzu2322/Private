@@ -9,6 +9,12 @@ import SwiftUI
 
 struct StudioTuningSettingsSection: View {
     @ObservedObject private var controller = StudioTuningController.shared
+    /// Presets grouped once, not re-filtered on every body evaluation
+    /// (slider drags re-evaluate this section constantly).
+    private static let groupedPresets: [(category: AudioEffectCategory, presets: [AudioEffectPreset])] =
+        AudioEffectCategory.allCases.filter { $0 != .custom }.map { category in
+            (category, AudioEffectPreset.builtInPresets.filter { $0.category == category })
+        }
     /// 均衡器/空间与混响/音色默认折叠，点「高级调节」才展开滑杆。
     @State private var advancedExpanded = false
 
@@ -21,9 +27,9 @@ struct StudioTuningSettingsSection: View {
             if controller.enabled {
                 Picker("预设", selection: $controller.presetID) {
                     Text(AudioEffectPreset.flat.name).tag(AudioEffectPreset.flat.id)
-                    ForEach(AudioEffectCategory.allCases.filter { $0 != .custom }) { category in
-                        Section(category.rawValue) {
-                            ForEach(AudioEffectPreset.builtInPresets.filter { $0.category == category }) { preset in
+                    ForEach(Self.groupedPresets, id: \.category) { group in
+                        Section(group.category.rawValue) {
+                            ForEach(group.presets) { preset in
                                 Text(preset.name).tag(preset.id)
                             }
                         }
@@ -171,16 +177,47 @@ struct StudioTuningSettingsSection: View {
 
     private func slider(_ title: LocalizedStringKey, value: Binding<Double>, in range: ClosedRange<Double>,
                         step: Double, format: @escaping (Double) -> String) -> some View {
+        StudioSliderRow(title: title, value: value, range: range, step: step, format: format)
+    }
+}
+
+/// One slider row that commits on release. Writing through on every tick
+/// re-encoded the custom preset to UserDefaults, broadcast to every deck and
+/// re-evaluated the whole settings section per tick, which stuttered the
+/// settings scroll/drag. While editing only this row's draft changes.
+private struct StudioSliderRow: View {
+    let title: LocalizedStringKey
+    let value: Binding<Double>
+    let range: ClosedRange<Double>
+    let step: Double
+    let format: (Double) -> String
+    @State private var draft: Double?
+
+    var body: some View {
+        let shown = draft ?? value.wrappedValue
         VStack(alignment: .leading, spacing: Theme.Spacing.tight) {
             HStack {
                 Text(title)
                 Spacer()
-                Text(format(value.wrappedValue))
+                Text(format(shown))
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
             }
-            Slider(value: value, in: range, step: step)
-                .accessibilityValue(format(value.wrappedValue))
+            Slider(value: Binding(get: { shown }, set: { draft = $0 }),
+                   in: range, step: step) { editing in
+                if editing {
+                    draft = value.wrappedValue
+                } else if let draft {
+                    value.wrappedValue = draft
+                    self.draft = nil
+                }
+            }
+            .accessibilityValue(format(shown))
+        }
+        .onDisappear {
+            // Collapsing the section mid-drag must not lose the adjustment.
+            if let draft { value.wrappedValue = draft }
+            draft = nil
         }
     }
 }

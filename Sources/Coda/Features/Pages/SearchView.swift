@@ -357,9 +357,9 @@ struct SearchView: View {
         .onChange(of: searchText) { newValue in
             session.setQuery(newValue)
         }
-        .appTabRootNavigationTitle(searchText.isEmpty
-                                ? String(localized: "搜索")
-                                : String(localized: "搜索：\(searchText)"))
+        // Fixed title: appending the query made the large title overlap the
+        // search field / chips while typing. The query is already in the field.
+        .appTabRootNavigationTitle(String(localized: "搜索"))
         .onChange(of: mode.searchProviders) { session.platformsChanged(to: $0) }
         .task(id: "\(MusicProviderContext.shared.current.rawValue):keywords:\(searchText)") {
             searchKeywords = []

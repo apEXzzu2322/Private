@@ -647,11 +647,20 @@ extension String {
         path.replacingOccurrences(of: qqPhotoPattern, with: "$1$2", options: .regularExpression)
     }
     func resizedImageURL(_ size: Int) -> URL? {
+        // Empty / scheme-less strings (missing covers from some platforms)
+        // must not become relative URLs with a CDN `param=` glued on: those
+        // later trap or load garbage in image pipelines.
+        let trimmed = trimmingCharacters(in: .whitespacesAndNewlines)
+        guard size > 0, !trimmed.isEmpty,
+              var components = URLComponents(string: trimmed),
+              let scheme = components.scheme?.lowercased(), !scheme.isEmpty else { return nil }
+        if scheme == "http" || scheme == "https" {
+            guard let host = components.host, !host.isEmpty else { return nil }
+        }
         // A liked-playlist cover keeps its local marker across CDN resizing.
-        if let marked = URL(string: self), marked.isLikedPlaylistCover {
+        if let marked = URL(string: trimmed), marked.isLikedPlaylistCover {
             return marked.removingLikedPlaylistCoverMarker.absoluteString.resizedImageURL(size)?.markedAsLikedPlaylistCover
         }
-        guard size > 0, var components = URLComponents(string: self) else { return nil }
         if components.scheme == "http" { components.scheme = "https" }
         let host = components.host?.lowercased() ?? ""
         if host == "kugou.com" || host.hasSuffix(".kugou.com") {

@@ -112,12 +112,15 @@ final class CodaSpatialAUAudioUnit: AUAudioUnit, @unchecked Sendable {
 
     override func deallocateRenderResources() {
         super.deallocateRenderResources()
-        dsp.reset()
+        // Never mutate DSP state directly here: reset/deallocate can race a
+        // render block still in flight. Flag it; the render thread (or the
+        // next allocateRenderResources/prepare) performs the actual reset.
+        dsp.requestReset()
     }
 
     override func reset() {
         super.reset()
-        dsp.reset()
+        dsp.requestReset()
     }
 
     override var internalRenderBlock: AUInternalRenderBlock {
@@ -157,6 +160,13 @@ final class CodaSpatialAUAudioUnit: AUAudioUnit, @unchecked Sendable {
 
 private final class RenderDSPState: @unchecked Sendable {
     private var sampleRate: Double = 44100
+    /// Set from any thread by requestReset(); consumed at the top of
+    /// processStereo so state is only ever mutated on the render thread.
+    private let pendingReset = OSAllocatedUnfairLock<Bool>(initialState: false)
+
+    func requestReset() {
+        pendingReset.withLock { $0 = true }
+    }
 
     // Short ring buffer for 3D Haas delay & crossfeed (up to 48ms @ 96kHz).
     private let delayCapacity = 4096
@@ -201,6 +211,7 @@ private final class RenderDSPState: @unchecked Sendable {
     func prepare(sampleRate: Double, maxFrames: Int) {
         self.sampleRate = sampleRate
         lastFormantShift = .nan
+        pendingReset.withLock { $0 = false }
         reset()
     }
 
@@ -221,6 +232,7 @@ private final class RenderDSPState: @unchecked Sendable {
         transFastEnv = 0; transSlowEnv = 0
         sideAirLP = 0
         f1.reset(); f2.reset(); f3.reset()
+        lastFormantShift = .nan
     }
 
     @inline(__always)
@@ -236,6 +248,9 @@ private final class RenderDSPState: @unchecked Sendable {
 
     func processStereo(left: UnsafeMutablePointer<Float>, right: UnsafeMutablePointer<Float>,
                        frames: Int, params: StudioDSPSnapshot) {
+        if pendingReset.withLock({ let requested = $0; $0 = false; return requested }) {
+            reset()
+        }
         let sr = Float(sampleRate)
         let bassAlpha = min(1.0, (2.0 * Float.pi * 115.0) / sr)
         let exciterAlpha = min(1.0, (2.0 * Float.pi * 4600.0) / sr)

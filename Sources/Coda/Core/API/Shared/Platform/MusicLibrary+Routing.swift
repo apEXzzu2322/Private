@@ -152,13 +152,54 @@ extension MusicLibrary {
         }
     }
 
-    /// `op` is "add" or "del".
+    /// `op` is "add" or "del". Removing from the account's own 「我喜欢」 is
+    /// unliking, not a playlist edit: platforms such as Qishui reject track
+    /// edits on the favorites list, so `del` there unlikes each track instead.
     static func playlistTracks(op: String, playlistID: Int, trackIDs: [Int]) async throws {
-        try await routed(playlistID) {
-            guard op == "add" || op == "del" else { throw MusicProviderError.unsupported }
-            try await capability((any PlatformPlaylistEditing).self)
-                .updatePlaylistTracks(id: playlistID, trackIDs: trackIDs, adding: op == "add")
+        guard op == "add" || op == "del" else { throw MusicProviderError.unsupported }
+        let unliking = op == "del" && isOwnFavoritesPlaylist(playlistID)
+        do {
+            try await routed(playlistID) {
+                guard unliking else {
+                    try await capability((any PlatformPlaylistEditing).self)
+                        .updatePlaylistTracks(id: playlistID, trackIDs: trackIDs, adding: op == "add")
+                    return
+                }
+                for trackID in trackIDs {
+                    try await likeTrack(id: trackID, like: false)
+                    // Each success stands even if a later track fails.
+                    AccountStore.shared.likedTrackIDs.remove(trackID)
+                }
+            }
+        } catch {
+            // Sync the tracks already unliked before reporting the failure.
+            if unliking { await refreshAfterUnliking() }
+            throw error
         }
+        if unliking { await refreshAfterUnliking() }
+    }
+
+    /// The account's own favorites list: flagged as liked in the catalog and
+    /// either among the loaded libraries' liked lists or recorded as owned.
+    /// Someone else's 「我喜欢」 is flagged too, and stays a playlist edit.
+    private static func isOwnFavoritesPlaylist(_ playlistID: Int) -> Bool {
+        let account = AccountStore.shared
+        let knownLiked = account.userPlaylists.contains { $0.id == playlistID && $0.isLikedSongsList && !$0.subscribed }
+            || AggregateMode.shared.libraries.values.contains {
+                $0.playlists.contains { $0.id == playlistID && $0.isLikedSongsList && !$0.subscribed }
+            }
+        if knownLiked { return true }
+        let store = PlatformCatalogStore.shared
+        guard let item = store.catalog.playlists[playlistID], store.isFavoritesPlaylist(item) else { return false }
+        return item.isOwned == true
+    }
+
+    /// Outside any routed scope, so the base account refreshes as itself;
+    /// `refreshLibrary` also reloads the aggregate platforms' liked IDs.
+    private static func refreshAfterUnliking() async {
+        AccountStore.shared.invalidateLibrary()
+        NowPlayingManager.shared.refreshLikeState()
+        await AccountStore.shared.refreshLibrary()
     }
 
     // MARK: - Songs

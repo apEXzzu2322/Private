@@ -6,7 +6,16 @@ extension AggregateMode {
     func likedPlaylist(of provider: MusicProvider) -> PlaylistSummary? {
         let account = AccountStore.shared
         if provider == account.provider { return account.likedSongsPlaylist }
-        return libraries[provider]?.playlists.first(where: \.isLikedSongsList)
+        let playlists = libraries[provider]?.playlists ?? []
+        if let flagged = playlists.first(where: \.isLikedSongsList) { return flagged }
+        // Favorites fallback: some platforms' favorites list carries no
+        // specialType flag away from the main platform. Mirror the main
+        // platform's rule (always-available lists lead) and the favorites
+        // names `PlatformCatalogStore.isFavoritesPlaylist` recognises.
+        if provider.descriptor.likedSongsAlwaysAvailable { return playlists.first }
+        return playlists.first {
+            ["我喜欢", "我的喜欢", "我喜欢的音乐", "喜欢的音乐"].contains($0.name)
+        }
     }
 }
 
@@ -39,6 +48,11 @@ struct LikedSongsView: View {
     @State private var filter = ""
     @State private var showSearch = false
     @AppStorage("sort.likedSongs") private var sort: MusicLibrarySort = .original
+    @AppStorage(AggregateLikedPlaylist.nameKey) private var aggregateCustomName = ""
+    @AppStorage(AggregateLikedPlaylist.pinnedTrackKey) private var pinnedTrackID = ""
+    @AppStorage(AggregateLikedPlaylist.coverKey) private var aggregateStoredCover = ""
+    @State private var showRename = false
+    @State private var renameText = ""
     private var trackLayout = MusicLibraryTrackLayout()
     private let player = PlayerService.shared
 
@@ -65,7 +79,16 @@ struct LikedSongsView: View {
             .map { Source(provider: $0.provider, summary: $0.summary, content: sources.content(for: $0.summary.id)) }
         let tracks = Self.merge(shown.map(\.content.orderedTracks))
         // Search narrows the rows; playback still queues the whole sorted list.
-        let queue = sort.tracks(tracks, matching: "")
+        // The aggregate playlist's pinned track (「随机封面」) always leads,
+        // so a reload keeps it — and its cover — on top.
+        let queue = aggregatePlaylist
+            ? AggregateLikedPlaylist.pinnedFirst(sort.tracks(tracks, matching: ""), pinnedID: pinnedTrackID)
+            : sort.tracks(tracks, matching: "")
+        // Cover follows the merged queue: first track that has one, no heart.
+        let cover = AggregateLikedPlaylist.firstCover(in: queue)
+        let title = aggregatePlaylist
+            ? AggregateLikedPlaylist.displayName(custom: aggregateCustomName)
+            : String(localized: "我喜欢的音乐")
         let displayed = MusicLibrarySort.filter(queue, matching: filter)
         let isLoading = shown.contains { $0.content.isLoading } && tracks.isEmpty
         let error = shown.compactMap { source in
@@ -77,8 +100,8 @@ struct LikedSongsView: View {
             if isLoading && provider == nil {
                 MusicLibraryHeaderSkeleton(showsSaveButton: false)
             } else {
-                MusicLibraryHeader(title: String(localized: "我喜欢的音乐"), icon: "heart.fill",
-                                   tracks: tracks, subtitle: provider?.name ?? String(localized: "全部平台"),
+                MusicLibraryHeader(title: title, icon: "heart.fill",
+                                   tracks: queue, subtitle: provider?.name ?? String(localized: "全部平台"),
                                    filter: $filter, sort: $sort,
                                    historySource: aggregatePlaylist ? nil : $selection,
                                    historyProviders: aggregatePlaylist ? [] : lists.map(\.provider),
@@ -86,6 +109,9 @@ struct LikedSongsView: View {
                                                 String(localized: "红心来源"), "likedSourceMenu"),
                                    sync: aggregatePlaylist ? { sync(shown) } : nil,
                                    isSyncing: isSyncing,
+                                   coverURL: aggregatePlaylist ? cover : nil,
+                                   rename: aggregatePlaylist ? { beginRename() } : nil,
+                                   randomCover: aggregatePlaylist ? { randomizeCover(from: queue) } : nil,
                                    showSearch: $showSearch) {
                     if let single {
                         player.play(tracks: queue, source: .playlist(single.summary.id),
@@ -128,11 +154,23 @@ struct LikedSongsView: View {
         #endif
         .environment(\.trackVersions, provider == nil && shown.count > 1 ? Self.platforms(tracks) : [:])
         .loadingCrossfade(isLoading)
-        .phoneCoverFlow(title: String(localized: "我喜欢的音乐"), tracks: queue, isLoading: isLoading, cover: nil,
+        .phoneCoverFlow(title: title, tracks: queue, isLoading: isLoading, cover: aggregatePlaylist ? cover : nil,
                         source: single.map { .playlist($0.summary.id) } ?? .none,
                         context: single.map { .playlist(id: $0.summary.id, name: $0.summary.name) })
-        .musicLibraryArtworkBackground(tracks.first?.album.picUrl)
-        .musicLibraryNavigationTitle(String(localized: "我喜欢的音乐"), enabled: trackLayout.usesPanel)
+        .musicLibraryArtworkBackground(aggregatePlaylist ? cover : tracks.first?.album.picUrl)
+        .musicLibraryNavigationTitle(title, enabled: trackLayout.usesPanel)
+        // Keep the library card's cover in step with the merged queue.
+        .onAppear { rememberAggregateCover(cover) }
+        .onChange(of: cover) { rememberAggregateCover($0) }
+        .alert("修改名称", isPresented: $showRename) {
+            TextField("我喜欢的音乐", text: $renameText)
+            Button("保存") {
+                aggregateCustomName = renameText.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("留空恢复默认名称「\(AggregateLikedPlaylist.defaultName)」。")
+        }
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         .scrollDismissesKeyboard(.interactively)
@@ -145,6 +183,28 @@ struct LikedSongsView: View {
         .safeAreaInset(edge: .top) {
             PanelRefreshFailure(message: tracks.isEmpty || error.isEmpty ? nil : error) { Task { await load(shown) } }
         }
+    }
+
+    private func beginRename() {
+        renameText = aggregateCustomName
+        showRename = true
+    }
+
+    private func rememberAggregateCover(_ cover: String?) {
+        guard aggregatePlaylist, let cover, cover != aggregateStoredCover else { return }
+        aggregateStoredCover = cover
+    }
+
+    /// 「随机封面」: a random track with a cover is pinned to the top of the
+    /// merged queue (persisted by track id), so its cover leads here and on
+    /// the library card until the next random pick.
+    private func randomizeCover(from queue: [Track]) {
+        let withCover = queue.filter { AggregateLikedPlaylist.firstCover(in: [$0]) != nil }
+        let candidates = withCover.filter { String($0.id) != pinnedTrackID }
+        guard let pick = (candidates.isEmpty ? withCover : candidates).randomElement() else { return }
+        pinnedTrackID = String(pick.id)
+        rememberAggregateCover(AggregateLikedPlaylist.firstCover(in: [pick]))
+        ToastCenter.shared.show(String(localized: "已随机更换封面"))
     }
 
     /// Manual sync from the more menu: refetch every platform's liked list.
