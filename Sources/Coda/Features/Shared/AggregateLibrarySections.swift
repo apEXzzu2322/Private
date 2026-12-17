@@ -660,7 +660,7 @@ struct AggregateLibrarySections: View {
     /// menu and rename as in the merged grid.
     private var aggregateShelf: some View {
         VStack(alignment: .leading, spacing: sectionSpacing) {
-            AggregateSectionHeader(count: 1) { openDestination(.aggregateLiked) }
+            AggregateRoamSectionHeader(count: 1) { openDestination(.aggregateLiked) }
                 .padding(.horizontal, inset)
             aggregateCard
                 .frame(width: Theme.Layout.cardSize, alignment: .leading)
@@ -1041,8 +1041,10 @@ private struct PlatformSectionHeader: View {
 }
 
 /// The 「聚合漫游」 group's header, drawn exactly like a platform's: the mark,
-/// the name and a chevron opening the aggregate liked playlist.
-private struct AggregateSectionHeader: View {
+/// the name and a chevron opening the aggregate liked playlist. Named apart
+/// from the home page's `AggregateSectionHeader` (provider/title) so the
+/// two declarations never collide.
+private struct AggregateRoamSectionHeader: View {
     let count: Int
     let action: () -> Void
     @State private var isHovering = false

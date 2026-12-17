@@ -118,13 +118,16 @@ struct NowPlayingArtworkSwipe<Content: View>: View {
     }
 
     private func springBack(velocity vx: CGFloat) {
-        // Spring initial velocity is relative to the remaining distance.
-        let remaining = max(abs(offset), 1)
-        let initialVelocity = min(max(-vx / remaining, -2.5), 2.5)
+        // Interpolating-spring initial velocity is relative to the
+        // remaining distance (velocity / distance), as in CoverFlowView.
+        // Stiffness/damping match response 0.42, dampingFraction 0.82.
+        let distance = -offset
+        let initialVelocity = distance == 0 ? 0
+            : min(max(Double(vx / distance), -10), 10)
         settleGeneration += 1
         let generation = settleGeneration
-        withAnimation(.spring(response: 0.42, dampingFraction: 0.82,
-                              initialVelocity: initialVelocity)) {
+        withAnimation(.interpolatingSpring(mass: 1, stiffness: 224, damping: 24.5,
+                                           initialVelocity: initialVelocity)) {
             publish(0)
         }
         scheduleSettleEnd(generation: generation, after: 0.45)
@@ -207,7 +210,10 @@ struct ArtworkSwipeTransform: ViewModifier, Animatable {
 
     func body(content: Content) -> some View {
         // `offset` here is the presentation value while an animation runs.
-        presentationBox?.presentationOffset = offset
+        // A `let` statement, not a bare assignment: this body is a
+        // ViewBuilder, where an assignment expression would be read as a
+        // `()` view.
+        let _ = { presentationBox?.presentationOffset = offset }()
         let fraction = min(abs(offset) / max(cardWidth, 1), 1)
         content
             .scaleEffect(1 - fraction * 0.05)
