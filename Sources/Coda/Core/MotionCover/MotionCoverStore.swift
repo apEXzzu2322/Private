@@ -110,8 +110,11 @@ final class MotionCoverStore {
     /// Whether the file is a structurally complete MP4: top-level
     /// boxes tile the file, starting with `ftyp` (or `styp`, the
     /// segment-type header some Apple variants lead with) and
-    /// including a completed `moov` (or `moof` in a fragmented
-    /// segment) plus a completed `mdat`. Catches zero-byte,
+    /// including a completed `moov` plus a completed `mdat`. A
+    /// `moof` never substitutes for `moov`: a fragment without the
+    /// init segment's `moov` is not playable on its own, however
+    /// complete its `mdat` is (fragmented files that do carry
+    /// `moov` alongside their `moof`s pass as usual). Catches zero-byte,
     /// truncated and garbage targets without decoding anything,
     /// without misjudging playable variants: once both required
     /// boxes are complete, trailing padding — a sub-header stub,
@@ -125,10 +128,10 @@ final class MotionCoverStore {
         guard let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value,
               size >= 8 else { return false }
         var offset: Int64 = 0
-        var sawIndex = false, sawMdat = false, first = true
+        var sawMoov = false, sawMdat = false, first = true
         while offset < size {
             let remaining = size - offset
-            let complete = sawIndex && sawMdat
+            let complete = sawMoov && sawMdat
             // Trailing stub too short for a box header, after the
             // video itself is complete: alignment padding.
             if complete, remaining < 8 { return true }
@@ -163,11 +166,11 @@ final class MotionCoverStore {
             guard boxSize >= 8, boxSize <= remaining else { return false }
             // Only a fully tiled box counts: a header whose payload
             // runs past the end is a truncation, not a video.
-            if type == "moov" || type == "moof" { sawIndex = true }
+            if type == "moov" { sawMoov = true }
             if type == "mdat" { sawMdat = true }
             offset += boxSize
         }
-        return offset == size && sawIndex && sawMdat
+        return offset == size && sawMoov && sawMdat
     }
 
     /// Whether every byte in `from..<to` is zero (trailing fill),

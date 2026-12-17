@@ -36,6 +36,11 @@ final class AggregateMode: ObservableObject {
     /// platforms for playback, home shelves, the library and search results.
     @Published private(set) var order: [MusicProvider]
     private var gates: [MusicProvider: PanelRefreshGate] = [:]
+    /// Providers with an edit-triggered reload claimed or running
+    /// (see `reloadAfterEdit`), and those edited again while one
+    /// was pending, owing exactly one coalesced extra pass.
+    private var editedReloads: Set<MusicProvider> = []
+    private var editedReloadAgain: Set<MusicProvider> = []
     private var pendingLikes: Set<Int> = []
     private var account: AccountStore { .shared }
     private var manager: MusicAccountManager { .shared }
@@ -242,7 +247,11 @@ final class AggregateMode: ObservableObject {
     /// Loads the other platforms side by side; a slow one never holds back the rest.
     func refresh(force: Bool = false) async {
         manager.restoreInactiveSessions()
-        let active = providers.filter { $0 != account.provider }
+        // A provider whose edit reload is already claimed is fetching
+        // the same post-edit library with force; loading it here too
+        // (the edit paths reach this via `refreshLibrary(force:)`)
+        // would only duplicate that fetch.
+        let active = providers.filter { $0 != account.provider && !editedReloads.contains($0) }
         // The base platform's cached library is kept, not dropped: when the
         // order rotates away and back, `changeProvider` seeds from it, so
         // its shelf (汽水 especially, whose list is slow to refetch) shows
@@ -255,7 +264,10 @@ final class AggregateMode: ObservableObject {
     }
 
     private func load(_ provider: MusicProvider, force: Bool) async {
-        guard let userID = userID(of: provider) else { return }
+        // Checked here as well as by callers: a platform disabled
+        // after a reload was claimed must not be fetched, nor its
+        // library resurrected below.
+        guard isEnabled(provider), let userID = userID(of: provider) else { return }
         if libraries[provider]?.userID != userID { libraries[provider] = Library(userID: userID) }
         let gate = gates[provider] ?? PanelRefreshGate()
         gates[provider] = gate
@@ -450,9 +462,34 @@ final class AggregateMode: ObservableObject {
     private func edited(_ provider: MusicProvider) {
         let wasLoading = loadingProviders.contains(provider)
         gates[provider]?.invalidate()
-        guard provider != account.provider, let library = libraries[provider],
+        guard isEnabled(provider), provider != account.provider, let library = libraries[provider],
               wasLoading || !library.playlistsLoaded || !library.likedLoaded else { return }
-        Task { await load(provider, force: true) }
+        reloadAfterEdit(provider)
+    }
+
+    /// Claims the provider synchronously, before spawning, so the
+    /// several edit paths that can fire for one edit (`edited`,
+    /// `reloadDiscardedFirstLoads`, `refreshLibrary(force:)`)
+    /// share a single force load instead of each starting one —
+    /// a spawned `Task` alone would not be visible to the next
+    /// path until it happened to run. A further edit while the
+    /// reload is pending invalidates its gate (see `edited`), so
+    /// it owes one coalesced extra pass, not one per edit.
+    private func reloadAfterEdit(_ provider: MusicProvider) {
+        guard isEnabled(provider), provider != account.provider else { return }
+        guard editedReloads.insert(provider).inserted else {
+            editedReloadAgain.insert(provider)
+            return
+        }
+        Task {
+            repeat {
+                editedReloadAgain.remove(provider)
+                await load(provider, force: true)
+            } while editedReloadAgain.contains(provider)
+                && isEnabled(provider) && provider != account.provider
+            editedReloadAgain.remove(provider)
+            editedReloads.remove(provider)
+        }
     }
 
     /// Same rescue for every platform at once, for edits that
@@ -463,10 +500,15 @@ final class AggregateMode: ObservableObject {
     /// reloading (gate busy) or fully loaded are left alone.
     func reloadDiscardedFirstLoads() {
         for (provider, library) in libraries where provider != account.provider {
-            guard gates[provider]?.isBusy != true,
+            // Not a new edit, so a provider whose edit reload is
+            // already claimed is left to that reload alone — going
+            // through `reloadAfterEdit` would mark it for a second,
+            // duplicate pass. Disabled platforms are not refetched.
+            guard isEnabled(provider), !editedReloads.contains(provider),
+                  gates[provider]?.isBusy != true,
                   loadingProviders.contains(provider)
                     || !library.playlistsLoaded || !library.likedLoaded else { continue }
-            Task { await load(provider, force: true) }
+            reloadAfterEdit(provider)
         }
     }
 }

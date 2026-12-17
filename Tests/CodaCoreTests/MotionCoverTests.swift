@@ -172,8 +172,13 @@ struct MotionCoverTests {
             ("no-mdat.mp4", box("ftyp", payload: 8) + box("moov"), false),
             // Segment-type header variants are playable, not corrupt.
             ("styp.mp4", box("styp", payload: 8) + box("moov") + box("mdat", payload: 4), true),
-            ("styp-moof.mp4", box("styp", payload: 8) + box("moof") + box("mdat", payload: 4), true),
+            // A `moof` alone never substitutes for `moov`: a fragment
+            // without the init segment is not playable standalone.
+            ("styp-moof.mp4", box("styp", payload: 8) + box("moof") + box("mdat", payload: 4), false),
+            ("ftyp-moof.mp4", box("ftyp", payload: 8) + box("moof") + box("mdat", payload: 4), false),
             ("styp-no-mdat.mp4", box("styp", payload: 8) + box("moof"), false),
+            // Fragmented files carrying `moov` as well are fine.
+            ("fragmented.mp4", box("styp", payload: 8) + box("moov") + box("moof") + box("mdat", payload: 4), true),
             // Trailing padding after a complete video.
             ("pad-stub.mp4", valid + Data(repeating: 0, count: 3), true),
             ("pad-zeros.mp4", valid + Data(repeating: 0, count: 64), true),
