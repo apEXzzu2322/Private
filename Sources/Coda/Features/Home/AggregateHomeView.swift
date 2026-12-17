@@ -36,7 +36,8 @@ struct AggregateHomeView: View {
                     if mode.browsingProviders.isEmpty {
                         emptyPage
                     } else {
-                        AggregateFeaturedRow(slots: slots, resetKey: providerKey)
+                        AggregateFeaturedRow(slots: slots, resetKey: providerKey,
+                                             background: Theme.LikedMusic.background(colorScheme))
                             .equatable()
                             .pageSection(kind: "home-featured", estimatedHeight: 380)
                             .pageHeaderTopPadding(8)
@@ -104,17 +105,19 @@ struct AggregateHomeView: View {
 /// 「专属精选推荐」: one row of tall cards across all platforms.
 private struct AggregateFeaturedRow: View, Equatable {
     static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.slots == rhs.slots && lhs.resetKey == rhs.resetKey
+        lhs.slots == rhs.slots && lhs.resetKey == rhs.resetKey && lhs.background == rhs.background
     }
 
     private let slots: [AggregateFeatureSlot]
     private let resetKey: String
+    private let background: Color
     private var phoneLayout = PhonePageLayout()
 
     /// Before the first platform's page exists, the row is all placeholders.
-    init(slots: [AggregateFeatureSlot], resetKey: String) {
+    init(slots: [AggregateFeatureSlot], resetKey: String, background: Color) {
         self.slots = slots.isEmpty ? (0..<5).map { .placeholder(id: "initial\($0)") } : slots
         self.resetKey = resetKey
+        self.background = background
     }
 
     var body: some View {
@@ -142,6 +145,12 @@ private struct AggregateFeaturedRow: View, Equatable {
             }
             .compatScrollClipDisabled()
         }
+        // Opaque backing in the page background color: the pull-to-
+        // refresh spinner sits under the transparent page content,
+        // and without this it showed through the 12pt gaps between
+        // cards while the row was swiped sideways. The spinner
+        // above the cards stays visible, as it should.
+        .background(background)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("aggregateFeaturedRow")
     }
