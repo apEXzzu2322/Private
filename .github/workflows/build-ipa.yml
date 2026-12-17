@@ -14,7 +14,7 @@ on:
         default: "0.1.7"
 
 permissions:
-  contents: read
+  contents: write
 
 env:
   # 与原仓库 ci.yml / release.yml 相同的固定 Xcode；runner 没有时回退默认。
@@ -45,7 +45,7 @@ jobs:
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
             MARKETING_VERSION="${{ inputs.version }}" \
             CURRENT_PROJECT_VERSION="${{ github.run_number }}" \
-            build
+            build 2>&1 | tee "$GITHUB_WORKSPACE/build.log"; test ${PIPESTATUS[0]} -eq 0
 
       - name: Package IPA
         run: |
@@ -62,3 +62,11 @@ jobs:
           name: Coda-iOS-${{ inputs.version }}-ipa
           path: dist/*.ipa
           if-no-files-found: error
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
