@@ -928,8 +928,9 @@ struct InlineDownloadSection: View {
     }
 
     private func sourceRow(id: String, title: String) -> some View {
-        InlineMoreMenuRow(title: title, indent: 38, chevron: true,
-                          expanded: expandedSourceID == id) {
+        InlineMoreMenuRow(title: title, chevron: true,
+                          expanded: expandedSourceID == id,
+                          indent: 38) {
             withAnimation(.spring(response: 0.38, dampingFraction: 0.86)) {
                 expandedSourceID = expandedSourceID == id ? nil : id
             }
@@ -960,8 +961,9 @@ struct InlineDownloadSection: View {
         case .loaded(let options):
             ForEach(Array(options.enumerated()), id: \.offset) { _, option in
                 InlineMoreMenuRow(
-                    title: officialTitle(option), indent: 54,
-                    checked: downloadedQualities.contains(option.quality)) {
+                    title: officialTitle(option),
+                    checked: downloadedQualities.contains(option.quality),
+                    indent: 54) {
                     MeteredDownloadCenter.shared.downloadFromMenu(
                         track: track, quality: option.quality, preferOfficial: true)
                     onDismiss()
@@ -1032,8 +1034,9 @@ struct InlineDownloadSection: View {
             "\(row.platformName) · \(tier) · 查询中…"
         }
         return InlineMoreMenuRow(
-            title: title, indent: 54,
+            title: title,
             checked: found.map { downloadedQualities.contains($0.quality) } ?? false,
+            indent: 54,
             isDisabled: found == nil) {
             guard let found else { return }
             MeteredDownloadCenter.shared.downloadFromMenu(
@@ -1087,8 +1090,8 @@ struct InlineDownloadSection: View {
                     }
                 }
                 InlineMoreMenuRow(title: String(localized: "取消下载"),
-                                  systemImage: "xmark", indent: 0,
-                                  destructive: true) {
+                                  systemImage: "xmark",
+                                  destructive: true, indent: 0) {
                     Task { await DownloadManager.shared.cancel(jobID) }
                     onDismiss()
                 }
@@ -1107,16 +1110,16 @@ struct InlineDownloadSection: View {
                     ForEach(management.assets) { asset in
                         InlineMoreMenuRow(
                             title: String(localized: "移除\(asset.displayQuality)（\(asset.formattedSize)）"),
-                            systemImage: "trash", indent: 0,
-                            destructive: true) {
+                            systemImage: "trash",
+                            destructive: true, indent: 0) {
                             Task { await DownloadManager.shared.deleteLocalAudio(assetID: asset.id, trackID: track.id) }
                             onDismiss()
                         }
                     }
                 } else {
                     InlineMoreMenuRow(title: String(localized: "移除下载"),
-                                      systemImage: "trash", indent: 0,
-                                      destructive: true) {
+                                      systemImage: "trash",
+                                      destructive: true, indent: 0) {
                         Task { await DownloadManager.shared.deleteLocalAudio(trackID: track.id) }
                         onDismiss()
                     }

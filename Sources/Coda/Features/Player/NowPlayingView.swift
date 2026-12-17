@@ -2977,8 +2977,8 @@ private struct LyricsSourceInlineSection: View {
             ForEach(model.currentSources) { source in
                 InlineMoreMenuRow(
                     title: source.title,
-                    indent: 38,
                     checked: source == model.snapshot.selected,
+                    indent: 38,
                     isDisabled: model.snapshot.withoutLyrics.contains(source)) {
                     Task { await PlayerService.shared.selectLyricsSource(source) }
                     onDismiss()
@@ -3018,8 +3018,9 @@ private struct StudioPresetInlineSection: View {
                           action: onToggle)
             .accessibilityIdentifier("studioPresetMenu")
         if expanded {
-            InlineMoreMenuRow(title: String(localized: "关闭"), indent: 38,
-                              checked: !model.snapshot.enabled) {
+            InlineMoreMenuRow(title: String(localized: "关闭"),
+                              checked: !model.snapshot.enabled,
+                              indent: 38) {
                 controller.enabled = false
                 onDismiss()
             }
@@ -3036,8 +3037,9 @@ private struct StudioPresetInlineSection: View {
     }
 
     private func presetRow(id: String, name: String) -> some View {
-        InlineMoreMenuRow(title: name, indent: 38,
-                          checked: model.snapshot.checkedPresetID == id) {
+        InlineMoreMenuRow(title: name,
+                          checked: model.snapshot.checkedPresetID == id,
+                          indent: 38) {
             if controller.presetID != id { controller.presetID = id }
             if !controller.enabled { controller.enabled = true }
             onDismiss()

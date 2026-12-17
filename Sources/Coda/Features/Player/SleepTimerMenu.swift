@@ -130,7 +130,7 @@ struct SleepTimerInlineSection: View {
             }
             if sleepTimer.state.isActive {
                 InlineMoreMenuRow(title: String(localized: "取消睡眠定时"),
-                                  indent: 38, destructive: true) {
+                                  destructive: true, indent: 38) {
                     sleepTimer.cancel()
                     onDismiss()
                 }

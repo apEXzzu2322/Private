@@ -391,7 +391,8 @@ actor LockScreenArtworkVideoEncoder {
             font, fontSize, nil, .traitBold, .traitBold) {
             font = boldFont
         }
-        let attributed = CFAttributedStringCreateMutable(nil, 0)
+        guard let attributed = CFAttributedStringCreateMutable(nil, 0)
+        else { return }
         CFAttributedStringReplaceString(
             attributed, CFRange(location: 0, length: 0), text as CFString)
         let range = CFRange(location: 0, length: (text as NSString).length)
@@ -402,8 +403,8 @@ actor LockScreenArtworkVideoEncoder {
             CGColor(red: 1, green: 1, blue: 1, alpha: alpha))
         var line = CTLineCreateWithAttributedString(attributed)
         let maxWidth = width - 120
-        if CTLineGetTypographicBounds(line, nil, nil, nil) > Double(maxWidth) {
-            let ellipsisText = CFAttributedStringCreateMutable(nil, 0)
+        if CTLineGetTypographicBounds(line, nil, nil, nil) > Double(maxWidth),
+           let ellipsisText = CFAttributedStringCreateMutable(nil, 0) {
             CFAttributedStringReplaceString(
                 ellipsisText, CFRange(location: 0, length: 0), "…" as CFString)
             CFAttributedStringSetAttribute(
