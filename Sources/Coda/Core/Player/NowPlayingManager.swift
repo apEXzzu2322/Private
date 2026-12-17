@@ -66,12 +66,46 @@ final class NowPlayingManager {
     /// instead of still-then-motion in two visible swaps. Flushed
     /// by the dynamic outcome or a short timeout, whichever first.
     private struct StagedStaticArtwork {
+        let id: UUID
+        let trackID: Int
         let image: UIImage
         let preview: UIImage
+        let previewData: Data
         let data: Data
+        let coverIdentifier: String
+        let title: String
+        let artist: String
     }
     private var stagedStaticArtwork: StagedStaticArtwork?
     private var stagedStaticTimeoutTask: Task<Void, Never>?
+    /// The static 3:4 artwork currently backing the Lock Screen
+    /// (or, mid-transition, its destination): the source frame a
+    /// track-change transition slides out. Cleared whenever a
+    /// motion video or no artwork owns the slot, so a transition
+    /// never slides out a cover that is not on screen.
+    private struct PublishedStaticLockScreen {
+        let trackID: Int
+        let preview: UIImage
+        let previewData: Data
+        let coverIdentifier: String
+        let title: String
+        let artist: String
+    }
+    private var publishedStaticLockScreen: PublishedStaticLockScreen?
+    /// Transition encode in flight for a staged cover, identified
+    /// by the staged artwork's id so a superseded encode can tell
+    /// it no longer owns the commit.
+    private var transitionEncodeTask: Task<Void, Never>?
+    private var transitionEncodeStagedID: UUID?
+    /// After a transition publishes, the plain static artwork is
+    /// swapped in once the animation has had time to play: the
+    /// transition's preview is the *previous* cover (it must match
+    /// the video's first frame), so leaving it published would
+    /// strand that cover wherever the system shows the preview
+    /// instead of the video, and the video would loop the
+    /// transition. The staged cover is kept for the swap.
+    private var transitionSettleTask: Task<Void, Never>?
+    private var transitionSettleStaged: StagedStaticArtwork?
     /// Warms the next song's cover + 3:4 preview after the current
     /// song's artwork is up, so a skip replaces fullscreen artwork
     /// in one step instead of waiting on fetch + framing.
@@ -347,6 +381,10 @@ final class NowPlayingManager {
         stagedStaticArtwork = nil
         stagedStaticTimeoutTask?.cancel()
         stagedStaticTimeoutTask = nil
+        // A pending transition/settle belongs to the previous
+        // switch; the held artwork (and `publishedStaticLockScreen`
+        // as its source frame) carries over to this one.
+        cancelTransitionWork()
         staticOutcome = track.album.picUrl == nil ? .unavailable : .pending
         dynamicOutcome = motion ? .pending : .notApplicable
         if #available(iOS 26.0, *), !fullScreen,
@@ -566,6 +604,8 @@ final class NowPlayingManager {
         stagedStaticArtwork = nil
         stagedStaticTimeoutTask?.cancel()
         stagedStaticTimeoutTask = nil
+        cancelTransitionWork()
+        publishedStaticLockScreen = nil
         staticOutcome = .notApplicable
         dynamicOutcome = .notApplicable
         if #available(iOS 26.0, *) {
@@ -660,9 +700,18 @@ final class NowPlayingManager {
         // branch below removed it — a fullscreen flash on the
         // way out. Only its square carries over, unpublished,
         // and the single publish below shows it.
+        // A preference flip is not a track change: no transition
+        // animation, and any transition encode in flight for the
+        // staged cover is superseded by the commit below.
+        transitionEncodeTask?.cancel()
+        transitionEncodeTask = nil
+        transitionEncodeStagedID = nil
+        var committedStaged = false
         if let staged = stagedStaticArtwork {
             if lockScreenFullScreenSupported, representedTrack != nil, !info.isEmpty {
-                commitStagedStaticArtwork(generation: artworkGeneration)
+                commitStagedStaticArtwork(
+                    generation: artworkGeneration, allowTransition: false)
+                committedStaged = true
             } else {
                 stagedStaticArtwork = nil
                 stagedStaticTimeoutTask?.cancel()
@@ -672,6 +721,24 @@ final class NowPlayingManager {
                         boundsSize: staged.image.size) { _ in staged.image }
                     squareArtworkGeneration = artworkGeneration
                 }
+            }
+        }
+        // A transition still awaiting its settle swap must not be
+        // stranded by the generation bump (its preview is the
+        // previous cover). Settle it now while fullscreen stays
+        // on; if fullscreen is turning off, the removal below
+        // clears it. Skipped when a staged cover was just
+        // committed over it — that publish already replaced it.
+        if let settleStaged = transitionSettleStaged {
+            if !committedStaged, lockScreenFullScreenSupported,
+               representedTrack != nil, !info.isEmpty,
+               dynamicTallGeneration != artworkGeneration {
+                settleTransitionArtwork(
+                    staged: settleStaged, generation: artworkGeneration)
+            } else {
+                transitionSettleTask?.cancel()
+                transitionSettleTask = nil
+                transitionSettleStaged = nil
             }
         }
         let oldGeneration = artworkGeneration
@@ -787,6 +854,11 @@ final class NowPlayingManager {
         lockScreenArtworkRequest?.cancel()
         lockScreenArtworkRequest = nil
         staticTallGeneration = nil
+        // No static tall artwork on screen any more: no transition
+        // may slide out from it, and a pending settle must not
+        // republish it after this removal.
+        cancelTransitionWork()
+        publishedStaticLockScreen = nil
         info.removeValue(forKey: MPNowPlayingInfoProperty3x4AnimatedArtwork)
         if !keepSquareAnimated {
             info.removeValue(forKey: MPNowPlayingInfoProperty1x1AnimatedArtwork)
@@ -910,7 +982,11 @@ final class NowPlayingManager {
             return
         }
         stagedStaticArtwork = StagedStaticArtwork(
-            image: decodedSquare, preview: preview, data: data)
+            id: UUID(), trackID: track.id,
+            image: decodedSquare, preview: preview, previewData: previewData,
+            data: data,
+            coverIdentifier: LockScreenArtworkStore.identifier(data: data),
+            title: track.name, artist: track.artistNames)
         staticOutcome = .ready
         if dynamicOutcome == .pending, dynamicExpectedFast {
             // A cached motion video is about to claim the 3:4 slot
@@ -935,12 +1011,223 @@ final class NowPlayingManager {
         commitStagedStaticArtwork(generation: generation)
     }
 
+    /// Commits a prepared still cover. On a track change with the
+    /// previous song's static fullscreen artwork still held, the
+    /// cover first goes through the transition encode: the held
+    /// artwork stays published untouched while the transition
+    /// video is prepared (however long the new cover took to
+    /// load, it is fully ready before anything swaps), then the
+    /// transition publishes in one assignment. Any failure,
+    /// timeout, or ineligibility falls back to the plain static
+    /// publish below, exactly as before transitions existed.
+    /// A real tall motion video always outranks the transition:
+    /// while one is expected fast the staged cover already waits
+    /// for it, and if it lands during the encode it consumes the
+    /// staged cover and the encode's result is discarded.
+    @available(iOS 26.0, *)
+    private func commitStagedStaticArtwork(
+        generation: Int, allowTransition: Bool = true
+    ) {
+        guard artworkGeneration == generation,
+              let staged = stagedStaticArtwork else { return }
+        if transitionEncodeStagedID == staged.id {
+            // Already encoding this cover's transition; the encode
+            // task owns the commit (dynamic resolution and the
+            // staged timeout both funnel through here).
+            return
+        }
+        guard allowTransition,
+              let published = publishedStaticLockScreen,
+              published.trackID != staged.trackID,
+              published.coverIdentifier != staged.coverIdentifier,
+              info[MPNowPlayingInfoProperty3x4AnimatedArtwork] != nil,
+              dynamicTallGeneration != generation,
+              !UIAccessibility.isReduceMotionEnabled,
+              !ProcessInfo.processInfo.isLowPowerModeEnabled,
+              ProcessInfo.processInfo.thermalState == .nominal
+                || ProcessInfo.processInfo.thermalState == .fair
+        else {
+            commitStagedStaticArtworkNow(generation: generation)
+            return
+        }
+        let spec = LockScreenArtworkTransitionSpec(
+            fromPreviewData: published.previewData,
+            toPreviewData: staged.previewData,
+            fromTitle: published.title, fromArtist: published.artist,
+            toTitle: staged.title, toArtist: staged.artist)
+        let fromPreview = published.preview
+        transitionEncodeStagedID = staged.id
+        transitionEncodeTask = Task(priority: .userInitiated) { [weak self] in
+            let url = await Self.prepareTransitionWithTimeout(spec: spec)
+            guard let self else { return }
+            if self.transitionEncodeStagedID == staged.id {
+                self.transitionEncodeStagedID = nil
+                self.transitionEncodeTask = nil
+            }
+            // Rapid skips, a motion video, a preference flip or a
+            // stop may have superseded this cover while encoding:
+            // only the still-staged cover of the current
+            // generation may publish, so covers never cross.
+            guard !Task.isCancelled,
+                  self.artworkGeneration == generation,
+                  self.stagedStaticArtwork?.id == staged.id else { return }
+            if let url, self.dynamicTallGeneration != generation {
+                self.publishTransitionArtwork(
+                    url: url, spec: spec, fromPreview: fromPreview,
+                    staged: staged, generation: generation)
+            } else {
+                self.commitStagedStaticArtworkNow(generation: generation)
+            }
+        }
+    }
+
+    /// Bounded transition encode: a slow or stuck encode must not
+    /// strand the previous cover — past the timeout the plain
+    /// static publish happens instead.
+    @available(iOS 26.0, *)
+    private nonisolated static func prepareTransitionWithTimeout(
+        spec: LockScreenArtworkTransitionSpec
+    ) async -> URL? {
+        try? await withThrowingTaskGroup(of: URL.self) { group in
+            group.addTask {
+                try await LockScreenArtworkStore.shared
+                    .prepareTransition(spec: spec)
+            }
+            group.addTask {
+                try await Task.sleep(for: .seconds(5))
+                throw URLError(.timedOut)
+            }
+            defer { group.cancelAll() }
+            guard let url = try await group.next() else {
+                throw URLError(.cannotCreateFile)
+            }
+            return url
+        }
+    }
+
+    /// Publishes the encoded transition in one assignment: square
+    /// cover, transition 3:4 (preview = previous cover, matching
+    /// the video's first frame) and any deferred 1:1 move
+    /// together. Then schedules the settle swap to the plain
+    /// static artwork.
+    @available(iOS 26.0, *)
+    private func publishTransitionArtwork(
+        url: URL, spec: LockScreenArtworkTransitionSpec,
+        fromPreview: UIImage, staged: StagedStaticArtwork, generation: Int
+    ) {
+        guard artworkGeneration == generation,
+              stagedStaticArtwork?.id == staged.id,
+              dynamicTallGeneration != generation else { return }
+        stagedStaticArtwork = nil
+        stagedStaticTimeoutTask?.cancel()
+        stagedStaticTimeoutTask = nil
+        let artwork = MPMediaItemAnimatedArtwork(
+            artworkID: "transition-"
+                + LockScreenArtworkStore.transitionIdentifier(spec: spec),
+            previewImageRequestHandler: { _ in fromPreview },
+            videoAssetFileURLRequestHandler: { _ in
+                FileManager.default.fileExists(atPath: url.path) ? url : nil
+            }
+        )
+        let previousRequest = lockScreenArtworkRequest
+        // The static request for the new cover is created by the
+        // settle swap; until then no lazy encode backs the slot.
+        lockScreenArtworkRequest = nil
+        info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(
+            boundsSize: staged.image.size) { _ in staged.image }
+        squareArtworkGeneration = generation
+        info[MPNowPlayingInfoProperty3x4AnimatedArtwork] = artwork
+        staticTallGeneration = generation
+        staticOutcome = .ready
+        if let pending = pendingDynamicSquareArtwork {
+            info[MPNowPlayingInfoProperty1x1AnimatedArtwork] = pending
+            dynamicSquareGeneration = generation
+            pendingDynamicSquareArtwork = nil
+        } else if dynamicSquareGeneration != generation {
+            info.removeValue(forKey: MPNowPlayingInfoProperty1x1AnimatedArtwork)
+        }
+        // The destination is the source frame for a further skip
+        // during the animation: the next transition slides out
+        // from this cover, not the one before it.
+        publishedStaticLockScreen = PublishedStaticLockScreen(
+            trackID: staged.trackID, preview: staged.preview,
+            previewData: staged.previewData,
+            coverIdentifier: staged.coverIdentifier,
+            title: staged.title, artist: staged.artist)
+        publishInfoForcing()
+        previousRequest?.cancel()
+        Task {
+            await LockScreenArtworkStore.shared.noteTransitionPublished(
+                url: url, generation: generation)
+        }
+        transitionSettleStaged = staged
+        transitionSettleTask?.cancel()
+        transitionSettleTask = Task { [weak self] in
+            // 0.9s of animation plus headroom for the system to
+            // request and start the video. Settling earlier could
+            // cut the transition mid-flight; much later strands
+            // the previous cover wherever the preview is shown
+            // instead of the video (Low Power, Reduce Motion
+            // flipping on, a surface that never loads video).
+            do { try await Task.sleep(for: .seconds(2.6)) } catch { return }
+            guard let self, !Task.isCancelled,
+                  self.artworkGeneration == generation,
+                  self.transitionSettleStaged?.id == staged.id,
+                  self.dynamicTallGeneration != generation,
+                  self.staticTallGeneration == generation else { return }
+            self.settleTransitionArtwork(staged: staged, generation: generation)
+        }
+    }
+
+    /// Swaps the transition artwork for the plain static 3:4 of
+    /// the same cover. The transition's final frame is that cover
+    /// full-frame, so the swap is visually seamless apart from
+    /// the drawn title fading with any system crossfade.
+    @available(iOS 26.0, *)
+    private func settleTransitionArtwork(
+        staged: StagedStaticArtwork, generation: Int
+    ) {
+        guard artworkGeneration == generation,
+              dynamicTallGeneration != generation else { return }
+        transitionSettleTask?.cancel()
+        transitionSettleTask = nil
+        transitionSettleStaged = nil
+        let preview = staged.preview
+        let request = LockScreenArtworkRequest(
+            id: UUID(), data: staged.data, generation: generation)
+        let artwork = MPMediaItemAnimatedArtwork(
+            artworkID: staged.coverIdentifier,
+            previewImageRequestHandler: { _ in preview },
+            videoAssetFileURLRequestHandler: { _ in await request.fileURL() }
+        )
+        lockScreenArtworkRequest = request
+        info[MPNowPlayingInfoProperty3x4AnimatedArtwork] = artwork
+        staticTallGeneration = generation
+        staticOutcome = .ready
+        publishInfoForcing()
+        let data = staged.data
+        Task {
+            await LockScreenArtworkStore.shared.noteArtworkPublished(
+                data: data, generation: generation)
+        }
+        scheduleLockScreenPrewarm(generation: generation)
+    }
+
+    private func cancelTransitionWork() {
+        transitionEncodeTask?.cancel()
+        transitionEncodeTask = nil
+        transitionEncodeStagedID = nil
+        transitionSettleTask?.cancel()
+        transitionSettleTask = nil
+        transitionSettleStaged = nil
+    }
+
     /// Publishes a prepared still cover in one `nowPlayingInfo`
     /// assignment: square, 3:4 preview and any deferred 1:1 motion
     /// artwork move together, so no intermediate square-only or
     /// placeholder state is ever published. No-op once consumed.
     @available(iOS 26.0, *)
-    private func commitStagedStaticArtwork(generation: Int) {
+    private func commitStagedStaticArtworkNow(generation: Int) {
         guard artworkGeneration == generation,
               let staged = stagedStaticArtwork else { return }
         stagedStaticArtwork = nil
@@ -955,7 +1242,7 @@ final class NowPlayingManager {
         let request = LockScreenArtworkRequest(
             id: UUID(), data: staged.data, generation: generation)
         let artwork = MPMediaItemAnimatedArtwork(
-            artworkID: LockScreenArtworkStore.identifier(data: staged.data),
+            artworkID: staged.coverIdentifier,
             previewImageRequestHandler: { _ in preview },
             videoAssetFileURLRequestHandler: { _ in await request.fileURL() }
         )
@@ -966,6 +1253,11 @@ final class NowPlayingManager {
         info[MPNowPlayingInfoProperty3x4AnimatedArtwork] = artwork
         staticTallGeneration = generation
         staticOutcome = .ready
+        publishedStaticLockScreen = PublishedStaticLockScreen(
+            trackID: staged.trackID, preview: staged.preview,
+            previewData: staged.previewData,
+            coverIdentifier: staged.coverIdentifier,
+            title: staged.title, artist: staged.artist)
         if let pending = pendingDynamicSquareArtwork {
             info[MPNowPlayingInfoProperty1x1AnimatedArtwork] = pending
             dynamicSquareGeneration = generation
@@ -991,6 +1283,9 @@ final class NowPlayingManager {
     private func publishSquareBesideDynamicTall(
         _ square: MPMediaItemArtwork, generation: Int
     ) {
+        // The motion video owns the tall slot; no static cover is
+        // on screen to transition from next time.
+        publishedStaticLockScreen = nil
         info[MPMediaItemPropertyArtwork] = square
         squareArtworkGeneration = generation
         staticOutcome = .ready
@@ -1044,7 +1339,31 @@ final class NowPlayingManager {
             guard let data, !Task.isCancelled,
                   self.artworkGeneration == generation else { return }
             // Cache hit inside: no framing runs for a known cover.
-            _ = try? await LockScreenArtworkStore.shared.previewData(from: data)
+            guard let previewData = try? await LockScreenArtworkStore.shared
+                .previewData(from: data),
+                  !Task.isCancelled,
+                  self.artworkGeneration == generation else { return }
+            // Also pre-encode the transition into that song, so a
+            // skip (or the natural advance) publishes it instantly
+            // instead of holding the old cover through an encode.
+            // Same guards as the commit path; a wrong guess only
+            // wastes this one short encode, and the cache key
+            // (both covers + titles) can never match a different
+            // switch. Skipped when a motion video owns the slot
+            // (no static source frame) or covers are identical.
+            guard let published = self.publishedStaticLockScreen,
+                  published.trackID == current.id,
+                  published.trackID != next.id,
+                  published.coverIdentifier
+                    != LockScreenArtworkStore.identifier(data: data),
+                  !UIAccessibility.isReduceMotionEnabled else { return }
+            let spec = LockScreenArtworkTransitionSpec(
+                fromPreviewData: published.previewData,
+                toPreviewData: previewData,
+                fromTitle: published.title, fromArtist: published.artist,
+                toTitle: next.name, toArtist: next.artistNames)
+            _ = try? await LockScreenArtworkStore.shared
+                .prepareTransition(spec: spec)
         }
     }
 
@@ -1149,6 +1468,11 @@ final class NowPlayingManager {
             if isTall {
                 self.dynamicOutcome = .tall
                 self.dynamicTallGeneration = generation
+                // The motion video outranks any transition: cancel
+                // its encode/settle so neither can publish over
+                // this, and clear the static source frame.
+                self.cancelTransitionWork()
+                self.publishedStaticLockScreen = nil
                 // The static encode (or held previous artwork) no
                 // longer backs the screen, and a held 1:1 from the
                 // previous song must not outlive it.

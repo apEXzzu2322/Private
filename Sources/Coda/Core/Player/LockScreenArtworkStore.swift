@@ -28,6 +28,10 @@ actor LockScreenArtworkStore {
     private static let maximumPreviewBytes = 30 * 1_024 * 1_024
 
     private let encoder = LockScreenArtworkVideoEncoder()
+    /// Separate encoder (own CIContext) so a transition encode
+    /// never queues behind — or blocks — preview framing and the
+    /// static encode on the shared encoder actor.
+    private let transitionEncoder = LockScreenArtworkVideoEncoder()
     private var activeRequest: UUID?
     private var activeFileURL: URL?
     /// Partial files an encode is writing right now. Clearing the image
@@ -225,6 +229,73 @@ actor LockScreenArtworkStore {
         return output
     }
 
+    nonisolated static func transitionIdentifier(
+        spec: LockScreenArtworkTransitionSpec
+    ) -> String {
+        var identity = Data("3x4-transition-1080x1440-h264-v1".utf8)
+        identity.append(spec.fromPreviewData)
+        identity.append(spec.toPreviewData)
+        identity.append(Data(
+            "\(spec.fromTitle)\u{1}\(spec.fromArtist)\u{1}\(spec.toTitle)\u{1}\(spec.toArtist)".utf8))
+        return SHA256.hash(data: identity)
+            .map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Encodes (or finds cached) the track-change transition video.
+    /// Unlike `prepare`, this never touches `activeRequest` /
+    /// `activeFileURL`: it runs while the previous song's artwork
+    /// is still published and the system may ask for that video at
+    /// any moment, and neither encode may invalidate the other.
+    /// The partial is registered so cache clearing cannot delete
+    /// it mid-write; the finished file joins the same 100 MiB LRU
+    /// pool (it is a plain `.mp4`) and is protected while on
+    /// screen via `noteTransitionPublished`.
+    func prepareTransition(
+        spec: LockScreenArtworkTransitionSpec
+    ) async throws -> URL {
+        try Task.checkCancellation()
+        let directory = CodaPaths.lockScreenArtworks
+        try FileManager.default.createDirectory(
+            at: directory, withIntermediateDirectories: true)
+        let key = Self.transitionIdentifier(spec: spec)
+        let output = directory.appendingPathComponent(key)
+            .appendingPathExtension("mp4")
+        if FileManager.default.fileExists(atPath: output.path) {
+            try? touch(output)
+            return output
+        }
+        let partial = directory.appendingPathComponent(UUID().uuidString)
+            .appendingPathExtension("partial")
+        activePartialURLs.insert(partial)
+        defer {
+            activePartialURLs.remove(partial)
+            removeIfPresent(partial)
+        }
+        try await transitionEncoder.encodeTransition(spec, to: partial)
+        try Task.checkCancellation()
+        let size = try partial.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+        guard size > 0, size <= Self.maximumVideoBytes else {
+            throw URLError(.dataLengthExceedsMaximum)
+        }
+        // A concurrent prepare of the same transition (pre-warm
+        // racing the skip itself) may have landed first.
+        if !FileManager.default.fileExists(atPath: output.path) {
+            try FileManager.default.moveItem(at: partial, to: output)
+        }
+        try? touch(output)
+        try? trim(directory: directory, protecting: output)
+        return output
+    }
+
+    /// The transition video just published: protect its file from
+    /// trimming/clearing until the settle swap replaces it with
+    /// the static artwork (which re-notes protection for itself).
+    func noteTransitionPublished(url: URL, generation: Int) {
+        guard generation >= protectionGeneration else { return }
+        protectionGeneration = generation
+        onScreenFileURL = url
+    }
+
     func deactivate(requestID: UUID) {
         guard activeRequest == requestID else { return }
         activeRequest = nil
@@ -294,7 +365,7 @@ actor LockScreenArtworkStore {
         )
     }
 
-    private func trim(directory: URL) throws {
+    private func trim(directory: URL, protecting: URL? = nil) throws {
         let files = try FileManager.default.contentsOfDirectory(
             at: directory,
             includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey]
@@ -307,7 +378,8 @@ actor LockScreenArtworkStore {
         }.sorted { $0.date < $1.date }
         var total = entries.reduce(0) { $0 + $1.size }
         for entry in entries where total > Self.maximumBytes
-            && entry.url != activeFileURL && entry.url != onScreenFileURL {
+            && entry.url != activeFileURL && entry.url != onScreenFileURL
+            && entry.url != protecting {
             try FileManager.default.removeItem(at: entry.url)
             total -= entry.size
         }

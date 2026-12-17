@@ -174,8 +174,32 @@ struct NowPlayingView: View {
             // was not shown by the frozen trio and must not be
             // marked as if it had been.
             let frozen = artworkSwipeOffset.frozen
-            let incoming = frozen.flatMap { $0.direction < 0 ? $0.next : $0.previous }
-            stillCoverShownTrackKey = incoming?.identityKey == key ? key : nil
+            let incoming = frozen?.incoming
+            let isArrival = frozen != nil && incoming == nil
+                && key != nil && key != frozen?.current?.identityKey
+            stillCoverShownTrackKey = incoming?.identityKey == key || isArrival ? key : nil
+            // Keep the swipe model's current snapshot in step here
+            // too: `loadArtwork` is keyed by artwork URL, so a
+            // same-album skip never re-ran it and the next commit
+            // froze the previous song as its outgoing card.
+            syncSwipeCurrentSnapshot()
+            guard let frozen, let key else { return }
+            if isArrival, let track = player.currentTrack {
+                // A no-preview commit's song finally loaded: hand
+                // it to the swipe so it pages in from the hold
+                // instead of swapping in over the outgoing card.
+                artworkSwipeOffset.noteArrival(
+                    arrivalSnapshot(track: track, key: key, direction: frozen.direction))
+            } else if let incoming, key != incoming.identityKey,
+                      key != frozen.current?.identityKey {
+                // The committed song failed to load and playback
+                // advanced past it (or auto-advance / a button skip
+                // landed mid-settle): the frozen trio no longer
+                // describes the playing song, so reset the swipe
+                // clean instead of landing it over the wrong track
+                // and carrying the residue into every later swipe.
+                artworkSwipeOffset.requestReset()
+            }
         }
         .onChange(of: player.showNowPlaying) { shown in
             if !shown {
@@ -375,6 +399,49 @@ struct NowPlayingView: View {
         if let image { snapshot.image = image }
         if let colors { snapshot.colors = colors }
         artworkSwipeOffset.current = snapshot
+    }
+
+    /// The arriving song's card for a no-preview commit. The page's
+    /// own artwork load has usually not landed yet at the track
+    /// change, so `artworkImage` alone slid a placeholder in even
+    /// when the cover was already known: fall back to the held
+    /// image, a same-identity snapshot that already carries one
+    /// (the incoming-side preview first), then any resident
+    /// in-memory cache size, largest first. Placeholder only when
+    /// no copy exists anywhere; the live 1536 load replaces a
+    /// smaller stand-in at landing via the held image.
+    private func arrivalSnapshot(track: Track, key: String,
+                                 direction: CGFloat) -> ArtworkSwipeSnapshot {
+        let candidates = [
+            direction < 0 ? artworkSwipeOffset.next : artworkSwipeOffset.previous,
+            artworkSwipeOffset.current,
+            artworkSwipeOffset.previous,
+            artworkSwipeOffset.next,
+            artworkSwipeOffset.frozen?.previous,
+            artworkSwipeOffset.frozen?.next,
+        ]
+        let matching = candidates.compactMap { $0 }
+            .first { $0.identityKey == key && $0.image != nil }
+        var cached: PlatformImage?
+        if let picUrl = track.album.picUrl {
+            for size in [1536, 1024, 800, 768, 512, 384, 240] {
+                if let url = picUrl.resizedImageURL(size),
+                   let image = ImageCache.shared.cachedImage(for: url) {
+                    cached = image
+                    break
+                }
+            }
+        }
+        var snapshot = ArtworkSwipeSnapshot(
+            identityKey: key, title: track.name, artist: track.artistNames,
+            image: artworkImage
+                ?? artworkSwipeOffset.heldImage.flatMap {
+                    $0.identityKey == key ? $0.image : nil
+                }
+                ?? matching?.image
+                ?? cached)
+        snapshot.colors = matching?.colors
+        return snapshot
     }
 
     private var swipePreviousTrack: Track? {
@@ -1892,7 +1959,7 @@ private struct SwipeMetadataFadeLayer<Base: View>: View {
     @ViewBuilder let base: () -> Base
 
     var body: some View {
-        SwipeMetadataFade(offset: model.offset, pageWidth: model.pageWidth,
+        SwipeMetadataFade(offset: model.offset, pageWidth: model.effectivePageWidth,
                           heading: model.headingSnapshot,
                           frozenOutgoing: model.frozen?.current,
                           isSettling: model.frozen != nil,
@@ -2011,6 +2078,12 @@ struct NowPlayingTrackMoreMenu: View, Equatable {
     #if os(macOS)
     @EnvironmentObject private var settings: SettingsManager
     @State private var showsMorePopover = false
+    #else
+    @State private var showsInlineMenu = false
+    @State private var expandedInlineSection: InlineSection?
+    private enum InlineSection: Hashable {
+        case lyrics, sleep, studio, download, artists
+    }
     #endif
 
     static func == (lhs: NowPlayingTrackMoreMenu, rhs: NowPlayingTrackMoreMenu) -> Bool {
@@ -2070,19 +2143,30 @@ struct NowPlayingTrackMoreMenu: View, Equatable {
         .accessibilityLabel("更多操作")
         .accessibilityIdentifier(accessibilityID)
         #else
-        Menu {
-            menuContents
+        // Custom SwiftUI menu, not `Menu`/UIMenu: the system
+        // presents UIMenu submenus as a second capsule stacked
+        // over the first, while the design expands every submenu
+        // in place inside the one glass capsule. The popover keeps
+        // the anchor position and tap-outside-to-close; its own
+        // background is cleared so only the capsule shows.
+        Button {
+            showsInlineMenu = true
         } label: {
             moreButtonLabel
         }
-        .menuOrder(.fixed)
-        .tint(.white)
-        .preferredColorScheme(.dark)
         .buttonStyle(.pressable)
         .frame(width: 44, height: 44)
         .contentShape(Rectangle())
         .accessibilityLabel("更多操作")
         .accessibilityIdentifier(accessibilityID)
+        .popover(isPresented: $showsInlineMenu, arrowEdge: .bottom) {
+            inlineMenuContent
+                .preferredColorScheme(.dark)
+                .modifier(InlineMoreMenuPresentation())
+        }
+        .onChange(of: showsInlineMenu) { shown in
+            if !shown { expandedInlineSection = nil }
+        }
         #endif
     }
 
@@ -2114,6 +2198,155 @@ struct NowPlayingTrackMoreMenu: View, Equatable {
             standardMenuContents
         }
     }
+
+    #if os(iOS)
+    private var inlineMenuContent: some View {
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(spacing: 0) {
+                if usesPortraitStyle {
+                    inlinePortraitMenuContents
+                } else {
+                    inlineStandardMenuContents
+                }
+            }
+            .padding(.vertical, 8)
+        }
+        .frame(width: min(300, UIScreen.main.bounds.width - 32))
+        .frame(maxHeight: 540)
+        .compatGlass(in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 28, style: .continuous)
+                .strokeBorder(.white.opacity(0.14), lineWidth: 0.5)
+        }
+        .foregroundStyle(.white)
+        .animation(.spring(response: 0.38, dampingFraction: 0.86),
+                   value: expandedInlineSection)
+    }
+
+    private func dismissInlineMenu() { showsInlineMenu = false }
+
+    private func toggleInlineSection(_ section: InlineSection) {
+        withAnimation(.spring(response: 0.38, dampingFraction: 0.86)) {
+            expandedInlineSection = expandedInlineSection == section ? nil : section
+        }
+    }
+
+    @ViewBuilder
+    private var inlinePortraitMenuContents: some View {
+        if showsPlaybackControls {
+            InlinePlaybackControls(onDismiss: dismissInlineMenu)
+            InlineMoreMenuDivider()
+        }
+        LyricsSourceInlineSection(
+            expanded: expandedInlineSection == .lyrics,
+            onToggle: { toggleInlineSection(.lyrics) },
+            onDismiss: dismissInlineMenu)
+        if showsLyricsAdjustment {
+            InlineLyricsTimingControls(trackID: track.id)
+        }
+        InlineMoreMenuDivider()
+        SleepTimerInlineSection(
+            player: player,
+            expanded: expandedInlineSection == .sleep,
+            onToggle: { toggleInlineSection(.sleep) },
+            onDismiss: dismissInlineMenu)
+        StudioPresetInlineSection(
+            expanded: expandedInlineSection == .studio,
+            onToggle: { toggleInlineSection(.studio) },
+            onDismiss: dismissInlineMenu)
+        InlineMoreMenuDivider()
+        if track.platformSong?.kugou?.cloud == nil {
+            InlineDownloadSection(
+                track: track,
+                expanded: expandedInlineSection == .download,
+                onToggle: { toggleInlineSection(.download) },
+                onDismiss: dismissInlineMenu,
+                onOpenDestination: onOpenDestination)
+            InlineMoreMenuDivider()
+        }
+        if track.album.id != 0 {
+            let album = track.album
+            InlineMoreMenuRow(title: String(localized: "查看专辑"),
+                              systemImage: "music.note.list") {
+                dismissInlineMenu()
+                onOpenDestination?(.album(album.id))
+            }
+        }
+        let validArtists = track.artists.filter { $0.id != 0 }
+        if validArtists.count == 1, let artist = validArtists.first {
+            InlineMoreMenuRow(title: String(localized: "查看歌手"),
+                              systemImage: "music.mic") {
+                dismissInlineMenu()
+                onOpenDestination?(.artist(artist.id))
+            }
+        } else if !validArtists.isEmpty {
+            InlineMoreMenuRow(title: String(localized: "查看歌手"),
+                              systemImage: "music.mic",
+                              chevron: true,
+                              expanded: expandedInlineSection == .artists) {
+                toggleInlineSection(.artists)
+            }
+            if expandedInlineSection == .artists {
+                ForEach(validArtists) { artist in
+                    InlineMoreMenuRow(title: artist.name, indent: 38) {
+                        dismissInlineMenu()
+                        onOpenDestination?(.artist(artist.id))
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var inlineStandardMenuContents: some View {
+        if showsPlaybackControls {
+            InlinePlaybackControls(onDismiss: dismissInlineMenu)
+            InlineMoreMenuDivider()
+        }
+        if let onAddToPlaylist {
+            InlineMoreMenuRow(title: String(localized: "添加到歌单"),
+                              systemImage: "text.badge.plus") {
+                dismissInlineMenu()
+                onAddToPlaylist()
+            }
+        }
+        StudioPresetInlineSection(
+            expanded: expandedInlineSection == .studio,
+            onToggle: { toggleInlineSection(.studio) },
+            onDismiss: dismissInlineMenu)
+        if track.platformSong?.kugou?.cloud == nil {
+            InlineDownloadSection(
+                track: track,
+                expanded: expandedInlineSection == .download,
+                onToggle: { toggleInlineSection(.download) },
+                onDismiss: dismissInlineMenu,
+                onOpenDestination: onOpenDestination)
+        }
+        InlineMoreMenuDivider()
+        InlineMoreMenuRow(title: String(localized: "复制链接"),
+                          systemImage: "link") {
+            Platform.copyToPasteboard(string: track.musicShareURL?.absoluteString ?? "")
+            ToastCenter.shared.show(String(localized: "链接已复制"))
+            dismissInlineMenu()
+        }
+        InlineMoreMenuDivider()
+        LyricsSourceInlineSection(
+            expanded: expandedInlineSection == .lyrics,
+            onToggle: { toggleInlineSection(.lyrics) },
+            onDismiss: dismissInlineMenu)
+        if showsLyricsAdjustment {
+            InlineMoreMenuDivider()
+            InlineLyricsTimingControls(trackID: track.id)
+        } else {
+            InlineMoreMenuDivider()
+        }
+        SleepTimerInlineSection(
+            player: player,
+            expanded: expandedInlineSection == .sleep,
+            onToggle: { toggleInlineSection(.sleep) },
+            onDismiss: dismissInlineMenu)
+    }
+    #endif
 
     @ViewBuilder
     private var portraitMenuContents: some View {
@@ -2540,6 +2773,278 @@ struct NowPlayingScrubber: View {
 
 // MARK: - Mini lyrics (compact now-playing)
 
+
+
+#if os(iOS)
+// MARK: - Inline … menu (custom SwiftUI, expands in place)
+
+/// Keeps the custom … menu a popover in compact widths and clears
+/// the system popover background so only the glass capsule shows.
+private struct InlineMoreMenuPresentation: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 16.4, *) {
+            content
+                .presentationCompactAdaptation(.popover)
+                .presentationBackground(.clear)
+        } else {
+            content
+        }
+    }
+}
+
+/// One row of the custom … menu: icon, title, optional checkmark
+/// and a chevron that rotates as its section expands in place.
+struct InlineMoreMenuRow: View {
+    let title: String
+    var systemImage: String? = nil
+    var chevron = false
+    var expanded = false
+    var checked = false
+    var destructive = false
+    var indent: CGFloat = 0
+    var isDisabled = false
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                if let systemImage {
+                    Image(systemName: systemImage)
+                        .font(.system(size: 16))
+                        .frame(width: 22)
+                }
+                Text(title)
+                    .font(.body)
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                if checked {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 14, weight: .semibold))
+                }
+                if chevron {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.55))
+                        .rotationEffect(.degrees(expanded ? 90 : 0))
+                }
+            }
+            .padding(.leading, 16 + indent)
+            .padding(.trailing, 16)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(InlineMoreMenuRowStyle())
+        .foregroundStyle(destructive ? Color.red : Color.white)
+        .opacity(isDisabled ? 0.4 : 1)
+        .disabled(isDisabled)
+        .accessibilityAddTraits(chevron ? .isButton : [])
+        .accessibilityValue(chevron ? Text(expanded ? "已展开" : "已收起") : Text(""))
+    }
+}
+
+private struct InlineMoreMenuRowStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .background {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(.white.opacity(configuration.isPressed ? 0.14 : 0))
+                    .padding(.horizontal, 6)
+            }
+    }
+}
+
+struct InlineMoreMenuDivider: View {
+    var body: some View {
+        Divider()
+            .overlay(.white.opacity(0.12))
+            .padding(.horizontal, 16)
+            .padding(.vertical, 4)
+    }
+}
+
+struct InlineMoreMenuHeader: View {
+    let title: String
+    var body: some View {
+        Text(title)
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(.white.opacity(0.5))
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.leading, 54)
+            .padding(.top, 8)
+            .padding(.bottom, 2)
+    }
+}
+
+/// Playback rows of the custom … menu. Observes the player itself
+/// (a small subtree) so shuffle/repeat state stays live while the
+/// menu is open; the container still observes nothing.
+private struct InlinePlaybackControls: View {
+    @ObservedObject private var player = PlayerService.shared
+    let onDismiss: () -> Void
+
+    var body: some View {
+        if player.isFMMode {
+            InlineMoreMenuRow(title: String(localized: "不喜欢，换一首"),
+                              systemImage: "trash") {
+                player.fmTrash()
+                onDismiss()
+            }
+        } else {
+            InlineMoreMenuRow(title: String(localized: "随机播放"),
+                              systemImage: "shuffle",
+                              checked: player.shuffleEnabled) {
+                player.toggleShuffle()
+            }
+            InlineMoreMenuRow(
+                title: player.repeatMode == .one
+                    ? String(localized: "单曲循环")
+                    : (player.repeatMode == .off
+                        ? String(localized: "循环关闭")
+                        : String(localized: "列表循环")),
+                systemImage: player.repeatMode == .one ? "repeat.1" : "repeat") {
+                player.cycleRepeatMode()
+                onDismiss()
+            }
+        }
+        InlineMoreMenuRow(title: String(localized: "播放列表"),
+                          systemImage: "list.bullet",
+                          isDisabled: player.isFMMode) {
+            player.activePanel = player.activePanel == .queue ? nil : .queue
+            onDismiss()
+        }
+    }
+}
+
+/// 歌词时间调节 in the custom … menu: three compact buttons, menu
+/// stays open (as the UIMenu control group did).
+private struct InlineLyricsTimingControls: View {
+    @ObservedObject private var player = PlayerService.shared
+    let trackID: Int
+
+    private var isDisabled: Bool {
+        player.lyrics?.isEmpty != false || player.currentTrack?.id != trackID
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            timingButton("-0.2s", label: "歌词快了，延后零点二秒") {
+                player.adjustLyricsTiming(by: -2)
+            }
+            timingButton(String(localized: "还原"), label: "还原歌词时间") {
+                player.setLyricsTiming(steps: 0)
+            }
+            timingButton("+0.2s", label: "歌词慢了，提前零点二秒") {
+                player.adjustLyricsTiming(by: 2)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 6)
+        .opacity(isDisabled ? 0.4 : 1)
+        .disabled(isDisabled)
+    }
+
+    private func timingButton(_ title: String, label: String,
+                              action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.subheadline.weight(.medium))
+                .frame(maxWidth: .infinity, minHeight: 38)
+                .background(.white.opacity(0.1),
+                            in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+    }
+}
+
+/// 歌词来源 expanding in place inside the custom … menu, driven by
+/// the same deduplicated model as the legacy submenu.
+private struct LyricsSourceInlineSection: View {
+    @ObservedObject private var model = LyricsSourceMenuModel.shared
+    let expanded: Bool
+    let onToggle: () -> Void
+    let onDismiss: () -> Void
+
+    var body: some View {
+        InlineMoreMenuRow(title: String(localized: "歌词来源"),
+                          systemImage: "quote.bubble",
+                          chevron: true, expanded: expanded,
+                          isDisabled: !model.snapshot.hasTrack,
+                          action: onToggle)
+            .accessibilityIdentifier("lyricsSourceMenu")
+        if expanded {
+            ForEach(model.currentSources) { source in
+                InlineMoreMenuRow(
+                    title: source.title,
+                    indent: 38,
+                    checked: source == model.snapshot.selected,
+                    isDisabled: model.snapshot.withoutLyrics.contains(source)) {
+                    Task { await PlayerService.shared.selectLyricsSource(source) }
+                    onDismiss()
+                }
+            }
+            Text(model.currentTitle.isEmpty
+                 ? String(localized: "当前：—") : model.currentTitle)
+                .font(.footnote)
+                .foregroundStyle(.white.opacity(0.55))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.leading, 54)
+                .padding(.vertical, 6)
+        }
+    }
+}
+
+/// 音效预设 expanding in place inside the custom … menu: one row,
+/// no current preset shown; expanding lists every preset with a
+/// checkmark on the current one. Picking switches preset exactly
+/// as the legacy submenu did.
+private struct StudioPresetInlineSection: View {
+    @ObservedObject private var model = StudioPresetMenuModel.shared
+    private var controller: StudioTuningController { .shared }
+    let expanded: Bool
+    let onToggle: () -> Void
+    let onDismiss: () -> Void
+
+    private static let groupedPresets: [(category: AudioEffectCategory, presets: [AudioEffectPreset])] =
+        AudioEffectCategory.allCases.filter { $0 != .custom }.map { category in
+            (category, AudioEffectPreset.builtInPresets.filter { $0.category == category })
+        }
+
+    var body: some View {
+        InlineMoreMenuRow(title: String(localized: "音效预设"),
+                          systemImage: "slider.horizontal.3",
+                          chevron: true, expanded: expanded,
+                          action: onToggle)
+            .accessibilityIdentifier("studioPresetMenu")
+        if expanded {
+            InlineMoreMenuRow(title: String(localized: "关闭"), indent: 38,
+                              checked: !model.snapshot.enabled) {
+                controller.enabled = false
+                onDismiss()
+            }
+            presetRow(id: AudioEffectPreset.flat.id, name: AudioEffectPreset.flat.name)
+            ForEach(Self.groupedPresets, id: \.category) { group in
+                InlineMoreMenuHeader(title: group.category.rawValue)
+                ForEach(group.presets) { preset in
+                    presetRow(id: preset.id, name: preset.name)
+                }
+            }
+            presetRow(id: StudioTuningController.customID,
+                      name: String(localized: "自定义"))
+        }
+    }
+
+    private func presetRow(id: String, name: String) -> some View {
+        InlineMoreMenuRow(title: name, indent: 38,
+                          checked: model.snapshot.checkedPresetID == id) {
+            if controller.presetID != id { controller.presetID = id }
+            if !controller.enabled { controller.enabled = true }
+            onDismiss()
+        }
+    }
+}
+#endif
 
 /// Lyrics sources in the … menu, as a native submenu exactly like
 /// `StudioPresetMenu` and the download menu: the system expands

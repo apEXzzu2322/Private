@@ -30,8 +30,40 @@ final class ArtworkSwipeOffsetModel: ObservableObject {
     /// without a jump.
     var presentationOffset: CGFloat = 0
     /// Card width + gap, set by the swipe surface; observers derive
-    /// swipe progress from it.
-    var pageWidth: CGFloat = 0
+    /// swipe progress from it. Published so title/tint/cards redraw
+    /// when the resting geometry changes (rotation, paused shrink)
+    /// instead of spacing cards by a stale page width.
+    @Published var pageWidth: CGFloat = 0
+    /// Geometry captured when a drag/settle begins and held until it
+    /// lands. `isPlaying` flipping mid-settle (a loading song starts
+    /// or fails) changes the resting card width; spacing/targets
+    /// must keep the captured page width or the incoming card lands
+    /// off-center (or overlaps, when the card grows) and then jumps
+    /// stiffly to center when the offset resets.
+    @Published var activePageWidth: CGFloat?
+    /// Page width every observer must use right now.
+    var effectivePageWidth: CGFloat { activePageWidth ?? pageWidth }
+    /// Bumped when the track changes underneath a frozen settle to
+    /// a song the swipe did not commit to (load failure advancing,
+    /// auto-advance, a button skip): the gesture surface observes
+    /// this and springs the transient state clean instead of
+    /// landing the frozen trio over the wrong song.
+    @Published private(set) var resetGeneration = 0
+    /// Bumped when a no-preview commit's song finally arrives
+    /// (FM/Qishui/offline load) while the outgoing card is held
+    /// partway out; `arrivalSnapshot` is that song, injected into
+    /// the frozen trio so it slides in like any incoming card.
+    @Published private(set) var arrivalGeneration = 0
+    private(set) var arrivalSnapshot: ArtworkSwipeSnapshot?
+
+    func requestReset() { resetGeneration += 1 }
+
+    func noteArrival(_ snapshot: ArtworkSwipeSnapshot) {
+        arrivalSnapshot = snapshot
+        arrivalGeneration += 1
+    }
+
+    func clearArrivalSnapshot() { arrivalSnapshot = nil }
 
     /// The songs a swipe would land on, preloaded by the player page.
     /// Nil when the next song is not knowable ahead of time (FM refill,
@@ -55,10 +87,16 @@ final class ArtworkSwipeOffsetModel: ObservableObject {
     /// until the incoming card lands, then swap in one step.
     struct Frozen {
         let current: ArtworkSwipeSnapshot?
-        let previous: ArtworkSwipeSnapshot?
-        let next: ArtworkSwipeSnapshot?
+        /// Var so a delayed arrival can be injected into the side
+        /// that had no preview card when the commit lifted off.
+        var previous: ArtworkSwipeSnapshot?
+        var next: ArtworkSwipeSnapshot?
         /// -1 for next song, +1 for previous.
         let direction: CGFloat
+
+        var incoming: ArtworkSwipeSnapshot? {
+            direction < 0 ? next : previous
+        }
     }
     @Published var frozen: Frozen?
 
@@ -78,8 +116,8 @@ final class ArtworkSwipeOffsetModel: ObservableObject {
 
     /// Signed swipe progress in pages, clamped to one page either way.
     var progress: CGFloat {
-        guard pageWidth > 0 else { return 0 }
-        return min(max(offset / pageWidth, -1), 1)
+        guard effectivePageWidth > 0 else { return 0 }
+        return min(max(offset / effectivePageWidth, -1), 1)
     }
 
     /// The snapshot a swipe in the current direction is heading for,
@@ -130,6 +168,8 @@ final class ArtworkSwipeOffsetModel: ObservableObject {
     func resetTransient() {
         frozen = nil
         tintHold = nil
+        arrivalSnapshot = nil
+        activePageWidth = nil
         offset = 0
         presentationOffset = 0
     }

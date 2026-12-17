@@ -49,10 +49,33 @@ struct NowPlayingArtworkSwipe<Content: View>: View {
     /// Offset when the current touch began, so a swipe can take over an
     /// in-flight settle animation from its visual position.
     @State private var dragBaseOffset: CGFloat = 0
+    @State private var isDragging = false
+    /// A no-preview commit (FM/Qishui/offline load) has slid the
+    /// outgoing card partway out and is waiting for the song to
+    /// arrive; the frozen trio stays up until it does, a timeout
+    /// springs back, or the user grabs/taps.
+    @State private var isHoldingForArrival = false
+    /// Direction of a no-preview commit whose `action()` already
+    /// fired but whose song has not landed yet (still loading, or
+    /// arrived mid-drag and not yet paged in). While set, a repeat
+    /// commit the same way must not fire the action again — grabbing
+    /// the held card and flicking it again, or releasing after the
+    /// arrival landed under the finger, would otherwise skip twice
+    /// for one song. Cleared when the commit lands, is superseded,
+    /// or the load is presumed dead after the hold timeout.
+    @State private var pendingArrivalDirection: CGFloat?
+    /// Invalidates the pending-arrival expiry when the pending
+    /// commit lands or is replaced, like `settleGeneration`.
+    @State private var pendingArrivalGeneration = 0
     @StateObject private var internalModel = ArtworkSwipeOffsetModel()
 
     private var model: ArtworkSwipeOffsetModel { offsetModel ?? internalModel }
     private var pageWidth: CGFloat { cardWidth + ArtworkSwipeMetrics.gap }
+    /// Geometry for the gesture/settle in flight: captured at
+    /// drag/commit time so an `isPlaying` flip mid-settle (loading
+    /// song starting/failing changes the resting card width) can
+    /// never change the spacing or landing target under the cards.
+    private var geometryWidth: CGFloat { model.activePageWidth ?? pageWidth }
 
     var body: some View {
         content()
@@ -73,14 +96,80 @@ struct NowPlayingArtworkSwipe<Content: View>: View {
                 )
                 .accessibilityHidden(true)
             }
-            .onAppear { model.pageWidth = pageWidth }
+            .onAppear {
+                model.pageWidth = pageWidth
+                if let frozen = model.frozen {
+                    // Adopt a settle another surface started (layout
+                    // switch) at its model position. The other
+                    // surface's settle timer may never fire here
+                    // (its state is gone with it), so arm our own:
+                    // without one the frozen trio would sit at the
+                    // adopted offset forever.
+                    var jump = Transaction()
+                    jump.disablesAnimations = true
+                    withTransaction(jump) { offset = model.offset }
+                    settleGeneration += 1
+                    let generation = settleGeneration
+                    if frozen.incoming != nil {
+                        isSettling = true
+                        let target = frozen.direction * geometryWidth
+                        if offset != target {
+                            withAnimation(snapAnimation(velocity: 0, target: target)) {
+                                publish(target)
+                            }
+                        }
+                        scheduleSettleEnd(generation: generation, after: 0.55) {
+                            finishCommit(direction: frozen.direction, generation: generation)
+                        }
+                    } else {
+                        // Adopted mid-hold (or mid slide-out): the
+                        // committed song is still loading. Guard
+                        // against a repeat skip and bound the wait
+                        // exactly like a hold this surface entered.
+                        if pendingArrivalDirection != frozen.direction {
+                            markPendingArrival(direction: frozen.direction)
+                        }
+                        isSettling = false
+                        enterArrivalHold(generation: generation)
+                    }
+                } else if model.offset != 0 || offset != 0 {
+                    // Residual offset with no frozen trio is corrupt
+                    // state from an interrupted settle: never carry
+                    // it into the next swipe.
+                    resetSwipeState()
+                }
+            }
             .onChange(of: cardWidth) { _ in model.pageWidth = pageWidth }
+            .onChange(of: model.resetGeneration) { _ in handleExternalReset() }
+            .onChange(of: model.arrivalGeneration) { _ in handleArrival() }
+            .onChange(of: model.frozen == nil) { isNil in
+                // Another surface's teardown reset the model under
+                // a settle this surface adopted: sync home instead
+                // of stranding the card at the adopted offset with
+                // no settle timer running. A live spring-back has a
+                // nonzero presentation offset and is left alone.
+                guard isNil, isSettling || isHoldingForArrival, !isDragging,
+                      model.offset == 0, model.presentationOffset == 0,
+                      offset != 0 else { return }
+                settleGeneration += 1
+                isSettling = false
+                isHoldingForArrival = false
+                clearPendingArrival()
+                var jump = Transaction()
+                jump.disablesAnimations = true
+                withTransaction(jump) { publish(0) }
+                model.activePageWidth = nil
+            }
             .onDisappear { resetSwipeState() }
             .accessibilityElement(children: .ignore)
             .accessibilityAddTraits(onOpen == nil ? [] : .isButton)
             .accessibilityAction { onOpen?() }
-            .accessibilityAction(named: Text("下一首")) { if canGoNext { onNext() } }
-            .accessibilityAction(named: Text("上一首")) { if canGoPrevious { onPrevious() } }
+            .accessibilityAction(named: Text("下一首")) {
+                if canGoNext, pendingArrivalDirection != -1 { onNext() }
+            }
+            .accessibilityAction(named: Text("上一首")) {
+                if canGoPrevious, pendingArrivalDirection != 1 { onPrevious() }
+            }
     }
 
     private func publish(_ value: CGFloat) {
@@ -91,6 +180,9 @@ struct NowPlayingArtworkSwipe<Content: View>: View {
     private func resetSwipeState() {
         settleGeneration += 1
         isSettling = false
+        isDragging = false
+        isHoldingForArrival = false
+        clearPendingArrival()
         dragBaseOffset = 0
         var jump = Transaction()
         jump.disablesAnimations = true
@@ -100,14 +192,49 @@ struct NowPlayingArtworkSwipe<Content: View>: View {
         }
     }
 
+    /// Records a fired-but-unlanded no-preview commit and bounds
+    /// it: if the song never arrives (load failed silently, or the
+    /// frozen trio was already sprung home by a tap/grab so no
+    /// arrival will ever be signalled), the guard expires with the
+    /// hold timeout instead of blocking that direction forever.
+    /// An arrival already injected into the trio is exempt: it
+    /// lands via `finishCommit`, however long the finger holds it.
+    private func markPendingArrival(direction: CGFloat) {
+        pendingArrivalDirection = direction
+        pendingArrivalGeneration += 1
+        let generation = pendingArrivalGeneration
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5.55) {
+            guard generation == pendingArrivalGeneration,
+                  pendingArrivalDirection != nil,
+                  model.frozen?.incoming == nil else { return }
+            clearPendingArrival()
+            if !isDragging, model.frozen != nil {
+                springBack(velocity: 0)
+            }
+        }
+    }
+
+    private func clearPendingArrival() {
+        pendingArrivalDirection = nil
+        pendingArrivalGeneration += 1
+    }
+
     /// A tap while a committed skip is still settling must not close
     /// the player or cancel the skip: it lands the incoming card at
     /// once. A tap during a spring-back likewise just settles it.
     private func handleTap() {
         if let frozen = model.frozen {
-            settleGeneration += 1
-            finishCommit(direction: frozen.direction, generation: settleGeneration)
-            isSettling = false
+            if frozen.incoming != nil {
+                settleGeneration += 1
+                finishCommit(direction: frozen.direction, generation: settleGeneration)
+                isSettling = false
+            } else {
+                // Still waiting for the committed song to load:
+                // there is no incoming card to land, so spring the
+                // outgoing card home instead of popping it to
+                // center. The load, when it lands, swaps cleanly.
+                springBack(velocity: 0)
+            }
             return
         }
         if isSettling {
@@ -117,9 +244,62 @@ struct NowPlayingArtworkSwipe<Content: View>: View {
             jump.disablesAnimations = true
             withTransaction(jump) { publish(0) }
             model.presentationOffset = 0
+            model.activePageWidth = nil
             return
         }
         onOpen?()
+    }
+
+    /// The track changed under a frozen settle to a song this
+    /// swipe did not commit to (the committed song failed to load
+    /// and playback advanced, auto-advance, a button skip). Drop
+    /// the frozen trio and spring the live card home from wherever
+    /// it is, with the captured geometry, so no stale snapshot or
+    /// offset survives into the next swipe.
+    private func handleExternalReset() {
+        guard model.frozen != nil || model.offset != 0 else { return }
+        // Superseded by a song this swipe did not commit to: the
+        // pending skip is done, one way or the other.
+        clearPendingArrival()
+        if isDragging {
+            // The finger owns the offset; just unfreeze so the drag
+            // continues over the song actually playing.
+            model.frozen = nil
+            isHoldingForArrival = false
+            return
+        }
+        springBack(velocity: 0)
+    }
+
+    /// A no-preview commit's song arrived: inject it into the
+    /// frozen trio's empty side and page it in from wherever the
+    /// outgoing card currently is (mid-settle or held partway
+    /// out), then land exactly like a previewed commit.
+    private func handleArrival() {
+        guard var frozen = model.frozen, frozen.incoming == nil,
+              let arrival = model.arrivalSnapshot else { return }
+        if frozen.direction < 0 { frozen.next = arrival } else { frozen.previous = arrival }
+        model.frozen = frozen
+        if isDragging {
+            // Landed under the finger: the release must page this
+            // card in, not fire the skip again. Re-arm the guard
+            // in case it already expired during a long drag.
+            if pendingArrivalDirection != frozen.direction {
+                markPendingArrival(direction: frozen.direction)
+            }
+            return
+        }
+        isHoldingForArrival = false
+        settleGeneration += 1
+        let generation = settleGeneration
+        isSettling = true
+        let target = frozen.direction * geometryWidth
+        withAnimation(snapAnimation(velocity: 0, target: target)) {
+            publish(target)
+        }
+        scheduleSettleEnd(generation: generation, after: 0.55) {
+            finishCommit(direction: frozen.direction, generation: generation)
+        }
     }
 
     /// Whether a preview card exists toward `direction` (-1 next,
@@ -141,10 +321,10 @@ struct NowPlayingArtworkSwipe<Content: View>: View {
             // with the finger — a near-frozen card read as "cannot
             // swipe" on the last Qishui track — capped well short of
             // a page so it never pages into empty space.
-            let cap = pageWidth * 0.42
-            return (dx < 0 ? -1 : 1) * cap * (1 - exp(-abs(dx) / (pageWidth * 0.55)))
+            let cap = geometryWidth * 0.42
+            return (dx < 0 ? -1 : 1) * cap * (1 - exp(-abs(dx) / (geometryWidth * 0.55)))
         }
-        let limit = pageWidth
+        let limit = geometryWidth
         guard abs(dx) > limit else { return dx }
         let excess = abs(dx) - limit
         return (dx < 0 ? -1 : 1) * (limit + 44 * (1 - exp(-excess / 90)))
@@ -154,23 +334,52 @@ struct NowPlayingArtworkSwipe<Content: View>: View {
         // Take over any in-flight snap/spring from where the card is
         // visually, not from the animation's destination value.
         settleGeneration += 1
+        isDragging = true
+        isHoldingForArrival = false
+        // Freeze the geometry for this drag and any settle it
+        // commits to, even if the resting card width changes
+        // underneath (loading song starting/failing).
+        if model.activePageWidth == nil { model.activePageWidth = pageWidth }
         // Only a running settle has a presentation offset worth
         // taking over; at rest it must equal the model offset, and
         // trusting a stale mirror after the cards layer unmounted
         // (lyrics page, rotation) would jump the card on grab.
-        let presentation = isSettling ? model.presentationOffset : model.offset
+        // Clamp either way: a stale mirror must never rebase the
+        // card outside one page.
+        let rawPresentation = isSettling ? model.presentationOffset : model.offset
+        let presentation = min(max(rawPresentation, -geometryWidth), geometryWidth)
         isSettling = false
         if let frozen = model.frozen {
-            // A commit already changed the track; rebase so the new
-            // current card sits exactly where the incoming frozen
-            // card was, then keep dragging from there. Dragging back
-            // now heads for the song just left, as it should. Rotate
-            // the trio first so the reverse preview/tint/title are
-            // the song just left, not the stale neighbours.
-            model.rotateAfterCommit(frozen)
-            model.frozen = nil
             model.tintHold = nil
-            dragBaseOffset = presentation - frozen.direction * pageWidth
+            if frozen.incoming != nil {
+                // A commit already changed the track; rebase so the
+                // new current card sits exactly where the incoming
+                // frozen card was, then keep dragging from there.
+                // Dragging back now heads for the song just left, as
+                // it should. Rotate the trio first so the reverse
+                // preview/tint/title are the song just left, not the
+                // stale neighbours. The skip has landed, so a fresh
+                // commit from this drag is a new skip, not a repeat.
+                model.frozen = nil
+                clearPendingArrival()
+                model.rotateAfterCommit(frozen)
+                dragBaseOffset = presentation - frozen.direction * geometryWidth
+            } else {
+                // No incoming card yet (the committed song is still
+                // loading): the outgoing card is still the current
+                // one, so keep dragging from its exact position —
+                // rebasing by a page here teleported it across the
+                // center and poisoned every later swipe. Keep the
+                // frozen trio (unlike a landed commit above) so an
+                // arrival under the finger still injects into it
+                // and the release can page it in; dropping it here
+                // is what let a re-flick fire the skip a second
+                // time. The pending guard covers that re-flick.
+                if pendingArrivalDirection != frozen.direction {
+                    markPendingArrival(direction: frozen.direction)
+                }
+                dragBaseOffset = presentation
+            }
         } else {
             dragBaseOffset = presentation
         }
@@ -184,14 +393,17 @@ struct NowPlayingArtworkSwipe<Content: View>: View {
     }
 
     private func dragCancelled() {
+        isDragging = false
         // Cancellation (second finger, system interruption) after a
         // commit was grabbed mid-settle must never spring the frozen
         // trio back over the song already playing: land the commit.
-        if let frozen = model.frozen {
+        // With no incoming card yet there is nothing to land, so
+        // spring home instead of paging into empty space.
+        if let frozen = model.frozen, frozen.incoming != nil {
             settleGeneration += 1
             let generation = settleGeneration
             isSettling = true
-            let target = frozen.direction * pageWidth
+            let target = frozen.direction * geometryWidth
             withAnimation(snapAnimation(velocity: 0, target: target)) {
                 publish(target)
             }
@@ -219,6 +431,18 @@ struct NowPlayingArtworkSwipe<Content: View>: View {
         settleGeneration += 1
         let generation = settleGeneration
         isSettling = true
+        isHoldingForArrival = false
+        // A spring-back never lands a commit: any frozen trio it
+        // interrupts (no-preview hold, external track change) is
+        // dropped so its snapshots cannot leak into the next swipe.
+        // If the arrival had already landed in the trio (released
+        // back to center after it arrived under the finger), the
+        // pending skip is done and its guard clears with it; with
+        // no incoming yet the guard stays until expiry, so a
+        // re-flick cannot fire the still-loading skip again.
+        if model.frozen?.incoming != nil { clearPendingArrival() }
+        model.frozen = nil
+        if model.activePageWidth == nil { model.activePageWidth = pageWidth }
         withAnimation(snapAnimation(velocity: vx, target: 0)) {
             publish(0)
         }
@@ -235,17 +459,19 @@ struct NowPlayingArtworkSwipe<Content: View>: View {
             } else {
                 if offset != 0 { publish(0) }
                 model.presentationOffset = 0
+                model.activePageWidth = nil
             }
         }
     }
 
     private func dragEnded(_ rawDx: CGFloat, _ dy: CGFloat, _ vx: CGFloat) {
+        isDragging = false
         let dx = dragBaseOffset + rawDx
         dragBaseOffset = 0
         // Project where the flick would land, as scroll views do, so a short
         // fast swipe commits and a long slow drag past halfway also does.
         let projected = dx + vx * 0.22
-        let threshold = min(110, pageWidth * 0.30)
+        let threshold = min(110, geometryWidth * 0.30)
         let commits = abs(dx) > 12
             && (abs(projected) > threshold || abs(dx) > cardWidth * 0.42)
             && (vx == 0 || (vx < 0) == (dx < 0) || abs(dx) > cardWidth * 0.42)
@@ -261,6 +487,17 @@ struct NowPlayingArtworkSwipe<Content: View>: View {
     }
 
     private func commit(direction: CGFloat, velocity vx: CGFloat) {
+        // A no-preview commit this way already fired and its song
+        // has not landed: this release (grabbed from the hold and
+        // flicked again, or let go after the arrival landed under
+        // the finger) resumes that commit's visuals instead of
+        // firing the action a second time and skipping twice.
+        // The opposite direction is a new intent, not a repeat,
+        // and falls through to a normal commit below.
+        if pendingArrivalDirection == direction {
+            resumePendingCommit(direction: direction, velocity: vx)
+            return
+        }
         let action = direction < 0 ? onNext : onPrevious
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         settleGeneration += 1
@@ -271,9 +508,14 @@ struct NowPlayingArtworkSwipe<Content: View>: View {
             jump.disablesAnimations = true
             withTransaction(jump) { publish(0) }
             model.presentationOffset = 0
+            model.frozen = nil
+            model.activePageWidth = nil
+            isHoldingForArrival = false
+            clearPendingArrival()
             return
         }
         isSettling = true
+        if model.activePageWidth == nil { model.activePageWidth = pageWidth }
         // Freeze the trio before the track changes, then skip at
         // once so the audio follows the gesture; the frozen cards
         // snap one page over and hand back to the live state.
@@ -281,18 +523,106 @@ struct NowPlayingArtworkSwipe<Content: View>: View {
             current: model.current, previous: model.previous,
             next: model.next, direction: direction)
         model.tintHold = nil
+        model.clearArrivalSnapshot()
         action()
-        let target = direction * pageWidth
+        // Read the incoming side after the action: a delayed
+        // arrival may already have been injected into the trio.
+        let hasIncoming = model.frozen?.incoming != nil
+        // No incoming card: the fired skip is unlanded until its
+        // arrival pages in, so guard it against a repeat. With an
+        // incoming card the track has already changed and any
+        // earlier pending skip is superseded.
+        if hasIncoming {
+            clearPendingArrival()
+        } else {
+            markPendingArrival(direction: direction)
+        }
+        // With no preview card the committed song is still loading
+        // (FM/Qishui/offline): slide the outgoing card partway out
+        // and hold there instead of paging into empty space and
+        // popping back to center when the settle timer fires —
+        // that pop, and the stale state it left, is what broke
+        // every later swipe once a loading song was touched. The
+        // arrival pages the new card in from the hold; a timeout
+        // springs home if the load fails or never lands.
+        let target = hasIncoming
+            ? direction * geometryWidth
+            : direction * max(geometryWidth * 0.42,
+                              min(abs(offset), geometryWidth * 0.6))
         withAnimation(snapAnimation(velocity: vx, target: target)) {
             publish(target)
         }
         scheduleSettleEnd(generation: generation, after: 0.55) {
-            finishCommit(direction: direction, generation: generation)
+            if model.frozen?.incoming != nil {
+                finishCommit(direction: direction, generation: generation)
+            } else {
+                enterArrivalHold(generation: generation)
+            }
+        }
+    }
+
+    /// A repeat commit toward a still-unlanded skip: no second
+    /// action, just put the visuals back where that commit left
+    /// them — page the arrival in if it landed under the finger,
+    /// re-enter the hold if it is still loading, or spring home
+    /// if the trio was already dropped (tap/spring-back) and the
+    /// arrival will simply swap the live card at center.
+    private func resumePendingCommit(direction: CGFloat, velocity vx: CGFloat) {
+        guard let frozen = model.frozen else {
+            springBack(velocity: vx)
+            return
+        }
+        settleGeneration += 1
+        let generation = settleGeneration
+        isSettling = true
+        if model.activePageWidth == nil { model.activePageWidth = pageWidth }
+        if frozen.incoming != nil {
+            isHoldingForArrival = false
+            let target = frozen.direction * geometryWidth
+            withAnimation(snapAnimation(velocity: vx, target: target)) {
+                publish(target)
+            }
+            scheduleSettleEnd(generation: generation, after: 0.55) {
+                finishCommit(direction: frozen.direction, generation: generation)
+            }
+        } else {
+            let target = direction * max(geometryWidth * 0.42,
+                                         min(abs(offset), geometryWidth * 0.6))
+            withAnimation(snapAnimation(velocity: vx, target: target)) {
+                publish(target)
+            }
+            scheduleSettleEnd(generation: generation, after: 0.55) {
+                if model.frozen?.incoming != nil {
+                    finishCommit(direction: direction, generation: generation)
+                } else {
+                    enterArrivalHold(generation: generation)
+                }
+            }
+        }
+    }
+
+    /// The outgoing card is held partway out waiting for the
+    /// committed song. Bounded: if the load fails (track never
+    /// changes) or takes too long, spring home and clear every
+    /// transient so the next swipe starts clean; a later arrival
+    /// then simply swaps the live card at center.
+    private func enterArrivalHold(generation: Int) {
+        guard model.frozen?.incoming == nil else { return }
+        isHoldingForArrival = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
+            guard generation == settleGeneration, isHoldingForArrival,
+                  model.frozen?.incoming == nil else { return }
+            // Timed out: the load is presumed dead, so the repeat
+            // guard lifts with the hold.
+            clearPendingArrival()
+            springBack(velocity: 0)
         }
     }
 
     private func finishCommit(direction: CGFloat, generation: Int) {
-        let incoming = direction < 0 ? model.frozen?.next : model.frozen?.previous
+        isHoldingForArrival = false
+        clearPendingArrival()
+        let incoming = model.frozen?.incoming
         if let frozen = model.frozen {
             model.rotateAfterCommit(frozen)
         }
@@ -306,6 +636,7 @@ struct NowPlayingArtworkSwipe<Content: View>: View {
             model.frozen = nil
         }
         model.presentationOffset = 0
+        model.activePageWidth = nil
         // The tint is already at the new song's colors; fade it out
         // over the fluid background's own crossfade, no step.
         if let colors = incoming?.colors {
@@ -348,6 +679,10 @@ struct ArtworkSwipeCards<Current: View>: View, Animatable {
     /// only fades in as a swipe pulls it away from center.
     var stillSuppressed: Bool = false
     var presentationBox: ArtworkSwipeOffsetModel? = nil
+    /// A committed song is still loading, so there is no heading
+    /// card: the outgoing card still blurs/fades as it leaves
+    /// instead of sliding out sharp and popping back.
+    var outgoingBlursWithoutHeading: Bool = false
     @ViewBuilder let current: () -> Current
 
     var animatableData: CGFloat {
@@ -372,7 +707,8 @@ struct ArtworkSwipeCards<Current: View>: View, Animatable {
         // large artwork at a new radius every frame. Without a
         // heading card (rubber band) the current card stays clear.
         let heading = offset < 0 ? next : previous
-        let currentBlur = heading == nil ? 0 : (progress * 10).rounded()
+        let currentBlur = heading == nil && !outgoingBlursWithoutHeading
+            ? 0 : (progress * 10).rounded()
         ZStack {
             // Only the heading side renders, so at rest no adjacent
             // card peeks beside the current one in landscape layouts.
@@ -385,7 +721,8 @@ struct ArtworkSwipeCards<Current: View>: View, Animatable {
                 .blur(radius: currentBlur)
                 .opacity(motionCoverReady || stillSuppressed
                     ? Double(progress)
-                    : Double(1 - 0.18 * progress))
+                    : Double(1 - (heading == nil && outgoingBlursWithoutHeading
+                        ? 0.45 : 0.18) * progress))
                 .offset(x: offset)
             if offset < 0, let next {
                 neighborCard(next, progress: progress)
@@ -475,8 +812,10 @@ struct ArtworkSwipeCardsLayer<Current: View>: View {
         ArtworkSwipeCards(
             offset: model.offset,
             cardSize: cardSize,
-            pageWidth: model.pageWidth > 0
-                ? model.pageWidth : cardSize + ArtworkSwipeMetrics.gap,
+            // Spacing is the captured settle geometry, or the live
+            // card's own width + gap — never a stale model value
+            // from a previous card width, which overlapped cards.
+            pageWidth: model.activePageWidth ?? cardSize + ArtworkSwipeMetrics.gap,
             previous: model.frozen?.previous ?? model.previous,
             next: model.frozen?.next ?? model.next,
             cornerRadius: cornerRadius,
@@ -486,7 +825,8 @@ struct ArtworkSwipeCardsLayer<Current: View>: View {
             neighborBaseScale: drawnNeighborScale ?? neighborBaseScale,
             motionCoverReady: motionCoverReady,
             stillSuppressed: stillSuppressed,
-            presentationBox: model
+            presentationBox: model,
+            outgoingBlursWithoutHeading: model.frozen.map { $0.incoming == nil } ?? false
         ) {
             if let frozenCurrent = model.frozen?.current {
                 ArtworkSwipeSnapshotCard(snapshot: frozenCurrent, cardSize: cardSize,
@@ -497,7 +837,13 @@ struct ArtworkSwipeCardsLayer<Current: View>: View {
                 current(displayedImage)
             }
         }
-        .onAppear { drawnNeighborScale = neighborBaseScale }
+        .onAppear {
+            drawnNeighborScale = neighborBaseScale
+            // A remount mid-settle (lyrics page, rotation) draws at
+            // the model offset with no animation running, so that
+            // is the presentation position a grab must rebase from.
+            model.presentationOffset = model.offset
+        }
         .onChange(of: neighborBaseScale) { scale in
             withAnimation(AppAnimation.bouncy) { drawnNeighborScale = scale }
         }
@@ -518,7 +864,7 @@ struct ArtworkSwipeTintLayer: View {
 
     var body: some View {
         ArtworkSwipeTint(offset: model.offset,
-                         pageWidth: model.pageWidth,
+                         pageWidth: model.effectivePageWidth,
                          from: model.frozen?.current?.colors ?? currentColors
                              ?? model.headingSnapshot?.colors ?? .fallback,
                          to: model.headingSnapshot?.colors,
@@ -603,7 +949,7 @@ struct ArtworkSwipeMotionLayer<Content: View>: View {
 
     var body: some View {
         ArtworkSwipeMotionFade(offset: model.offset,
-                               pageWidth: model.pageWidth,
+                               pageWidth: model.effectivePageWidth,
                                immersive: immersive) {
             content()
         }
