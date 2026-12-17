@@ -24,6 +24,11 @@ enum CodaPaths {
         networkCache.appendingPathComponent("motion-covers", isDirectory: true)
     }
 
+    /// Encoded 3:4 still-cover videos for the iOS 26 Lock Screen.
+    static var lockScreenArtworks: URL {
+        networkCache.appendingPathComponent("lock-screen-artworks", isDirectory: true)
+    }
+
     static var isOfflineUITest: Bool {
         #if DEBUG
         return Bundle.main.object(forInfoDictionaryKey: "CodaTestingDirectory") is String

@@ -17,8 +17,20 @@ final class NowPlayingManager {
     /// (cancelled task whose cached-image callback still fires) must not
     /// overwrite a newer track's artwork.
     private var metadataTrackID: Int?
+    private var representedTrack: Track?
+    /// Bumped on every track change / preference flip / clear; artwork
+    /// completions from an older generation must not publish.
+    private var artworkGeneration = 0
     #if os(iOS)
     private var animatedArtworkTask: Task<Void, Never>?
+    /// Backs the published static 3:4 artwork, when that is what is on
+    /// screen; kept alive across a track change while the previous
+    /// song's fullscreen artwork is held (see `updateMetadata`).
+    private var lockScreenArtworkRequest: LockScreenArtworkRequest?
+    /// Generation whose tall motion video already owns the 3:4 slot, so
+    /// a slower static encode must not overwrite it.
+    private var dynamicTallGeneration: Int?
+    private var dynamicSquareGeneration: Int?
     #endif
     private var playbackStateCancellables: Set<AnyCancellable> = []
     private var info: [String: Any] = [:]
@@ -164,7 +176,15 @@ final class NowPlayingManager {
     }
 
     func updateMetadata(for track: Track, duration: TimeInterval) {
+        // Same song, same cover, artwork already published (e.g. a
+        // quality-switch refresh): keep square + animated artwork
+        // instead of refetching and flashing the lock screen.
+        let sameArtwork = metadataTrackID == track.id
+            && representedTrack?.album.picUrl == track.album.picUrl
+            && info[MPMediaItemPropertyArtwork] != nil
+        let previousInfo = info
         metadataTrackID = track.id
+        representedTrack = track
         #if os(iOS)
         baseTitle = track.name
         baseArtist = track.artistNames
@@ -192,34 +212,99 @@ final class NowPlayingManager {
             applyLockScreenLyricFields(line)
         }
         #endif
+        if sameArtwork {
+            info[MPMediaItemPropertyArtwork] = previousInfo[MPMediaItemPropertyArtwork]
+        }
+        #if os(iOS)
+        if #available(iOS 26.0, *), lockScreenFullScreenSupported,
+           sameArtwork || track.album.picUrl != nil {
+            // Hold the previous song's fullscreen artwork across the
+            // switch instead of dropping to the square cover; the new
+            // animated artwork replaces it, and a failure removes it.
+            info[MPNowPlayingInfoProperty3x4AnimatedArtwork] =
+                previousInfo[MPNowPlayingInfoProperty3x4AnimatedArtwork]
+            info[MPNowPlayingInfoProperty1x1AnimatedArtwork] =
+                previousInfo[MPNowPlayingInfoProperty1x1AnimatedArtwork]
+        }
+        #endif
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
         MPNowPlayingInfoCenter.default().playbackState = .playing
         elapsedAnchor = (0.0, 1.0, ProcessInfo.processInfo.systemUptime)
         refreshLikeState()
 
+        guard !sameArtwork else { return }
+        artworkGeneration += 1
+        let generation = artworkGeneration
         artworkTask?.cancel()
         #if os(iOS)
         animatedArtworkTask?.cancel()
         animatedArtworkTask = nil
-        if #available(iOS 26.0, *), SettingsManager.shared.motionCoverEnabled {
-            startAnimatedArtworkTask(for: track)
+        dynamicTallGeneration = nil
+        dynamicSquareGeneration = nil
+        if #available(iOS 26.0, *),
+           (!lockScreenFullScreenSupported || track.album.picUrl == nil) {
+            removeLockScreenArtwork(publish: false)
         }
         #endif
-        // 1024px: the lock screen's tap-to-fullscreen artwork presentation
-        // needs high-resolution art to engage.
-        guard let url = track.album.picUrl?.resizedImageURL(1024) else { return }
-        let trackID = track.id
+        startArtworkTasks(for: track, generation: generation)
+    }
+
+    /// Square cover always; on iOS 26 with the fullscreen setting on,
+    /// also the 3:4 animated artwork — a matched tall motion video
+    /// when there is one, otherwise the still cover encoded as a
+    /// short 3:4 video (a square still alone never triggers the
+    /// fullscreen Lock Screen). Below iOS 26 / setting off: square
+    /// only, exactly as before.
+    private func startArtworkTasks(for track: Track, generation: Int) {
+        #if os(iOS)
+        let fullScreen = lockScreenFullScreenSupported
+        #else
+        let fullScreen = false
+        #endif
+        // 1536px when fullscreen so the same fetch feeds the square
+        // cover, the player page and the 3:4 encode; 1024px otherwise
+        // (the lock screen's tap-to-fullscreen needs high-res art).
+        guard let url = track.album.picUrl?.resizedImageURL(fullScreen ? 1536 : 1024) else {
+            #if os(iOS)
+            if #available(iOS 26.0, *) { removeLockScreenArtwork(publish: true) }
+            #endif
+            return
+        }
         artworkTask = Task { [weak self] in
             let apply: ImageCache.CachedImageHandler = { [weak self] image in
-                guard let self, !Task.isCancelled, self.metadataTrackID == trackID else { return }
+                guard let self, !Task.isCancelled,
+                      self.artworkGeneration == generation else { return }
                 let artwork = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
                 self.info[MPMediaItemPropertyArtwork] = artwork
                 MPNowPlayingInfoCenter.default().nowPlayingInfo = self.info
             }
-            if let image = await ImageCache.shared.image(for: url, onCachedImage: apply) {
-                apply(image)
+            let image = await ImageCache.shared.image(for: url, onCachedImage: apply)
+            guard !Task.isCancelled, let self,
+                  self.artworkGeneration == generation else { return }
+            guard let image else {
+                // No cover at all: drop the held fullscreen artwork
+                // instead of showing the previous song all song.
+                #if os(iOS)
+                if #available(iOS 26.0, *), fullScreen {
+                    self.removeLockScreenArtwork(publish: true)
+                }
+                #endif
+                return
             }
+            apply(image)
+            #if os(iOS)
+            if #available(iOS 26.0, *), fullScreen {
+                await self.publishStaticLockScreenArtwork(
+                    image: image, track: track, generation: generation)
+            }
+            #endif
         }
+        #if os(iOS)
+        if #available(iOS 26.0, *), fullScreen,
+           SettingsManager.shared.motionCoverEnabled {
+            startDynamicArtworkTask(for: track, generation: generation)
+        }
+        #endif
     }
 
     func updateElapsed(_ elapsed: TimeInterval, rate: Double) {
@@ -239,11 +324,16 @@ final class NowPlayingManager {
 
     func clear() {
         metadataTrackID = nil
+        representedTrack = nil
+        artworkGeneration += 1
         artworkTask?.cancel()
         artworkTask = nil
         #if os(iOS)
         animatedArtworkTask?.cancel()
         animatedArtworkTask = nil
+        dynamicTallGeneration = nil
+        dynamicSquareGeneration = nil
+        if #available(iOS 26.0, *) { removeLockScreenArtwork(publish: false) }
         baseTitle = ""
         baseArtist = ""
         baseAlbum = ""
@@ -295,14 +385,99 @@ final class NowPlayingManager {
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
     }
 
+    /// Fullscreen artwork is possible right now: iOS 26, setting on,
+    /// and the system accepts 3:4 animated artwork.
+    private var lockScreenFullScreenSupported: Bool {
+        guard #available(iOS 26.0, *) else { return false }
+        return SettingsManager.shared.lockScreenFullScreenArtworkEnabled
+            && MPNowPlayingInfoCenter.supportedAnimatedArtworkKeys
+                .contains(MPNowPlayingInfoProperty3x4AnimatedArtwork)
+    }
+
+    /// Re-applies the fullscreen / motion settings to the current
+    /// song when a toggle flips. Off drops the animated artwork and
+    /// leaves the square cover; on rebuilds it for the same song.
     @available(iOS 26.0, *)
-    private func startAnimatedArtworkTask(for track: Track) {
-        let supportedKeys = MPNowPlayingInfoCenter.supportedAnimatedArtworkKeys
-        guard supportedKeys.contains(MPNowPlayingInfoProperty3x4AnimatedArtwork)
-                || supportedKeys.contains(MPNowPlayingInfoProperty1x1AnimatedArtwork) else {
+    func applyLockScreenArtworkPreference() {
+        artworkGeneration += 1
+        let generation = artworkGeneration
+        artworkTask?.cancel()
+        animatedArtworkTask?.cancel()
+        animatedArtworkTask = nil
+        dynamicTallGeneration = nil
+        dynamicSquareGeneration = nil
+        removeLockScreenArtwork(publish: false)
+        guard let track = representedTrack, !info.isEmpty else { return }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        startArtworkTasks(for: track, generation: generation)
+    }
+
+    /// Drops the animated artwork (both slots) and cancels the static
+    /// encode request backing it. The square cover is untouched.
+    @available(iOS 26.0, *)
+    private func removeLockScreenArtwork(publish: Bool) {
+        lockScreenArtworkRequest?.cancel()
+        lockScreenArtworkRequest = nil
+        info.removeValue(forKey: MPNowPlayingInfoProperty3x4AnimatedArtwork)
+        info.removeValue(forKey: MPNowPlayingInfoProperty1x1AnimatedArtwork)
+        Task { await LockScreenArtworkStore.shared.noteArtworkRemoved() }
+        if publish, !info.isEmpty {
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        }
+    }
+
+    /// Publishes the still cover as 3:4 animated artwork, unless a
+    /// tall motion video already owns the slot for this generation.
+    /// The preview crop is awaited first (cached after the first
+    /// song) so the system never falls back to the square while it
+    /// waits; the video itself encodes lazily when the system asks.
+    @available(iOS 26.0, *)
+    private func publishStaticLockScreenArtwork(
+        image: UIImage, track: Track, generation: Int
+    ) async {
+        guard dynamicTallGeneration != generation else { return }
+        // JPEG-encoding a 1536px cover must not hitch the main thread.
+        let data = await Task.detached(priority: .utility) {
+            image.jpegData(compressionQuality: 0.92)
+        }.value
+        guard let data, artworkGeneration == generation,
+              dynamicTallGeneration != generation else { return }
+        let preview = (try? await LockScreenArtworkStore.shared.previewData(from: data))
+            .flatMap(UIImage.init(data:))
+        guard artworkGeneration == generation,
+              dynamicTallGeneration != generation else { return }
+        guard let preview else {
+            // Unusable cover bytes: no fullscreen for this song, and
+            // the held previous artwork must not stay up.
+            if dynamicTallGeneration != generation {
+                removeLockScreenArtwork(publish: true)
+            }
             return
         }
+        let request = LockScreenArtworkRequest(id: UUID(), data: data)
+        let artwork = MPMediaItemAnimatedArtwork(
+            artworkID: LockScreenArtworkStore.identifier(data: data),
+            previewImageRequestHandler: { _ in preview },
+            videoAssetFileURLRequestHandler: { _ in await request.fileURL() }
+        )
+        let previousRequest = lockScreenArtworkRequest
+        lockScreenArtworkRequest = request
+        info[MPNowPlayingInfoProperty3x4AnimatedArtwork] = artwork
+        if dynamicSquareGeneration != generation {
+            // A held 1:1 from the previous song must not outlive it.
+            info.removeValue(forKey: MPNowPlayingInfoProperty1x1AnimatedArtwork)
+        }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        previousRequest?.cancel()
+        Task { await LockScreenArtworkStore.shared.noteArtworkPublished(data: data) }
+    }
 
+    /// A matched motion video takes priority: tall fills the 3:4
+    /// fullscreen slot (replacing the static encode); square fills
+    /// only the 1:1 slot, leaving the static 3:4 fullscreen in place.
+    @available(iOS 26.0, *)
+    private func startDynamicArtworkTask(for track: Track, generation: Int) {
+        let supportedKeys = MPNowPlayingInfoCenter.supportedAnimatedArtworkKeys
         let cached = MotionCoverStore.shared.cached(for: track)
         animatedArtworkTask = Task { [weak self] in
             if cached == nil {
@@ -343,9 +518,23 @@ final class NowPlayingManager {
                 }
             )
 
-            guard let self, !Task.isCancelled, self.metadataTrackID == track.id else { return }
+            guard let self, !Task.isCancelled,
+                  self.artworkGeneration == generation else { return }
+            var previousRequest: LockScreenArtworkRequest?
+            if isTall {
+                self.dynamicTallGeneration = generation
+                // The static encode no longer backs the screen, and a
+                // held 1:1 from the previous song must not outlive it.
+                previousRequest = self.lockScreenArtworkRequest
+                self.lockScreenArtworkRequest = nil
+                self.info.removeValue(forKey: MPNowPlayingInfoProperty1x1AnimatedArtwork)
+                Task { await LockScreenArtworkStore.shared.noteArtworkRemoved() }
+            } else {
+                self.dynamicSquareGeneration = generation
+            }
             self.info[key] = animatedArtwork
             MPNowPlayingInfoCenter.default().nowPlayingInfo = self.info
+            previousRequest?.cancel()
         }
     }
     #endif

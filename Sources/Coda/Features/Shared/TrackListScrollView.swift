@@ -101,7 +101,12 @@ struct MusicLibraryLoadingView: View {
                 .musicLibraryTrackPanel(layout.usesPanel)
             }
         }
-        .allowsHitTesting(false)
+        // The horizontal skeleton keeps hit testing like the loaded panel
+        // it stands in for: with touches passing through, a drag starting
+        // on it read as blank page area and could switch tabs instead of
+        // staying with the panel. Vertical scrolling still arbitrates to
+        // the page, exactly as it does over the real shelf.
+        .allowsHitTesting(scrollsHorizontally)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("正在加载歌曲")
         .accessibilityIdentifier("musicLibraryLoadingSkeleton")

@@ -533,7 +533,11 @@ struct AccountDetailsView: View {
                     }
                     PlayerClearanceSpacer()
                 }
-                .id(rankingOnly ? account.profile.map { String($0.userId) } : libraryEntries.map(\.provider.rawValue).joined())
+                // Sorted, so cycling the platform order (avatar swipe) keeps
+                // this page's identity and animates in place instead of
+                // rebuilding the whole library; adding or removing an
+                // account still rebuilds it.
+                .id(rankingOnly ? account.profile.map { String($0.userId) } : libraryEntries.map(\.provider.rawValue).sorted().joined())
                 .accessibilityIdentifier("accountProfileScroll")
             } else {
                 #if os(iOS)

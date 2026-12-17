@@ -369,7 +369,13 @@ struct IOSMiniPlayerBar: View {
     private var verticalExpandGesture: some Gesture {
         DragGesture(minimumDistance: 12)
             .onEnded { value in
-                guard abs(value.translation.height) > abs(value.translation.width) else { return }
+                // Strict direction lock: only a clearly vertical drag expands;
+                // a diagonal one must not steal a horizontal skip (or vice versa).
+                let vertical = max(abs(value.translation.height),
+                                   abs(value.predictedEndTranslation.height))
+                let horizontal = max(abs(value.translation.width),
+                                     abs(value.predictedEndTranslation.width))
+                guard vertical > horizontal * 1.4 else { return }
                 #if os(iOS)
                 guard NowPlayingPresentationMetrics.shouldExpandFromMiniPlayer(
                     translation: value.translation.height,
@@ -522,15 +528,24 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
 
         private var hasPrev = false
         private var hasNext = false
+        private var currentSlotArtworkSize: CGFloat = 24
         private var currentSnapshot: MiniPlayerTrackSnapshot?
         private var previousSnapshot: MiniPlayerTrackSnapshot?
         private var nextSnapshot: MiniPlayerTrackSnapshot?
         private var isCommitting = false
+        /// Bumped whenever a strip animation is interrupted or replaced, so a
+        /// stale completion can neither reset state nor fire a second skip.
+        private var stripAnimationGeneration = 0
+        private var isStripAnimating = false
+        private var lastLayoutWidth: CGFloat = 0
+        /// Translation at `.began`, after rebasing onto an interrupted
+        /// animation's visual offset; axis lock uses movement since then.
+        private var dragStartTranslation: CGPoint = .zero
         private var dragAxis: Axis?
         private let gap: CGFloat = 12
         private let haptic = UIImpactFeedbackGenerator(style: .light)
 
-        private enum Axis { case horizontal, vertical }
+        private enum Axis { case horizontal, vertical, rejected }
 
         override init(frame: CGRect) {
             super.init(frame: frame)
@@ -561,7 +576,20 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
 
         override func layoutSubviews() {
             super.layoutSubviews()
-            guard !isCommitting else { return }
+            // A width change (rotation, inline/expanded swap) invalidates the
+            // page width any in-flight offset was computed against; drop the
+            // residual offset instead of leaving the strip stranded.
+            if abs(bounds.width - lastLayoutWidth) > 0.5 {
+                lastLayoutWidth = bounds.width
+                if isStripAnimating || trackStrip.transform != .identity {
+                    stripAnimationGeneration += 1
+                    isStripAnimating = false
+                    isCommitting = false
+                    dragAxis = nil
+                    trackStrip.layer.removeAllAnimations()
+                    trackStrip.transform = .identity
+                }
+            }
             let w = bounds.width
             let h = bounds.height
             let pw = pageWidth
@@ -580,6 +608,7 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
         ) {
             hasPrev = previous != nil
             hasNext = next != nil
+            currentSlotArtworkSize = artworkSize
 
             if currentSnapshot != current {
                 currentSnapshot = current
@@ -604,8 +633,16 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
 
         override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
             guard let pan = gestureRecognizer as? UIPanGestureRecognizer else { return true }
+            // Begin only for a clearly dominant axis (horizontal skip or
+            // upward expand). A diagonal drag begins neither, so it can
+            // never half-trigger a skip or an expand.
             let v = pan.velocity(in: self)
-            return abs(v.x) > 10 || v.y < -10
+            let t = pan.translation(in: self)
+            let horizontal = max(abs(v.x), abs(t.x) * 8)
+            let vertical = max(abs(v.y), abs(t.y) * 8)
+            guard max(horizontal, vertical) > 24 else { return false }
+            if horizontal > vertical * 1.4 { return true }
+            return vertical > horizontal * 1.4 && v.y < 0
         }
 
         func gestureRecognizer(
@@ -616,20 +653,47 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
         }
 
         @objc private func handlePan(_ pan: UIPanGestureRecognizer) {
-            guard !isCommitting, hasCurrentTrack else { return }
-            let translation = pan.translation(in: self)
+            guard hasCurrentTrack else { return }
             let velocity = pan.velocity(in: self)
 
             switch pan.state {
             case .began:
+                // A new swipe may start while the previous commit/spring is
+                // still animating. Take over from the strip's visual position
+                // instead of dropping the gesture (which left the bar
+                // unresponsive or snapping back under the finger).
+                if isStripAnimating {
+                    let visualX = trackStrip.layer.presentation()?.transform.m41
+                        ?? trackStrip.transform.tx
+                    stripAnimationGeneration += 1
+                    isStripAnimating = false
+                    isCommitting = false
+                    trackStrip.layer.removeAllAnimations()
+                    trackStrip.transform = CGAffineTransform(translationX: visualX, y: 0)
+                    pan.setTranslation(CGPoint(x: visualX, y: 0), in: self)
+                }
                 dragAxis = nil
+                dragStartTranslation = pan.translation(in: self)
                 haptic.prepare()
                 currentSlot.pauseMarquee()
 
             case .changed:
+                let translation = pan.translation(in: self)
                 if dragAxis == nil {
-                    guard abs(translation.x) >= 6 || abs(translation.y) >= 6 else { return }
-                    dragAxis = abs(translation.x) >= abs(translation.y) ? .horizontal : .vertical
+                    // Lock only once one axis clearly dominates; a sustained
+                    // diagonal locks to neither and triggers nothing.
+                    let movedX = abs(translation.x - dragStartTranslation.x)
+                    let movedY = abs(translation.y - dragStartTranslation.y)
+                    guard max(movedX, movedY) >= 8 else { return }
+                    if movedX > movedY * 1.4 {
+                        dragAxis = .horizontal
+                    } else if movedY > movedX * 1.4 {
+                        dragAxis = .vertical
+                    } else if max(movedX, movedY) >= 28 {
+                        dragAxis = .rejected
+                    } else {
+                        return
+                    }
                 }
                 guard dragAxis == .horizontal else { return }
                 let pw = pageWidth
@@ -641,23 +705,49 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
                 }
                 trackStrip.transform = CGAffineTransform(translationX: dx, y: 0)
 
-            case .ended, .cancelled, .failed:
+            case .cancelled, .failed:
+                // A cancelled gesture (system interruption, another recognizer
+                // winning) must never commit a skip or an expand.
+                dragAxis = nil
+                if trackStrip.transform != .identity {
+                    springBack()
+                } else {
+                    currentSlot.resumeMarquee()
+                }
+
+            case .ended:
+                let translation = pan.translation(in: self)
                 let axis = dragAxis
                 dragAxis = nil
 
                 if axis == .vertical {
-                    if translation.y < -24 || velocity.y < -360 {
+                    // Re-verify at release: a drag that curved diagonal
+                    // after locking must not expand.
+                    let movedX = abs(translation.x - dragStartTranslation.x)
+                    let movedY = abs(translation.y - dragStartTranslation.y)
+                    if movedY > movedX * 1.2,
+                       translation.y < -24 || velocity.y < -360 {
                         onSwipeUp?()
                     }
-                    currentSlot.resumeMarquee()
+                    // An interrupted commit may have left a residual offset.
+                    if trackStrip.transform != .identity { springBack() }
+                    else { currentSlot.resumeMarquee() }
                     return
                 }
 
                 guard axis == .horizontal else {
-                    currentSlot.resumeMarquee()
+                    if trackStrip.transform != .identity { springBack() }
+                    else { currentSlot.resumeMarquee() }
                     return
                 }
 
+                // Same release check for skips: curved-diagonal drags spring back.
+                let movedX = abs(translation.x - dragStartTranslation.x)
+                let movedY = abs(translation.y - dragStartTranslation.y)
+                guard movedX > movedY * 1.2 else {
+                    springBack()
+                    return
+                }
                 let pw = pageWidth
                 let dx = translation.x
                 let vx = velocity.x
@@ -670,23 +760,65 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
 
                 if (triggeredNext && hasNext) || (triggeredPrev && hasPrev) {
                     isCommitting = true
+                    isStripAnimating = true
+                    stripAnimationGeneration += 1
+                    let generation = stripAnimationGeneration
                     haptic.impactOccurred()
                     let targetX: CGFloat = triggeredNext ? -pw : pw
                     let incomingSlot = triggeredNext ? nextSlot : prevSlot
                     let incomingSnapshot = triggeredNext ? nextSnapshot : previousSnapshot
+                    let outgoingSnapshot = currentSnapshot
                     UIView.animate(
                         withDuration: 0.20,
                         delay: 0,
-                        options: [.curveEaseOut, .beginFromCurrentState]
+                        options: [.curveEaseOut, .beginFromCurrentState, .allowUserInteraction]
                     ) {
                         self.trackStrip.transform = CGAffineTransform(translationX: targetX, y: 0)
                     } completion: { _ in
+                        // Interrupted by a new swipe: that gesture owns the
+                        // strip now and decides whether a skip happens.
+                        guard generation == self.stripAnimationGeneration else { return }
+                        self.isStripAnimating = false
+                        self.isCommitting = false
+                        self.trackStrip.transform = .identity
+                        // The track already changed underneath us (auto
+                        // advance, remote command): adopting the stale
+                        // incoming slot or firing another skip would
+                        // double-advance.
+                        guard self.currentSnapshot == outgoingSnapshot else {
+                            self.currentSlot.resumeMarquee()
+                            return
+                        }
                         if let incomingSnapshot {
                             self.currentSnapshot = incomingSnapshot
                             self.currentSlot.adopt(from: incomingSlot, track: incomingSnapshot)
+                            // Rotate the side slots optimistically so a swipe
+                            // that starts before SwiftUI republishes still
+                            // shows the right neighbours; `update` reconciles.
+                            if triggeredNext {
+                                self.previousSnapshot = outgoingSnapshot
+                                self.hasPrev = outgoingSnapshot != nil
+                                self.prevSlot.isHidden = outgoingSnapshot == nil
+                                if let outgoingSnapshot {
+                                    self.prevSlot.configure(track: outgoingSnapshot,
+                                                            artworkSize: self.currentSlotArtworkSize)
+                                }
+                                self.nextSnapshot = nil
+                                self.hasNext = false
+                                self.nextSlot.isHidden = true
+                            } else {
+                                self.nextSnapshot = outgoingSnapshot
+                                self.hasNext = outgoingSnapshot != nil
+                                self.nextSlot.isHidden = outgoingSnapshot == nil
+                                if let outgoingSnapshot {
+                                    self.nextSlot.configure(track: outgoingSnapshot,
+                                                            artworkSize: self.currentSlotArtworkSize)
+                                }
+                                self.previousSnapshot = nil
+                                self.hasPrev = false
+                                self.prevSlot.isHidden = true
+                            }
                         }
-                        self.trackStrip.transform = .identity
-                        self.isCommitting = false
                         if triggeredNext {
                             self.onNext?()
                         } else {
@@ -707,6 +839,9 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
         }
 
         private func springBack() {
+            isStripAnimating = true
+            stripAnimationGeneration += 1
+            let generation = stripAnimationGeneration
             UIView.animate(
                 withDuration: 0.30,
                 delay: 0,
@@ -716,7 +851,9 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
             ) {
                 self.trackStrip.transform = .identity
             } completion: { _ in
-                self.currentSlot.resumeMarquee()
+                guard generation == self.stripAnimationGeneration else { return }
+                self.isStripAnimating = false
+                if self.dragAxis == nil { self.currentSlot.resumeMarquee() }
             }
         }
 

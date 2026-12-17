@@ -34,7 +34,8 @@ struct LibraryShortcut: Identifiable {
 
 /// Every signed-in platform at the top of the library at once: the avatars on
 /// the left, the platforms' marks and the first account's name on the right,
-/// then the shortcuts. The accounts are shown, not tapped.
+/// then the shortcuts. Swiping the avatars cycles the platform order (see
+/// `cyclePlatforms(next:)`); the accounts themselves are not tapped.
 struct LibraryAccountHeader: View {
     typealias Entry = LibraryAccountEntry
 
@@ -61,13 +62,50 @@ struct LibraryAccountHeader: View {
 
     private var isWide: Bool { width >= Self.wideWidth }
 
+    /// The one spring a platform cycle moves with: avatars, name, marks and
+    /// the by-platform shelves (`AggregateLibrarySections`) share it, so the
+    /// whole page settles together instead of in pieces.
+    static let cycleSpring = Animation.spring(response: 0.42, dampingFraction: 0.86)
+
+    /// Cycles the signed-in, enabled platforms through the user's order,
+    /// wrapping around: a left swipe brings the next platform to the front,
+    /// a right swipe the last one. The rotated platforms lead the saved
+    /// order — so the front avatar, the first platform in settings and the
+    /// first platform shelf always agree — and every other platform keeps
+    /// its relative place behind them. The default request context then
+    /// follows the new first platform, as it does after a settings drag.
+    private func cyclePlatforms(next: Bool) {
+        let mode = AggregateMode.shared
+        let cycle = mode.providers
+        guard cycle.count > 1 else { return }
+        let rotated = next ? Array(cycle.dropFirst()) + [cycle[0]]
+                           : [cycle[cycle.count - 1]] + Array(cycle.dropLast())
+        let rest = mode.order.filter { !cycle.contains($0) }
+        withAnimation(Self.cycleSpring) { mode.setOrder(rotated + rest) }
+        Task { await adoptBaseUntilSettled() }
+    }
+
+    /// `adoptBase` stands down while another switch is in flight, so a burst
+    /// of swipes can leave the default context behind the order; retry a few
+    /// times until it catches up (or plainly cannot).
+    private func adoptBaseUntilSettled() async {
+        for attempt in 0..<4 {
+            if attempt > 0 { try? await Task.sleep(nanoseconds: 350_000_000) }
+            _ = await AggregateMode.shared.adoptBase()
+            if AggregateMode.shared.providers.first == AccountStore.shared.provider { return }
+        }
+    }
+
     var body: some View {
         HStack(alignment: .center, spacing: Theme.Spacing.component) {
-            LibraryAvatarStack(entries: entries, side: Self.height, fansOut: isWide)
+            LibraryAvatarStack(entries: entries, side: Self.height, fansOut: isWide,
+                               onCycle: cyclePlatforms)
             VStack(alignment: .leading, spacing: 0) {
                 platformLine
+                    .animation(Self.cycleSpring, value: entries)
                 Spacer(minLength: 2)
                 nameLine
+                    .animation(Self.cycleSpring, value: entries)
                 Spacer(minLength: 2)
                 shortcuts
             }
@@ -118,6 +156,9 @@ struct LibraryAccountHeader: View {
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
                 .truncationMode(.tail)
+                // A new front account crossfades in with the avatar cycle.
+                .id(first.provider)
+                .transition(.opacity)
         } else {
             Button(action: onLogin) {
                 Text("登录 Coda")
@@ -185,15 +226,21 @@ struct LibraryAccountHeader: View {
 
     private static let labeledRowSpacing: CGFloat = 8
 
-    // These push a page: static glass with a press scale, since interactive glass
-    // keeps animating its touch response under the push on iOS 26.
+    // 历史/下载/收藏 carry the settings button's own touch response:
+    // interactive glass with a plain style, so the glass swells and springs
+    // back exactly as the toolbar gear does. The extras keep static glass
+    // with a press scale.
     private func labeledRow(includingExtras: Bool) -> some View {
         HStack(spacing: Self.labeledRowSpacing) {
-            Button(action: onRecents) { LibraryShortcutCapsule(title: String(localized: "历史"), icon: "clock") }
-                .buttonStyle(.pressable)
-            Button(action: onDownloads) { LibraryShortcutCapsule(title: String(localized: "下载"), icon: "arrow.down") }
-                .buttonStyle(.pressable)
-            collectionsButton { LibraryShortcutCapsule(title: String(localized: "收藏"), icon: "star") }
+            Button(action: onRecents) {
+                LibraryShortcutCapsule(title: String(localized: "历史"), icon: "clock", interactive: true)
+            }
+            .buttonStyle(.plain)
+            Button(action: onDownloads) {
+                LibraryShortcutCapsule(title: String(localized: "下载"), icon: "arrow.down", interactive: true)
+            }
+            .buttonStyle(.plain)
+            collectionsButton { LibraryShortcutCapsule(title: String(localized: "收藏"), icon: "star", interactive: true) }
             if includingExtras {
                 ForEach(extras) { extra in
                     Button(action: extra.action) { LibraryShortcutCapsule(title: extra.title, icon: extra.icon) }
@@ -211,15 +258,15 @@ struct LibraryAccountHeader: View {
     private var circleRow: some View {
         // Equal gaps between the circles, so the row fills the column's width.
         HStack(spacing: 0) {
-            Button(action: onRecents) { LibraryShortcutCircle(icon: "clock") }
-                .buttonStyle(.pressable)
+            Button(action: onRecents) { LibraryShortcutCircle(icon: "clock", interactive: true) }
+                .buttonStyle(.plain)
                 .accessibilityLabel("历史")
             Spacer(minLength: 8)
-            Button(action: onDownloads) { LibraryShortcutCircle(icon: "arrow.down") }
-                .buttonStyle(.pressable)
+            Button(action: onDownloads) { LibraryShortcutCircle(icon: "arrow.down", interactive: true) }
+                .buttonStyle(.plain)
                 .accessibilityLabel("下载")
             Spacer(minLength: 8)
-            collectionsButton { LibraryShortcutCircle(icon: "star") }
+            collectionsButton { LibraryShortcutCircle(icon: "star", interactive: true) }
             if !extras.isEmpty {
                 Spacer(minLength: 8)
                 moreMenu(side: 48)
@@ -229,7 +276,7 @@ struct LibraryAccountHeader: View {
 
     private func collectionsButton(@ViewBuilder label: () -> some View) -> some View {
         Button(action: onCollections, label: label)
-            .buttonStyle(.pressable)
+            .buttonStyle(.plain)
             .disabled(!hasCollections)
             .opacity(hasCollections ? 1 : 0.4)
             .accessibilityLabel("收藏")
@@ -257,7 +304,7 @@ struct LibraryAccountHeader: View {
 /// One round icon-only shortcut.
 private struct LibraryShortcutCircle: View {
     let icon: String
-    /// Only the menu keeps the glass's own touch response; it opens in place.
+    /// The glass's own touch response, as on the settings button.
     var interactive = false
     var side: CGFloat = 48
 
@@ -274,10 +321,12 @@ private struct LibraryShortcutCapsule: View {
     static let height: CGFloat = 44
     let title: String
     let icon: String
+    /// The glass's own touch response, as on the settings button.
+    var interactive = false
 
     var body: some View {
         LibraryShortcutCapsuleLabel(title: title, icon: icon)
-            .libraryGlass(in: Capsule())
+            .libraryGlass(in: Capsule(), interactive: interactive)
     }
 }
 
@@ -314,14 +363,19 @@ extension View {
 }
 
 /// Every signed-in account's avatar, the first one in front. Wide, they all sit
-/// side by side; narrow, at most two peek out from behind the first. Shown only:
-/// the stack takes no taps.
+/// side by side; narrow, at most two peek out from behind the first. A swipe
+/// cycles the platform order (`onCycle(true)` for the next platform, `false`
+/// for the last); taps do nothing.
 private struct LibraryAvatarStack: View {
     typealias Entry = LibraryAccountEntry
 
     let entries: [Entry]
     let side: CGFloat
     let fansOut: Bool
+    let onCycle: (Bool) -> Void
+
+    @State private var dragOffset: CGFloat = 0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var step: CGFloat { fansOut ? side * 0.4 : 14 }
     private var shownBehind: Int { min(max(entries.count - 1, 0), fansOut ? entries.count : 2) }
@@ -346,9 +400,37 @@ private struct LibraryAvatarStack: View {
             }
         }
         .frame(width: side + CGFloat(behind) * step, height: side, alignment: .leading)
+        .offset(x: dragOffset)
+        .contentShape(Rectangle())
+        // Simultaneous, so a vertical scroll starting on the avatars still
+        // scrolls; only a mostly-horizontal swipe cycles the platforms.
+        .simultaneousGesture(swipe, including: entries.count > 1 ? .all : .none)
         .animation(.spring(response: 0.38, dampingFraction: 0.82), value: fansOut)
+        .animation(reduceMotion ? nil : LibraryAccountHeader.cycleSpring, value: entries)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(entries.isEmpty ? String(localized: "未登录") : entries.map(\.nickname).joined(separator: "、"))
+        .accessibilityHint(entries.count > 1 ? "左右滑动切换平台顺序" : "")
+        .accessibilityAction(named: "下一个平台") { onCycle(true) }
+        .accessibilityAction(named: "上一个平台") { onCycle(false) }
+    }
+
+    /// Left brings the next platform to the front, right the last one,
+    /// wrapping around. The stack leans with the finger and springs back as
+    /// the new front avatar settles in, on the shared cycle spring.
+    private var swipe: some Gesture {
+        DragGesture(minimumDistance: 14)
+            .onChanged { value in
+                let dx = value.translation.width, dy = value.translation.height
+                dragOffset = abs(dx) >= abs(dy) ? min(max(dx * 0.35, -34), 34) : 0
+            }
+            .onEnded { value in
+                let dx = value.translation.width, dy = value.translation.height
+                let flick = value.predictedEndTranslation.width
+                let commit = abs(dx) >= abs(dy)
+                    && (abs(dx) >= 40 || (abs(dx) >= 18 && abs(flick) >= 110))
+                withAnimation(reduceMotion ? nil : LibraryAccountHeader.cycleSpring) { dragOffset = 0 }
+                if commit { onCycle(dx < 0) }
+            }
     }
 
     @ViewBuilder

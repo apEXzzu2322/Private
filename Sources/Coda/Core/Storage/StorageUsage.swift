@@ -86,6 +86,7 @@ actor StorageUsageReader {
     let roots: [URL]
     let imageDirectory: URL
     private let motionCoverDirectory = CodaPaths.motionCovers.standardizedFileURL
+    private let lockScreenArtworkDirectory = CodaPaths.lockScreenArtworks.standardizedFileURL
     let musicCacheDirectories: [URL]
     let downloadDirectory: URL
     let volumeURL: URL
@@ -120,7 +121,8 @@ actor StorageUsageReader {
                 guard info.isSymbolicLink != true, info.isRegularFile == true else { return }
                 let size = Int64(max(0, info.totalFileAllocatedSize ?? info.fileAllocatedSize ?? info.fileSize ?? 0))
                 let category: StorageCategory
-                if Self.contains(url, in: imageDirectory) || Self.contains(url, in: motionCoverDirectory) {
+                if Self.contains(url, in: imageDirectory) || Self.contains(url, in: motionCoverDirectory)
+                    || Self.contains(url, in: lockScreenArtworkDirectory) {
                     category = .imageCache
                 } else if musicCacheDirectories.contains(where: { Self.contains(url, in: $0) }) {
                     category = .musicCache

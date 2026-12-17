@@ -182,6 +182,9 @@ final class MotionCoverStore {
         generation += 1
         entries = [:]
         failures = [:]
+        // A lookup started before the clear must not be joined by the
+        // next resolve; its generation guard already drops its result.
+        inflight = [:]
         try? FileManager.default.removeItem(at: directory)
     }
 

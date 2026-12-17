@@ -10,6 +10,7 @@ struct MotionCover: Equatable {
     /// The video's bottom edge, darkened until white text reads on it.
     static func load(_ url: URL) async -> MotionCover? {
         let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+        generator.appliesPreferredTrackTransform = true
         generator.maximumSize = CGSize(width: 240, height: 320)
         guard let frame = try? await generator.image(at: .zero).image else { return nil }
         let strip = CGRect(x: 0, y: frame.height * 9 / 10, width: frame.width, height: max(1, frame.height / 10))
@@ -39,7 +40,11 @@ struct MotionCover: Equatable {
 final class MotionCoverModel: ObservableObject {
     @Published private(set) var cover: MotionCover?
     @Published private var isReady = false
-    private var album: AlbumRef?
+    /// Album identity as the store keys it (artist + album), not the
+    /// raw `AlbumRef`: the same album from another platform carries a
+    /// different id/cover URL and must not flicker back to the still.
+    private var albumKey: String?
+    private var loadGeneration = 0
     private let store: MotionCoverStore
 
     init() { store = .shared }
@@ -47,9 +52,11 @@ final class MotionCoverModel: ObservableObject {
     /// Runs inside the view's task; a track change cancels the wait, not the
     /// lookup itself.
     func load(_ track: Track?) async {
-        guard let track else { album = nil; return show(nil) }
+        loadGeneration += 1
+        let generation = loadGeneration
+        guard let track else { albumKey = nil; return show(nil) }
         let saved = store.cached(for: track)
-        album = track.album
+        albumKey = Self.key(for: track)
         // The next song of the album keeps the video running.
         if let saved, saved == cover?.url { return objectWillChange.send() }
         show(nil)
@@ -57,16 +64,22 @@ final class MotionCoverModel: ObservableObject {
             // Skipping through songs should not search for each of them.
             do { try await Task.sleep(for: .milliseconds(600)) } catch { return }
         }
-        guard let url = await store.video(for: track), !Task.isCancelled else { return }
+        guard let url = await store.video(for: track),
+              !Task.isCancelled, loadGeneration == generation else { return }
         let loaded = await MotionCover.load(url)
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, loadGeneration == generation else { return }
         show(loaded)
+    }
+
+    private static func key(for track: Track) -> String {
+        MotionCoverStore.albumKey(track) ?? "\(track.album.id)|\(track.album.name)"
     }
 
     /// Whether the video can stand in for this song's cover right now; false
     /// for the moment between a track change and the lookup it starts.
     func isReady(for track: Track?) -> Bool {
-        isReady && cover != nil && album != nil && album == track?.album
+        guard isReady, cover != nil, let track, let albumKey else { return false }
+        return albumKey == Self.key(for: track)
     }
 
     func markReady(_ cover: MotionCover) {
@@ -124,6 +137,13 @@ struct LoopingVideo: UIViewRepresentable {
     func updateUIView(_ view: LoopingVideoView, context: Context) {
         view.onReady = onReady
         view.playing = playing
+        // `playing` only fires on change; a view mounted paused
+        // (behind the lyrics) still has to preroll its first frame,
+        // and a frame that became ready before `onReady` was wired
+        // must still be reported — otherwise readiness never lands
+        // and the still cover never gives way.
+        view.refreshPlayback()
+        view.reportReadyIfNeeded()
     }
 
     static func dismantleUIView(_ view: LoopingVideoView, coordinator: ()) { view.stop() }
@@ -141,6 +161,7 @@ final class LoopingVideoView: UIView {
     private var looper: AVPlayerLooper?
     private var readiness: NSKeyValueObservation?
     private var activation: NSObjectProtocol?
+    private var stopped = false
 
     init(url: URL) {
         super.init(frame: .zero)
@@ -154,7 +175,12 @@ final class LoopingVideoView: UIView {
         layer.player = player
         readiness = layer.observe(\.isReadyForDisplay, options: [.initial, .new]) { [weak self] layer, _ in
             guard layer.isReadyForDisplay else { return }
-            DispatchQueue.main.async { self?.onReady() }
+            DispatchQueue.main.async {
+                guard let self, !self.stopped else { return }
+                self.onReady()
+                // Preroll only: hold the first frame while paused.
+                if !self.playing { self.player.pause() }
+            }
         }
         // The system pauses video players in the background and leaves them so.
         activation = NotificationCenter.default.addObserver(
@@ -167,9 +193,32 @@ final class LoopingVideoView: UIView {
 
     deinit { if let activation { NotificationCenter.default.removeObserver(activation) } }
 
-    private func apply() { playing ? player.play() : player.pause() }
+    private func apply() { refreshPlayback() }
+
+    /// Plays when wanted; when paused but no frame is on screen yet,
+    /// plays just until the first frame lands (readiness pauses it),
+    /// so a paused mount still becomes ready instead of deadlocking
+    /// against the caller waiting for readiness before playing.
+    func refreshPlayback() {
+        guard !stopped else { return }
+        if playing || (layer as? AVPlayerLayer)?.isReadyForDisplay != true {
+            player.play()
+        } else {
+            player.pause()
+        }
+    }
+
+    func reportReadyIfNeeded() {
+        guard !stopped, (layer as? AVPlayerLayer)?.isReadyForDisplay == true else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.stopped else { return }
+            self.onReady()
+        }
+    }
 
     func stop() {
+        stopped = true
+        readiness = nil
         looper?.disableLooping()
         player.pause()
         player.removeAllItems()

@@ -323,6 +323,18 @@ final class SearchSession: ObservableObject {
         aggregate.reset()
         merged.reset()
     }
+
+    /// Back to the page's initial state: no query, no results, default scope/tab.
+    /// In-flight requests are invalidated by each model's `reset()`.
+    func resetToInitial() {
+        query = ""
+        scope = .all
+        aggregate.reset()
+        for model in [single, merged] + platforms.values {
+            model.tab = .all
+            model.reset()
+        }
+    }
 }
 
 struct SearchView: View {
@@ -334,18 +346,37 @@ struct SearchView: View {
     @State private var searchKeywords: [String] = []
     @FocusState private var searchFocused: Bool
     @Binding private var focusRequested: Bool
+    /// Bumped by the tab bar each time the search tab is entered from another
+    /// tab; entering clears the previous search (see `resetToInitialState`).
+    /// Zero and never bumped for pushed/sidebar search pages.
+    private let tabEntryToken: Int
+    private static let topAnchorID = "searchPageTop"
     #if os(iOS)
     @Environment(\.iPadChrome) private var iPadChrome
     #endif
 
-    init(query: String, focusRequested: Binding<Bool> = .constant(false)) {
+    init(query: String, focusRequested: Binding<Bool> = .constant(false), tabEntryToken: Int = 0) {
         _focusRequested = focusRequested
+        self.tabEntryToken = tabEntryToken
         _session = StateObject(wrappedValue: SearchSession(query: query))
         _searchText = State(initialValue: query)
     }
 
     var body: some View {
-        searchPage
+        ScrollViewReader { proxy in
+            searchPage
+            .onChange(of: tabEntryToken) { _ in
+                resetToInitialState()
+                // After the cleared content has shrunk, return to the top.
+                DispatchQueue.main.async {
+                    proxy.scrollTo(Self.topAnchorID, anchor: .top)
+                }
+            }
+            #if os(iOS)
+            // Dragging the page up or down dismisses the keyboard with the drag.
+            .scrollDismissesKeyboard(.interactively)
+            #endif
+        }
         .onSubmit(of: .search) {
             session.setQuery(searchText)
             #if os(iOS)
@@ -373,6 +404,17 @@ struct SearchView: View {
                 searchKeywords = Array(items.filter { $0 != keyword }.prefix(8))
             } catch { }
         }
+    }
+
+    /// Entering the search tab from another tab starts over: query, results,
+    /// suggestions, scope and keyboard all cleared. Re-tapping the search tab,
+    /// returning from a pushed page, or closing the player does not bump the
+    /// token, so those keep the current search.
+    private func resetToInitialState() {
+        searchFocused = false
+        searchKeywords = []
+        if !searchText.isEmpty { searchText = "" }
+        session.resetToInitial()
     }
 
     @ViewBuilder
@@ -496,6 +538,7 @@ struct SearchView: View {
             }
             .appTabRootTitleLift()
             .frame(maxWidth: .infinity, alignment: .leading)
+            .id(Self.topAnchorID)
         }
     }
 

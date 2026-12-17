@@ -162,8 +162,18 @@ final class PlayerService: ObservableObject {
 
     var showsPlaybackLoading: Bool {
         isLoadingQishuiFeed || fmLoadID != nil
-            || (isPlaying && (trackResolution?.generation == resolveGeneration || isBuffering))
+            || (wantsPlayback && (trackResolution?.generation == resolveGeneration || isBuffering
+                || offlineScan != nil))
     }
+    /// Playback intent, kept apart from `isPlaying`: loading gaps (source
+    /// resolution, offline scan, feed/FM refill, interruptions) flip
+    /// `isPlaying` off transiently, and a skip landing in such a gap must
+    /// still play the next song instead of selecting it paused. Only an
+    /// explicit pause, a paused selection, or a terminal stop clears it.
+    private var wantsPlayback = false
+    #if os(iOS)
+    private var isAudioInterrupted = false
+    #endif
     @Published private var trackResolution: (generation: Int, task: Task<Void, Never>)?
     private var qishuiPrefetch: (trackID: String, quality: AudioQuality, task: Task<Void, Never>)?
     @Published private(set) var isPlaying = false {
@@ -595,7 +605,8 @@ final class PlayerService: ObservableObject {
                 engine.play()
             }
         case .began:
-            wasPlayingBeforeInterruption = isPlaying
+            isAudioInterrupted = true
+            wasPlayingBeforeInterruption = wantsPlayback
             if isPlaying {
                 // Freeze decoding too, so resume can restart the hardware after
                 // the system releases our audio session.
@@ -605,13 +616,27 @@ final class PlayerService: ObservableObject {
                 persistState()
             }
         case .ended:
+            isAudioInterrupted = false
             let optionsValue = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
             let options = AVAudioSession.InterruptionOptions(rawValue: optionsValue)
-            let shouldResume = wasPlayingBeforeInterruption && options.contains(.shouldResume)
+            let shouldResume = wasPlayingBeforeInterruption && wantsPlayback && options.contains(.shouldResume)
             wasPlayingBeforeInterruption = false
-            guard shouldResume else { return }
-            engine.play()
-            isPlaying = engine.state == .playing || engine.state == .loading
+            guard shouldResume else {
+                // No resume granted: the intent ends with the interruption,
+                // unless a load is still on its way to playing.
+                if trackResolution == nil, offlineScan == nil, fmLoadID == nil, !isLoadingQishuiFeed {
+                    wantsPlayback = false
+                }
+                return
+            }
+            if engine.hasCurrentItem {
+                engine.play()
+                isPlaying = engine.state == .playing || engine.state == .loading
+            } else if let track = currentTrack, trackResolution == nil {
+                // Skipped during the interruption: the selection was never
+                // loaded, so load it now rather than leaving it paused.
+                startPlaying(track, resumeAt: progress)
+            }
             NowPlayingManager.shared.updateElapsed(progress, rate: isPlaying ? 1 : 0)
         @unknown default:
             break
@@ -712,11 +737,16 @@ final class PlayerService: ObservableObject {
             return
         }
         guard let track = currentTrack else { return }
-        if !isPlaying, qishuiFeedDrained, source.qishuiFeed?.hasMore == true {
+        if !isPlaying, !wantsPlayback, qishuiFeedDrained, source.qishuiFeed?.hasMore == true {
             advanceToNext(userInitiated: true)
             return
         }
         if isPlaying {
+            pause()
+            return
+        } else if wantsPlayback, trackResolution != nil || offlineScan != nil || isBuffering {
+            // Still loading toward playback: the tap means "stop", not a
+            // restart of the same resolution.
             pause()
             return
         } else if !engine.hasCurrentItem {
@@ -725,6 +755,7 @@ final class PlayerService: ObservableObject {
             startPlaying(track, resumeAt: progress)
             return
         } else {
+            wantsPlayback = true
             engine.play()
             zzTrace("toggle engine.play state=\(engine.state) t=\(String(describing: engine.currentPlaybackTime)) progress=\(progress)")
             isPlaying = engine.state == .playing || engine.state == .loading
@@ -733,10 +764,21 @@ final class PlayerService: ObservableObject {
         NowPlayingManager.shared.updateElapsed(progress, rate: isPlaying ? 1 : 0)
     }
 
-    func pause() {
+    /// - Parameter keepingIntent: internal loading gaps (feed/FM refill)
+    ///   pause the engine without cancelling the user's playback intent.
+    func pause(keepingIntent: Bool = false) {
         if isPlaying { RunLog.info(.playback, "暂停 \(currentTrack?.id ?? 0) at=\(Int(progress))") }
+        if !keepingIntent {
+            wantsPlayback = false
+            #if os(iOS)
+            wasPlayingBeforeInterruption = false
+            #endif
+        }
         fmLoadID = nil
         cancelQishuiFeedLoad()
+        offlineScan?.cancel()
+        offlineScan = nil
+        offlineScanID = UUID()
         if let resolution = trackResolution, resolution.generation == resolveGeneration {
             resolveGeneration += 1
             resolution.task.cancel()
@@ -762,7 +804,7 @@ final class PlayerService: ObservableObject {
             queueCount: activeQueue.count, currentIndex: currentIndex,
             isFM: isFMMode, repeatMode: repeatMode) else { return }
         currentIndex = idx
-        if isPlaying {
+        if wantsPlayback {
             startPlaying(activeQueue[idx])
         } else {
             selectPausedTrack(activeQueue[idx])
@@ -1383,6 +1425,21 @@ final class PlayerService: ObservableObject {
     }
 
     private func superviseSoundGap() {
+        // Intent survives but nothing is loaded or loading and the deck sits
+        // paused (a load/pause race stranded it): resume on the spot instead
+        // of waiting for a manual play tap. Explicit pauses clear the
+        // intent, and interruptions are excluded, so this cannot fight them.
+        #if os(iOS)
+        let interrupted = isAudioInterrupted
+        #else
+        let interrupted = false
+        #endif
+        if wantsPlayback, !interrupted, currentTrack != nil, engine.state == .paused,
+           trackResolution == nil, offlineScan == nil, fmLoadID == nil, !isLoadingQishuiFeed,
+           pendingSeek == nil, !isScrubbing, !isSwitchingAudioQuality {
+            engine.play()
+            isPlaying = engine.state == .playing || engine.state == .loading
+        }
         let waiting = isPlaying && currentTrack != nil && engine.state != .playing
         #if os(iOS)
         backgroundKeepAlive.update(needed: waiting && UIApplication.shared.applicationState != .active)
@@ -1608,7 +1665,7 @@ final class PlayerService: ObservableObject {
             return
         }
         if fmUpcoming.isEmpty {
-            pause()
+            pause(keepingIntent: true)
             let requestID = UUID()
             fmLoadID = requestID
             let refill = await PersonalFMRefill.load { self.fmLoadID == requestID }
@@ -1657,7 +1714,7 @@ final class PlayerService: ObservableObject {
         case .playNext:
             let track = playNextList.removeFirst()
             pendingAutoAdvance = !userInitiated
-            if userInitiated && !isPlaying {
+            if userInitiated && !wantsPlayback {
                 selectPausedTrack(track)
             } else {
                 startPlaying(track)
@@ -1665,7 +1722,7 @@ final class PlayerService: ObservableObject {
         case .queue(let idx):
             currentIndex = idx
             pendingAutoAdvance = !userInitiated
-            if userInitiated && !isPlaying {
+            if userInitiated && !wantsPlayback {
                 selectPausedTrack(activeQueue[idx])
             } else {
                 startPlaying(activeQueue[idx])
@@ -1676,6 +1733,7 @@ final class PlayerService: ObservableObject {
             if userInitiated {
                 ToastCenter.shared.show(String(localized: "已经是最后一首了"))
             } else {
+                wantsPlayback = false
                 isPlaying = false
                 NowPlayingManager.shared.updateElapsed(progress, rate: 0)
             }
@@ -1685,7 +1743,7 @@ final class PlayerService: ObservableObject {
     }
 
     private func loadMoreQishui(_ state: QishuiFeedState, userInitiated: Bool) {
-        pause()
+        pause(keepingIntent: true)
         qishuiFeedDrained = true
         isLoadingQishuiFeed = true
         qishuiContinuation.record(currentTrack, position: progress)
@@ -1775,6 +1833,7 @@ final class PlayerService: ObservableObject {
         lyricsSourcesWithoutLyrics = []
         lyricsLoadFailed = false
         for reporter in platformReporters { reporter.restart() }
+        wantsPlayback = false
         isPlaying = false
         lyricsCursor.activeIndex = nil
         AudioSpectrum.shared.reset()
@@ -1822,6 +1881,7 @@ final class PlayerService: ObservableObject {
         lyricsSourcesWithoutLyrics = []
         lyricsLoadFailed = false
         for reporter in platformReporters { reporter.restart() }
+        wantsPlayback = true
         isPlaying = true
         lyricsCursor.activeIndex = nil
         // Before the URL is even resolved: holds the bars still rather than
@@ -2088,7 +2148,7 @@ final class PlayerService: ObservableObject {
             : PlaybackSourceResolver.noSourceFailure)
         PlaybackDiagnostics.note("unplayable \(track.id) streak=\(consecutiveFailures) playing=\(isPlaying) -> skip: \(failure.lines)")
         ToastCenter.shared.show(failure.message(for: track))
-        guard isPlaying else {
+        guard wantsPlayback else {
             clearEngine()
             releaseCurrentPlaybackResources()
             return
@@ -2097,6 +2157,7 @@ final class PlayerService: ObservableObject {
             advancingAfterFailure = true
             advanceToNext(userInitiated: false)
         } else {
+            wantsPlayback = false
             isPlaying = false
         }
     }
@@ -2266,12 +2327,23 @@ final class PlayerService: ObservableObject {
         PlaybackDiagnostics.note("load \(track.id) \(asset.url.isFileURL ? "file" : (asset.url.host ?? "?")) "
             + "source=\(sourceID?.rawValue ?? "official") quality=\(servedQuality ?? "?") at=\(Int(initialPosition))")
         let loaded = await engine.load(asset.url, identifier: track.id, startAt: initialPosition,
-                                       autoplay: isPlaying, bufferDuration: extendedBuffer ? 16 : 8,
+                                       autoplay: wantsPlayback, bufferDuration: extendedBuffer ? 16 : 8,
                                        startTimeout: asset.url.isFileURL ? nil : StreamAttempts.noDataTimeout)
         PlaybackDiagnostics.note("load \(track.id) \(loaded ? "playing" : "failed") in \(String(format: "%.1f", Date().timeIntervalSince(loadStart)))s"
             + (engine.error.map { " error=\(PlaybackFailure.describe($0))" } ?? ""))
         guard generation == resolveGeneration, installationID == engineInstallationID else { return .superseded }
         if loaded {
+            // A pause/clear racing the load can leave the deck paused even
+            // though playback is still wanted; resume instead of stranding
+            // the song on a manual play tap.
+            if wantsPlayback, engine.state == .paused {
+                #if os(iOS)
+                if !isAudioInterrupted { engine.play() }
+                #else
+                engine.play()
+                #endif
+                isPlaying = engine.state == .playing || engine.state == .loading
+            }
             itemBecameReady(generation: generation)
             if track.platformSong?.source == .qishui, asset.url.isFileURL,
                let option = AudioQualityOption.qishuiLocal(url: asset.url, level: servedQuality, duration: duration) {
@@ -3073,6 +3145,7 @@ final class PlayerService: ObservableObject {
         }
         clearEngine()
         releaseCurrentPlaybackResources()
+        wantsPlayback = false
         isPlaying = false
         isBuffering = false
         offlineIssue = .init(kind: .missingTrack, trackName: track.name)
@@ -3095,7 +3168,8 @@ final class PlayerService: ObservableObject {
         if excludingFailedCurrent { candidates.removeAll { $0.origin == .queue(currentIndex) } }
         clearEngine()
         releaseCurrentPlaybackResources()
-        isPlaying = false
+        // Keep `isPlaying`/intent through the scan: a skip landing here must
+        // still play, and the bar shows loading instead of a play button.
         offlineScan = Task { [weak self] in
             guard let self, !Task.isCancelled, self.offlineScanID == requestID else { return }
             let selected = try? await OfflineQueueSelector.firstAvailable(candidates,
@@ -3108,6 +3182,8 @@ final class PlayerService: ObservableObject {
             self.offlineScan = nil
             guard let selected else {
                 self.pendingAutoAdvance = false
+                self.wantsPlayback = false
+                self.isPlaying = false
                 self.offlineIssue = .init(kind: .emptyQueue, trackName: nil)
                 self.isBuffering = false
                 NowPlayingManager.shared.updateElapsed(self.progress, rate: 0)

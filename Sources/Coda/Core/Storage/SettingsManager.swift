@@ -249,6 +249,7 @@ final class SettingsManager: ObservableObject {
         ]
         #if os(iOS)
         static let motionCover = "settings.motionCover"
+        static let lockScreenFullScreenArtwork = "settings.lockScreenFullScreenArtwork"
         static let keepNowPlayingAwake = "settings.keepNowPlayingAwake"
         static let mixWithOtherApps = "settings.mixWithOtherApps"
         static let shakeToRotate = "settings.shakeToRotate"
@@ -514,9 +515,27 @@ final class SettingsManager: ObservableObject {
     }
 
     /// Match albums with Apple Music's motion artwork and fill the iPhone
-    /// player's artwork page with it. Experimental, so off until chosen.
+    /// player's artwork page with it; on the Lock Screen a matched tall
+    /// video also takes priority over the encoded still cover. On by
+    /// default; an explicit choice is kept.
     @Published var motionCoverEnabled: Bool {
-        didSet { RunLog.setting("动态封面", oldValue, motionCoverEnabled); UserDefaults.standard.set(motionCoverEnabled, forKey: Keys.motionCover) }
+        didSet {
+            RunLog.setting("动态封面", oldValue, motionCoverEnabled)
+            UserDefaults.standard.set(motionCoverEnabled, forKey: Keys.motionCover)
+            if #available(iOS 26.0, *) { NowPlayingManager.shared.applyLockScreenArtworkPreference() }
+        }
+    }
+
+    /// iOS 26 Lock Screen fullscreen artwork: the matched motion video
+    /// when there is one, otherwise the still cover encoded as a 3:4
+    /// video (a square still alone never triggers fullscreen). On by
+    /// default; below iOS 26 the square cover shows as before.
+    @Published var lockScreenFullScreenArtworkEnabled: Bool {
+        didSet {
+            RunLog.setting("锁屏全屏封面", oldValue, lockScreenFullScreenArtworkEnabled)
+            UserDefaults.standard.set(lockScreenFullScreenArtworkEnabled, forKey: Keys.lockScreenFullScreenArtwork)
+            if #available(iOS 26.0, *) { NowPlayingManager.shared.applyLockScreenArtworkPreference() }
+        }
     }
 
     /// Shake the device to flip between portrait and landscape, even with
@@ -611,7 +630,8 @@ final class SettingsManager: ObservableObject {
         #if os(iOS)
         keepNowPlayingAwake = defaults.bool(forKey: Keys.keepNowPlayingAwake)
         mixWithOtherApps = defaults.bool(forKey: Keys.mixWithOtherApps)
-        motionCoverEnabled = defaults.bool(forKey: Keys.motionCover)
+        motionCoverEnabled = defaults.object(forKey: Keys.motionCover) as? Bool ?? true
+        lockScreenFullScreenArtworkEnabled = defaults.object(forKey: Keys.lockScreenFullScreenArtwork) as? Bool ?? true
         shakeToRotate = defaults.bool(forKey: Keys.shakeToRotate)
         #endif
         desktopLyricsCentered = defaults.object(forKey: Keys.desktopLyricsCentered) as? Bool ?? false

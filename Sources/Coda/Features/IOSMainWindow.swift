@@ -839,6 +839,9 @@ public struct IOSMainWindow: View {
     /// gave it: with the computed `tabSelection` the Now Playing zoom lost the mini
     /// player as its source (see `iOS26TabInterface`).
     @State private var nativeTab: IOSTab = .home
+    /// Bumped when the search tab is entered from another tab, so the search
+    /// page clears its previous query/results and starts over.
+    @State private var searchEntryToken = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var showLogin = false
@@ -1089,6 +1092,14 @@ public struct IOSMainWindow: View {
             customTabInterface
             #endif
         }
+        .onChange(of: selectedTab) { tab in
+            if tab == .search { searchEntryToken += 1 }
+        }
+        // Blank-area horizontal swipe between 推荐/探索/搜索 only; the
+        // recognizer itself rejects shelves, controls, edges and chrome.
+        .background {
+            TabSwipeGestureView(isEnabled: tabSwipeEnabled, onSwipe: swipeTab)
+        }
         .modifier(MiniPlayerAccessoryModifier(
             transitionNamespace: nowPlayingTransition,
             isEnabled: !isPhoneLandscape
@@ -1128,7 +1139,7 @@ public struct IOSMainWindow: View {
                     .environment(\.isMainTabVisible, nativeTab == .explore && !activeCoverFlow && !PlayerChromeState.shared.showNowPlaying)
             }
             Tab("搜索", systemImage: "magnifyingglass", value: .search) {
-                tabStack(.search) { SearchView(query: "").id(account.sessionRevision) }
+                tabStack(.search) { SearchView(query: "", tabEntryToken: searchEntryToken).id(account.sessionRevision) }
                     .environment(\.isMainTabVisible, nativeTab == .search && !activeCoverFlow && !PlayerChromeState.shared.showNowPlaying)
             }
             Tab(value: .library, role: .search) {
@@ -1165,7 +1176,7 @@ public struct IOSMainWindow: View {
                     page(.home, width: width) { tabStack(.home) { HomeView() } }
                     page(.explore, width: width) { tabStack(.explore) { ExploreView().id(account.sessionRevision) } }
                     page(.library, width: width) { tabStack(.library) { LibraryView(showLogin: $showLogin) } }
-                    page(.search, width: width) { tabStack(.search) { SearchView(query: "").id(account.sessionRevision) } }
+                    page(.search, width: width) { tabStack(.search) { SearchView(query: "", tabEntryToken: searchEntryToken).id(account.sessionRevision) } }
                 }
             }
             // Changes made under Cover Flow's own row push follow at once.
@@ -1283,6 +1294,24 @@ public struct IOSMainWindow: View {
 
     private static func order(of tab: IOSTab) -> Int {
         IOSTab.barItems.firstIndex { $0.tab == tab } ?? 0
+    }
+
+    /// The swipe switches tabs only from a root page of 推荐/探索/搜索 in
+    /// portrait: pushed pages keep the edge back gesture, landscape keeps
+    /// Cover Flow, and the library is never entered or left by swiping.
+    private var tabSwipeEnabled: Bool {
+        [.home, .explore, .search].contains(selectedTab)
+            && !isPhoneLandscape
+            && binding(for: selectedTab).wrappedValue.isEmpty
+            && !PlayerChromeState.shared.showNowPlaying
+    }
+
+    private func swipeTab(_ direction: Int) {
+        let tabs: [IOSTab] = [.home, .explore, .search]
+        guard tabSwipeEnabled,
+              let index = tabs.firstIndex(of: selectedTab),
+              tabs.indices.contains(index + direction) else { return }
+        selectPortraitTab(tabs[index + direction])
     }
 
     /// Landscape Cover Flow comes in from the side the next page does, and leaves towards
@@ -1436,6 +1465,255 @@ public struct IOSMainWindow: View {
         case .explore: return $explorePath
         case .library: return $libraryPath
         case .search: return $searchPath
+        }
+    }
+}
+
+/// Blank-area horizontal swipe between the 推荐/探索/搜索 root pages.
+///
+/// A passive pan recognizer on the window: it never cancels or delays touches,
+/// so scrolling, taps, long presses and context menus behave exactly as
+/// before; it only reports a swipe after the fact when every guard passes.
+/// Touches are rejected up front when they start on a horizontally scrolling
+/// shelf or panel — however little content it currently holds, so a song
+/// panel with one column, a shelf with two cards or a short row of keyword
+/// chips owns its drag exactly like a full one — a control (search field,
+/// segmented picker, tab-bar buttons), a
+/// button/link accessibility element, the screen edges (system back gesture),
+/// or the top/bottom chrome. Direction is locked once, from the first 20pt
+/// of travel, and sampled for the whole touch: a touch that starts out
+/// vertical (or diagonal) is rejected for good and can never curve into a
+/// tab swipe later, however it ends. A reported swipe must additionally
+/// travel at least 84pt, end within 24pt vertically at a 3.5:1 horizontal
+/// ratio (never peaking past 28pt vertically), and finish quickly with a
+/// clearly horizontal velocity.
+private struct TabSwipeGestureView: UIViewRepresentable {
+    var isEnabled: Bool
+    var onSwipe: (Int) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> HostView {
+        let view = HostView()
+        view.isUserInteractionEnabled = false
+        view.backgroundColor = .clear
+        let coordinator = context.coordinator
+        view.onWindowChange = { [weak view] window in
+            coordinator.attach(to: window, container: view?.superview?.superview ?? view?.superview)
+        }
+        return view
+    }
+
+    func updateUIView(_ view: HostView, context: Context) {
+        context.coordinator.isEnabled = isEnabled
+        context.coordinator.onSwipe = onSwipe
+        if let window = view.window {
+            context.coordinator.attach(to: window, container: view.superview?.superview ?? view.superview)
+        }
+    }
+
+    static func dismantleUIView(_ view: HostView, coordinator: Coordinator) {
+        coordinator.detach()
+    }
+
+    final class HostView: UIView {
+        var onWindowChange: ((UIWindow?) -> Void)?
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            onWindowChange?(window)
+        }
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var isEnabled = false
+        var onSwipe: ((Int) -> Void)?
+        private weak var container: UIView?
+        private var recognizer: UIPanGestureRecognizer?
+        private var beganAt: TimeInterval = 0
+
+        /// One-shot direction lock for the current touch. `.rejected` is
+        /// terminal: once a touch reads as vertical/diagonal scrolling it
+        /// stays rejected, even if it later swings horizontal.
+        private enum AxisLock { case undecided, horizontal, rejected }
+        private var axisLock: AxisLock = .rejected
+        private var isTracking = false
+        /// Sign of the locked horizontal direction (+1 right, -1 left).
+        private var lockedSign: CGFloat = 0
+        /// Furthest travel in the locked direction, for reversal checks.
+        private var furthestProgress: CGFloat = 0
+        /// Vertical excursion over the whole touch, so a scroll that wanders
+        /// down and back to a small net `dy` still counts as vertical.
+        private var minDy: CGFloat = 0
+        private var maxDy: CGFloat = 0
+
+        func attach(to window: UIWindow?, container: UIView?) {
+            self.container = container
+            guard let window else { return }
+            if let recognizer {
+                if recognizer.view === window { return }
+                recognizer.view?.removeGestureRecognizer(recognizer)
+            }
+            let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
+            pan.delegate = self
+            pan.maximumNumberOfTouches = 1
+            pan.cancelsTouchesInView = false
+            pan.delaysTouchesBegan = false
+            pan.delaysTouchesEnded = false
+            recognizer = pan
+            window.addGestureRecognizer(pan)
+        }
+
+        func detach() {
+            if let recognizer { recognizer.view?.removeGestureRecognizer(recognizer) }
+            recognizer = nil
+            resetTracking()
+        }
+
+        private func resetTracking() {
+            axisLock = .rejected
+            isTracking = false
+            lockedSign = 0
+            furthestProgress = 0
+            minDy = 0
+            maxDy = 0
+        }
+
+        /// Feeds one translation sample into the direction lock. Called on
+        /// began/changed/ended, so the whole path — not just where the
+        /// finger lifts — decides whether this was a horizontal swipe.
+        private func sample(_ translation: CGPoint) {
+            guard axisLock != .rejected else { return }
+            let dx = translation.x, dy = translation.y
+            let ax = abs(dx), ay = abs(dy)
+            minDy = min(minDy, dy)
+            maxDy = max(maxDy, dy)
+
+            if axisLock == .undecided {
+                if hypot(dx, dy) >= 20 {
+                    // The first 20pt decide, permanently: within ~18° of
+                    // horizontal (3:1) locks horizontal; anything steeper is
+                    // scrolling and is never reconsidered for this touch.
+                    if ax >= 3 * ay {
+                        axisLock = .horizontal
+                        lockedSign = dx < 0 ? -1 : 1
+                        furthestProgress = ax
+                    } else {
+                        axisLock = .rejected
+                        return
+                    }
+                } else if ay >= 12 || maxDy - minDy >= 18 {
+                    // Substantial vertical travel before any horizontal lock
+                    // (e.g. scroll down, come back, then swing sideways):
+                    // vertical-first, rejected even though the net `dy` at
+                    // lock distance might later look small.
+                    axisLock = .rejected
+                    return
+                } else {
+                    return
+                }
+            }
+
+            // Locked horizontal: keep it that way for the rest of the touch.
+            let progress = dx * lockedSign
+            furthestProgress = max(furthestProgress, progress)
+            if progress < -6                       // crossed back past the start
+                || furthestProgress - progress > 32 // reversed / zig-zagged
+                || ay > 28                          // vertical peak, not just net
+                || maxDy - minDy > 36               // vertical wander either way
+                || (ax >= 40 && ax < 2.6 * ay) {    // turned diagonal mid-swipe
+                axisLock = .rejected
+            }
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                               shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+            true
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                               shouldReceive touch: UITouch) -> Bool {
+            guard isEnabled, let container, let hit = touch.view,
+                  hit.isDescendant(of: container), let window = hit.window,
+                  window.rootViewController?.presentedViewController == nil else { return false }
+            let point = touch.location(in: window)
+            let bounds = window.bounds
+            // Screen edges belong to the system back/forward gestures; the
+            // top and bottom bands hold the title bar, tab bar and mini player.
+            guard point.x >= 36, point.x <= bounds.width - 36,
+                  point.y >= 54, point.y <= bounds.height - 150 else { return false }
+            var view: UIView? = hit
+            var scrollViews = 0
+            while let current = view, current !== container {
+                if current is UIControl { return false }
+                if let scroll = current as? UIScrollView {
+                    scrollViews += 1
+                    // A horizontally scrolling shelf/panel owns this drag,
+                    // even when its content currently fits the viewport (one
+                    // song column, a few cards, a short chip row): SwiftUI
+                    // marks its axis with alwaysBounceHorizontal, and the
+                    // content-width check alone let such touches through to
+                    // switch tabs. The nested check is the backstop for any
+                    // scroller inside the page's own vertical one — every
+                    // tab root scrolls vertically, so a second scroll view
+                    // in the chain is shelf content, never blank page area.
+                    if scroll.alwaysBounceHorizontal && !scroll.alwaysBounceVertical {
+                        return false
+                    }
+                    if scroll.isScrollEnabled,
+                       scroll.contentSize.width > scroll.bounds.width + 1 {
+                        return false
+                    }
+                    if scrollViews > 1 { return false }
+                }
+                let traits = current.accessibilityTraits
+                if traits.contains(.button) || traits.contains(.link) || traits.contains(.adjustable) {
+                    return false
+                }
+                view = current.superview
+            }
+            return true
+        }
+
+        @objc private func handlePan(_ pan: UIPanGestureRecognizer) {
+            switch pan.state {
+            case .began:
+                resetTracking()
+                isTracking = true
+                axisLock = .undecided
+                beganAt = CACurrentMediaTime()
+                if let view = pan.view { sample(pan.translation(in: view)) }
+            case .changed:
+                guard isTracking else { return }
+                // Disabled mid-touch (page pushed, player opened) or a
+                // second finger landed: this touch can no longer swipe.
+                guard isEnabled, pan.numberOfTouches == 1 else {
+                    axisLock = .rejected
+                    return
+                }
+                if let view = pan.view { sample(pan.translation(in: view)) }
+            case .ended:
+                guard isTracking, isEnabled, let view = pan.view else {
+                    resetTracking()
+                    return
+                }
+                let translation = pan.translation(in: view)
+                let velocity = pan.velocity(in: view)
+                sample(translation)
+                let dx = translation.x, dy = translation.y
+                let locked = axisLock == .horizontal && (dx < 0) == (lockedSign < 0)
+                let duration = CACurrentMediaTime() - beganAt
+                resetTracking()
+                guard locked, duration <= 0.7,
+                      abs(dx) >= 84, abs(dy) <= 24, abs(dx) >= 3.5 * abs(dy),
+                      abs(velocity.x) >= 120, abs(velocity.x) >= 3 * abs(velocity.y),
+                      (velocity.x < 0) == (dx < 0) else { return }
+                let direction = dx < 0 ? 1 : -1
+                DispatchQueue.main.async { [weak self] in self?.onSwipe?(direction) }
+            case .cancelled, .failed:
+                resetTracking()
+            default:
+                break
+            }
         }
     }
 }

@@ -7,6 +7,11 @@ struct AggregateHomeView: View {
     @ObservedObject private var mode = AggregateMode.shared
     @StateObject private var model = AggregateHomeModel.shared
     @ObservedObject private var accounts = MusicAccountManager.shared
+    /// User order/hidden state of the theme sections below the featured row.
+    /// The featured （每日推荐大卡） row itself is never reordered or hidden.
+    @AppStorage(HomeSectionLayout.orderKey) private var sectionOrder = ""
+    @AppStorage(HomeSectionLayout.hiddenKey) private var hiddenSections = ""
+    @State private var showsSectionEditor = false
 
     private var providerKey: String {
         mode.browsingProviders.map { "\($0.rawValue):\(mode.userID(of: $0) ?? "")" }.joined(separator: "|")
@@ -20,6 +25,8 @@ struct AggregateHomeView: View {
     var body: some View {
         let slots = model.featureSlots
         let featured = Set(slots.compactMap { $0.feature?.playlistID })
+        let allSections = AggregateSection.all(in: model.homes, featured: featured)
+        let visibleSections = HomeSectionLayout.visible(allSections, order: sectionOrder, hidden: hiddenSections)
         ScenePreservingScrollView {
             // The title stays outside the lazy stack: once unloaded it could no
             // longer report that it has scrolled away.
@@ -35,10 +42,22 @@ struct AggregateHomeView: View {
                             .pageHeaderTopPadding(8)
                         // One flat list, one view per section: platforms that expand into a
                         // changing number of rows make the lazy stack lose track of its rows.
-                        ForEach(AggregateSection.all(in: model.homes, featured: featured)) { section in
-                            AggregateSectionView(section: section)
+                        ForEach(visibleSections) { section in
+                            AggregateSectionView(section: section, layout: layoutContext(for: section))
                                 .equatable()
                                 .pageSection(kind: section.kind, estimatedHeight: 260)
+                        }
+                        if allSections.contains(where: \.isEditable) {
+                            Button { showsSectionEditor = true } label: {
+                                Label("调整区块顺序", systemImage: "arrow.up.arrow.down")
+                                    .font(Theme.Typography.secondary)
+                                    .foregroundStyle(.secondary)
+                                    .frame(maxWidth: .infinity, minHeight: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityHint("调整推荐页区块的顺序或隐藏区块")
+                            .pageSection(kind: "home-layout-footer", estimatedHeight: 44)
                         }
                     }
                     PlayerClearanceSpacer()
@@ -61,6 +80,18 @@ struct AggregateHomeView: View {
             await model.load(force: force)
             await library
         }
+        .sheet(isPresented: $showsSectionEditor) {
+            HomeSectionLayoutEditor(
+                items: HomeSectionLayout.editable(allSections, order: sectionOrder),
+                defaultItems: allSections.filter(\.isEditable),
+                order: $sectionOrder, hidden: $hiddenSections)
+        }
+    }
+
+    private func layoutContext(for section: AggregateSection) -> HomeSectionLayoutContext? {
+        guard section.isEditable else { return nil }
+        return HomeSectionLayoutContext(key: section.layoutKey, hidden: $hiddenSections,
+                                        onEdit: { showsSectionEditor = true })
     }
 
     private var emptyPage: some View {
@@ -212,9 +243,29 @@ private struct AggregateSection: Identifiable, Equatable {
     let id: String
     let home: AggregateProviderHome
     let content: Content
+    /// Stable across accounts/sessions (`provider|module`), unlike `id` which
+    /// carries the user ID: the key the user's section order/hidden state uses.
+    let layoutKey: String
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.id == rhs.id && lhs.home === rhs.home && lhs.content == rhs.content
+    }
+
+    /// Theme sections can be reordered/hidden; transient failure rows cannot.
+    var isEditable: Bool {
+        if case .failure = content { return false }
+        return true
+    }
+
+    var title: String {
+        switch content {
+        case .failure(let title, _), .loading(let title): return title
+        case .songs(_, let title, _): return title
+        case .scenes: return String(localized: "听歌模式")
+        case .playlists(_, let slot): return home.provider.homeTitle(for: slot)
+        case .albums: return String(localized: "新碟上架")
+        case .artists: return String(localized: "推荐歌手")
+        }
     }
 
     /// Qishui's listening modes, every platform's songs, then playlists, then albums and artists.
@@ -257,10 +308,16 @@ private struct AggregateSection: Identifiable, Equatable {
         // Daily songs live in their featured card; only a failure needs a row here.
         if home.daily.isEmpty, !home.isLoadingDaily, let error = home.dailyError {
             result.append(.init(id: "daily:\(home.id)", home: home,
-                                content: .failure(title: home.dailyTitle, message: error)))
+                                content: .failure(title: home.dailyTitle, message: error),
+                                layoutKey: "\(home.provider.rawValue)|daily"))
         }
         for module in home.provider.homeModules {
             let content: Content?
+            // 「推荐歌单」no longer appears on the recommendation page.
+            if case .discovery(let slot) = module,
+               home.provider.homeTitle(for: slot).trimmingCharacters(in: .whitespaces) == "推荐歌单" {
+                continue
+            }
             switch module {
             case .similar:
                 let tracks = home.suggestions.likedTracks
@@ -269,7 +326,8 @@ private struct AggregateSection: Identifiable, Equatable {
             case .scenes:
                 content = .scenes(home.scenes, isLoading: home.isLoadingScenes)
             case .albums:
-                content = home.albums.isEmpty ? nil : .albums(home.albums)
+                // 「新碟上架」no longer appears on the recommendation page.
+                content = nil
             case .artists:
                 content = home.artists.isEmpty ? nil : .artists(home.artists)
             case .discovery(let slot) where home.provider.showsSongRows(slot):
@@ -285,12 +343,16 @@ private struct AggregateSection: Identifiable, Equatable {
             case .discovery(let slot):
                 content = shelves[slot].map { .playlists($0, slot: slot) }
             }
-            if let content { result.append(.init(id: "\(module.id):\(home.id)", home: home, content: content)) }
+            if let content {
+                result.append(.init(id: "\(module.id):\(home.id)", home: home, content: content,
+                                    layoutKey: "\(home.provider.rawValue)|\(module.id)"))
+            }
         }
         if !discovery.failedSlots.isEmpty, !discovery.isLoading, discovery.contents.isEmpty {
             result.append(.init(id: "failed:\(home.id)", home: home,
                                 content: .failure(title: String(localized: "推荐"),
-                                                  message: String(localized: "推荐加载失败，请重试"))))
+                                                  message: String(localized: "推荐加载失败，请重试")),
+                                layoutKey: "\(home.provider.rawValue)|failed"))
         }
         return result
     }
@@ -300,6 +362,8 @@ private struct AggregateSectionView: View, Equatable {
     static func == (lhs: Self, rhs: Self) -> Bool { lhs.section == rhs.section }
 
     let section: AggregateSection
+    /// Long-press layout actions for this section's header; nil in Explore etc.
+    var layout: HomeSectionLayoutContext?
     @Environment(\.openDestination) private var openDestination
 
     private var home: AggregateProviderHome { section.home }
@@ -323,14 +387,14 @@ private struct AggregateSectionView: View, Equatable {
 
     private func sceneShelf(_ scenes: [QishuiListeningScene], isLoading: Bool) -> some View {
         VStack(alignment: .leading, spacing: HomeLayout.headerSpacing) {
-            AggregateSectionHeader(provider: provider, title: String(localized: "听歌模式"))
+            AggregateSectionHeader(provider: provider, title: String(localized: "听歌模式"), layout: layout)
             QishuiScenesModule(scenes: scenes, isLoading: isLoading)
         }
     }
 
     private func playlistShelf(_ playlists: [PlaylistSummary], slot: HomeDiscoverySlot) -> some View {
         VStack(alignment: .leading, spacing: HomeLayout.headerSpacing) {
-            AggregateSectionHeader(provider: provider, title: provider.homeTitle(for: slot)) {
+            AggregateSectionHeader(provider: provider, title: provider.homeTitle(for: slot), layout: layout) {
                 openDestination(.aggregate(.discovery(provider, slot)))
             }
             HomeCoverShelf(items: playlists, cardWidth: HomeLayout.coverSize) { playlist in
@@ -346,7 +410,7 @@ private struct AggregateSectionView: View, Equatable {
 
     private func albumShelf(_ albums: [AlbumSummary]) -> some View {
         VStack(alignment: .leading, spacing: HomeLayout.headerSpacing) {
-            AggregateSectionHeader(provider: provider, title: String(localized: "新碟上架")) {
+            AggregateSectionHeader(provider: provider, title: String(localized: "新碟上架"), layout: layout) {
                 openDestination(.aggregate(.albums(provider)))
             }
             HomeCoverShelf(items: albums, cardWidth: HomeLayout.coverSize) { album in
@@ -362,7 +426,7 @@ private struct AggregateSectionView: View, Equatable {
 
     private func artistShelf(_ artists: [ArtistSummary]) -> some View {
         VStack(alignment: .leading, spacing: HomeLayout.headerSpacing) {
-            AggregateSectionHeader(provider: provider, title: String(localized: "推荐歌手")) {
+            AggregateSectionHeader(provider: provider, title: String(localized: "推荐歌手"), layout: layout) {
                 openDestination(.aggregate(.artists(provider)))
             }
             ProfileDetailCoverShelf(itemCount: artists.count, resetKey: artists.first?.id,
@@ -380,7 +444,7 @@ private struct AggregateSectionView: View, Equatable {
 
     private func songs(_ tracks: [Track], title: String, page: AggregatePage) -> some View {
         VStack(alignment: .leading, spacing: HomeLayout.songHeaderSpacing) {
-            AggregateSectionHeader(provider: provider, title: title) { openDestination(.aggregate(page)) }
+            AggregateSectionHeader(provider: provider, title: title, layout: layout) { openDestination(.aggregate(page)) }
             MusicTrackPanel(tracks: tracks, scrollsHorizontally: true,
                             horizontalRowLimit: 3, horizontalInset: Theme.Layout.trackListInset,
                             showsHorizontalPanel: false, showsRowSeparators: false)
@@ -390,7 +454,7 @@ private struct AggregateSectionView: View, Equatable {
 
     private func loading(_ title: String) -> some View {
         VStack(alignment: .leading, spacing: HomeLayout.songHeaderSpacing) {
-            AggregateSectionHeader(provider: provider, title: title)
+            AggregateSectionHeader(provider: provider, title: title, layout: layout)
             MusicLibraryLoadingView(rowsPerColumn: 3, scrollsHorizontally: true, showsHorizontalPanel: false,
                                     horizontalInset: Theme.Layout.trackListInset)
         }
@@ -414,9 +478,23 @@ private struct AggregateSectionView: View, Equatable {
 struct AggregateSectionHeader: View {
     let provider: MusicProvider
     let title: String
+    /// Set on the recommendation page: long-pressing the header (never the
+    /// cards below it) offers hiding this section or editing the layout.
+    var layout: HomeSectionLayoutContext?
     var action: (() -> Void)?
 
     var body: some View {
+        if let layout {
+            header.contextMenu {
+                Button("隐藏此区块", systemImage: "eye.slash") { layout.hide() }
+                Button("调整顺序与隐藏…", systemImage: "arrow.up.arrow.down") { layout.onEdit() }
+            }
+        } else {
+            header
+        }
+    }
+
+    private var header: some View {
         HStack(spacing: Theme.Spacing.small) {
             PlatformMark(provider: provider, size: 24)
             SectionHeader(title: LocalizedStringKey(title), action: action)
@@ -424,6 +502,161 @@ struct AggregateSectionHeader: View {
         .frame(maxWidth: .infinity, minHeight: HomeLayout.songHeaderHeight, alignment: .leading)
         .padding(.horizontal, Theme.Layout.contentInset)
         .aboveHorizontalScroller()
+    }
+}
+
+/// Long-press layout actions bound to one recommendation-page section.
+/// The hidden-state binding reads/writes current storage at tap time, so a
+/// section view kept alive by `Equatable` never acts on a stale list.
+struct HomeSectionLayoutContext {
+    let key: String
+    let hidden: Binding<String>
+    let onEdit: () -> Void
+
+    func hide() {
+        var keys = HomeSectionLayout.keys(in: hidden.wrappedValue)
+        if !keys.contains(key) { keys.append(key) }
+        hidden.wrappedValue = keys.joined(separator: ",")
+    }
+}
+
+/// Persisted order/hidden state of the recommendation page's theme sections
+/// （听歌模式 and the like). The featured row above them is not part of this.
+private enum HomeSectionLayout {
+    static let orderKey = "home.sectionOrder.v1"
+    static let hiddenKey = "home.hiddenSections.v1"
+
+    static func keys(in stored: String) -> [String] {
+        stored.split(separator: ",").map(String.init).filter { !$0.isEmpty }
+    }
+
+    /// Editable sections in the user's order (hidden ones included, for the
+    /// editor). Sections the stored order does not know yet — a newly enabled
+    /// platform, say — follow in their default order.
+    static func editable(_ sections: [AggregateSection], order: String) -> [AggregateSection] {
+        sorted(sections.filter(\.isEditable), order: order)
+    }
+
+    /// What the page shows: hidden theme sections removed, the rest in the
+    /// user's order. Failure rows are not editable and stay first so an error
+    /// is never buried by a custom order.
+    static func visible(_ sections: [AggregateSection], order: String, hidden: String) -> [AggregateSection] {
+        let hiddenKeys = Set(keys(in: hidden))
+        let failures = sections.filter { !$0.isEditable }
+        let shown = sections.filter { $0.isEditable && !hiddenKeys.contains($0.layoutKey) }
+        return failures + sorted(shown, order: order)
+    }
+
+    private static func sorted(_ sections: [AggregateSection], order: String) -> [AggregateSection] {
+        let stored = keys(in: order)
+        guard !stored.isEmpty else { return sections }
+        let rank = Dictionary(stored.enumerated().map { ($0.element, $0.offset) },
+                              uniquingKeysWith: { first, _ in first })
+        return sections.enumerated()
+            .sorted { lhs, rhs in
+                let l = rank[lhs.element.layoutKey] ?? Int.max
+                let r = rank[rhs.element.layoutKey] ?? Int.max
+                return l != r ? l < r : lhs.offset < rhs.offset
+            }
+            .map(\.element)
+    }
+}
+
+/// Drag to reorder, eye to hide/show. Works on a snapshot taken when opened,
+/// so sections finishing loading underneath never reshuffle the list mid-edit;
+/// keys of sections not currently present are preserved in storage.
+private struct HomeSectionLayoutEditor: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var items: [AggregateSection]
+    private let defaultItems: [AggregateSection]
+    @Binding private var order: String
+    @Binding private var hidden: String
+
+    init(items: [AggregateSection], defaultItems: [AggregateSection],
+         order: Binding<String>, hidden: Binding<String>) {
+        _items = State(initialValue: items)
+        self.defaultItems = defaultItems
+        _order = order
+        _hidden = hidden
+    }
+
+    private var hiddenKeys: Set<String> { Set(HomeSectionLayout.keys(in: hidden)) }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                ForEach(items) { section in
+                    row(section)
+                }
+                .onMove(perform: move)
+            }
+            .environment(\.editMode, .constant(.active))
+            .navigationTitle("调整区块")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("恢复默认") {
+                        order = ""
+                        hidden = ""
+                        items = defaultItems
+                    }
+                    .disabled(order.isEmpty && hidden.isEmpty)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
+        #if os(iOS)
+        .presentationDetents([.medium, .large])
+        #endif
+    }
+
+    private func row(_ section: AggregateSection) -> some View {
+        let isHidden = hiddenKeys.contains(section.layoutKey)
+        return HStack(spacing: Theme.Spacing.control) {
+            PlatformMark(provider: section.home.provider, size: 24)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(section.title)
+                    .foregroundStyle(isHidden ? .secondary : .primary)
+                    .lineLimit(1)
+                Text(section.home.provider.name)
+                    .font(Theme.Typography.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 8)
+            Button {
+                toggleHidden(section.layoutKey)
+            } label: {
+                Image(systemName: isHidden ? "eye.slash" : "eye")
+                    .foregroundStyle(isHidden ? .secondary : .primary)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(isHidden ? "显示\(section.title)" : "隐藏\(section.title)")
+        }
+        .opacity(isHidden ? 0.55 : 1)
+    }
+
+    private func move(fromOffsets: IndexSet, toOffset: Int) {
+        items.move(fromOffsets: fromOffsets, toOffset: toOffset)
+        let present = items.map(\.layoutKey)
+        let absent = HomeSectionLayout.keys(in: order).filter { !present.contains($0) }
+        order = (present + absent).joined(separator: ",")
+    }
+
+    private func toggleHidden(_ key: String) {
+        var keys = HomeSectionLayout.keys(in: hidden)
+        if let index = keys.firstIndex(of: key) {
+            keys.remove(at: index)
+        } else {
+            keys.append(key)
+        }
+        hidden = keys.joined(separator: ",")
     }
 }
 

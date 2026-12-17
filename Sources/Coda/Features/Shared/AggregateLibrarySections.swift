@@ -511,19 +511,22 @@ struct AggregateLibrarySections: View {
         // and the reorder sheet (which receives these entries) all omit them.
         let entries = LibraryPlaylistOrder.apply(LibraryPlaylistOrder.decode(storedOrder),
                                                  to: defaultEntries.filter { !hiddenIDs.contains($0.id) })
-        let showAggregate = layout == .merged && (aggregateLiked != nil || aggregatePlaceholder)
+        // The aggregate liked playlist shows in both layouts: leading the
+        // merged grid, and as its own 「聚合漫游」 shelf when grouped.
+        let showAggregate = aggregateLiked != nil || aggregatePlaceholder
         return VStack(alignment: .leading, spacing: sectionSpacing) {
             controls(count: entries.count + (showAggregate ? 1 : 0))
                 .padding(.horizontal, inset)
             Group {
                 if layout == .byPlatform {
-                    platformShelves(entries)
+                    platformShelves(entries, showAggregate: showAggregate)
                 } else if entries.isEmpty && !showAggregate {
                     emptyState
                 } else {
                     CardGrid {
-                        // The aggregate 「我喜欢的音乐」 leads the merged grid only;
-                        // by-platform shelves and the reorder sheet never show it.
+                        // The aggregate 「我喜欢的音乐」 leads the merged grid;
+                        // grouped, it gets the 「聚合漫游」 shelf instead. The
+                        // reorder sheet never shows it.
                         if showAggregate { aggregateCard }
                         ForEach(entries) { entry in
                             Button { openDestination(.playlist(entry.playlist.id)) } label: {
@@ -637,13 +640,33 @@ struct AggregateLibrarySections: View {
 
     // MARK: - By platform
 
-    /// One shelf per signed-in platform, keeping the user's order within each.
-    private func platformShelves(_ entries: [LibraryPlaylistEntry]) -> some View {
+    /// The 「聚合漫游」 shelf, then one shelf per signed-in platform in the
+    /// user's order, so the first platform shelf always matches the first
+    /// platform in settings (and the library header's front avatar).
+    private func platformShelves(_ entries: [LibraryPlaylistEntry], showAggregate: Bool) -> some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.section) {
+            if showAggregate { aggregateShelf }
             ForEach(mode.providers) { provider in
                 platformShelf(provider, entries: entries.filter { $0.provider == provider })
             }
         }
+        // Keyed to the order, not the providers: reordering (settings drag or
+        // an avatar swipe) slides the shelves into place, while signing in or
+        // enabling a platform does not animate a shelf in mid-load.
+        .animation(.spring(response: 0.42, dampingFraction: 0.86), value: mode.order)
+    }
+
+    /// The aggregate liked playlist as its own group, with the same card,
+    /// menu and rename as in the merged grid.
+    private var aggregateShelf: some View {
+        VStack(alignment: .leading, spacing: sectionSpacing) {
+            AggregateSectionHeader(count: 1) { openDestination(.aggregateLiked) }
+                .padding(.horizontal, inset)
+            aggregateCard
+                .frame(width: Theme.Layout.cardSize, alignment: .leading)
+                .padding(.horizontal, inset)
+        }
+        .accessibilityElement(children: .contain)
     }
 
     private func platformShelf(_ provider: MusicProvider, entries: [LibraryPlaylistEntry]) -> some View {
@@ -1014,6 +1037,84 @@ private struct PlatformSectionHeader: View {
         }
         // iOS 16: the shelf below widens its hit area over this row.
         .aboveHorizontalScroller()
+    }
+}
+
+/// The 「聚合漫游」 group's header, drawn exactly like a platform's: the mark,
+/// the name and a chevron opening the aggregate liked playlist.
+private struct AggregateSectionHeader: View {
+    let count: Int
+    let action: () -> Void
+    @State private var isHovering = false
+
+    var body: some View {
+        HStack(alignment: .center, spacing: Theme.Spacing.small) {
+            Button(action: action) {
+                HStack(alignment: .center, spacing: Theme.Spacing.small) {
+                    AggregateMark(size: 20)
+                    HStack(spacing: Theme.Spacing.tight) {
+                        Text("聚合漫游")
+                            .font(Theme.Typography.sectionTitle.weight(.semibold))
+                            .foregroundStyle(.primary)
+                        DisclosureChevron()
+                            .offset(x: isHovering ? 2 : 0)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.headerPress)
+            .scrollAwareHover { hovering in
+                withAnimation(AppAnimation.quick) { isHovering = hovering }
+            }
+            .accessibilityLabel("聚合漫游")
+            .accessibilityValue(String(localized: "\(count) 个歌单"))
+            Text("\(count)")
+                .font(Theme.Typography.secondary)
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            Spacer()
+        }
+        // iOS 16: the shelf below widens its hit area over this row.
+        .aboveHorizontalScroller()
+    }
+}
+
+/// The aggregate mark: a heart in a ring, drawn like the platform marks —
+/// one color, line work on the same 24-point grid (see `PlatformGlyph`).
+private struct AggregateMark: View {
+    var size: CGFloat = 20
+
+    var body: some View {
+        AggregateGlyph()
+            .frame(width: size, height: size)
+            .accessibilityHidden(true)
+    }
+}
+
+private struct AggregateGlyph: Shape {
+    func path(in rect: CGRect) -> Path {
+        let scale = min(rect.width, rect.height) / 24
+        var glyph = Path(ellipseIn: CGRect(x: 2.4, y: 2.4, width: 19.2, height: 19.2))
+            .strokedPath(StrokeStyle(lineWidth: 1.8))
+        var heart = Path()
+        heart.move(to: CGPoint(x: 12, y: 17.9))
+        heart.addCurve(to: CGPoint(x: 5.9, y: 9.4),
+                       control1: CGPoint(x: 7.6, y: 14.3), control2: CGPoint(x: 5.9, y: 11.7))
+        heart.addCurve(to: CGPoint(x: 9.1, y: 6.1),
+                       control1: CGPoint(x: 5.9, y: 7.5), control2: CGPoint(x: 7.3, y: 6.1))
+        heart.addCurve(to: CGPoint(x: 12, y: 7.8),
+                       control1: CGPoint(x: 10.3, y: 6.1), control2: CGPoint(x: 11.4, y: 6.8))
+        heart.addCurve(to: CGPoint(x: 14.9, y: 6.1),
+                       control1: CGPoint(x: 12.6, y: 6.8), control2: CGPoint(x: 13.7, y: 6.1))
+        heart.addCurve(to: CGPoint(x: 18.1, y: 9.4),
+                       control1: CGPoint(x: 16.7, y: 6.1), control2: CGPoint(x: 18.1, y: 7.5))
+        heart.addCurve(to: CGPoint(x: 12, y: 17.9),
+                       control1: CGPoint(x: 18.1, y: 11.7), control2: CGPoint(x: 16.4, y: 14.3))
+        heart.closeSubpath()
+        glyph.addPath(heart.strokedPath(StrokeStyle(lineWidth: 1.8, lineCap: .round, lineJoin: .round)))
+        return glyph.applying(
+            CGAffineTransform(translationX: rect.midX - 12 * scale, y: rect.midY - 12 * scale)
+                .scaledBy(x: scale, y: scale))
     }
 }
 

@@ -58,6 +58,9 @@ struct NowPlayingView: View {
     @State private var loadedArtwork = CachedImageState()
     @State private var loadedArtworkColors: ArtworkColors = .fallback
     @StateObject private var motionCover = MotionCoverModel()
+    /// Swipe offset for the expanded portrait cover, observed only by the
+    /// cover overlay so finger movement never re-evaluates the whole page.
+    @StateObject private var artworkSwipeOffset = ArtworkSwipeOffsetModel()
     @State private var portraitLyricsEntrancePresented = true
     @State private var portraitLyricsEntranceStartedAt: ContinuousClock.Instant?
     @State private var portraitLyricsExitStartedAt: ContinuousClock.Instant?
@@ -215,7 +218,10 @@ struct NowPlayingView: View {
         #if os(macOS)
         artworkStore.colors
         #else
-        artworkImage == nil ? .fallback : loadedArtworkColors
+        // Keep the outgoing song's colors until the new cover's are
+        // extracted, so the background crossfades instead of flashing the
+        // fallback palette on every skip.
+        loadedArtworkColors
         #endif
     }
 
@@ -268,10 +274,10 @@ struct NowPlayingView: View {
     }
 
     private func loadArtwork() async {
-        loadedArtworkColors = .fallback
         guard let urlString = player.currentTrack?.album.picUrl,
               let url = currentArtworkURL else {
             loadedArtwork = CachedImageState()
+            withAnimation(.easeInOut(duration: 0.45)) { loadedArtworkColors = .fallback }
             return
         }
         loadedArtwork = CachedImageState(url: url)
@@ -282,14 +288,15 @@ struct NowPlayingView: View {
             let extracted = await ArtworkPalette.extractAsync(from: image, cacheKey: urlString)
             guard !Task.isCancelled, currentArtworkURL == url else { return }
             loadedArtwork.finish(image, for: url)
-            loadedArtworkColors = extracted
+            withAnimation(.easeInOut(duration: 0.45)) { loadedArtworkColors = extracted }
         }
     }
 
     private func applyArtwork(_ image: PlatformImage, for url: URL, cacheKey: String) {
         guard !Task.isCancelled, currentArtworkURL == url else { return }
         loadedArtwork.finish(image, for: url)
-        loadedArtworkColors = ArtworkPalette.extract(from: image, cacheKey: cacheKey)
+        let extracted = ArtworkPalette.extract(from: image, cacheKey: cacheKey)
+        withAnimation(.easeInOut(duration: 0.45)) { loadedArtworkColors = extracted }
     }
     #endif
 
@@ -660,7 +667,9 @@ struct NowPlayingView: View {
             let pausedInset = expanded && !player.isPlaying ? frame.width * (1 - 0.74) / 2 : 0
             let displayedFrame = frame.insetBy(dx: pausedInset, dy: pausedInset)
             let motionReady = motionCover.isReady(for: player.currentTrack)
-            NowPlayingPortraitArtwork(image: artworkImage, isArtworkPage: expanded, isPlaying: player.isPlaying)
+            PortraitSwipeableArtwork(model: artworkSwipeOffset, image: artworkImage,
+                                     isArtworkPage: expanded, isPlaying: player.isPlaying,
+                                     cardWidth: displayedFrame.width)
                 .frame(width: displayedFrame.width, height: displayedFrame.height)
                 .position(x: displayedFrame.midX, y: displayedFrame.midY)
                 .animation(PortraitPageMotion.artwork(reduced: reducePlayerMotion), value: expanded)
@@ -697,16 +706,23 @@ struct NowPlayingView: View {
             .accessibilityLabel("返回专辑封面")
             .accessibilityIdentifier("portraitSmallArtwork")
         } else {
-            Button {
-                close()
-            } label: {
+            // Tap closes, horizontal swipe skips; the visible cover lives in
+            // the shared overlay and follows via `artworkSwipeOffset`.
+            NowPlayingArtworkSwipe(
+                cardWidth: size,
+                canGoPrevious: canSwipeToPrevious,
+                canGoNext: canSwipeToNext,
+                onOpen: { close() },
+                onPrevious: { player.previous() },
+                onNext: { player.next() },
+                offsetModel: artworkSwipeOffset
+            ) {
                 Color.clear
                     .frame(width: size, height: size)
                     .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
-            .buttonStyle(.plain)
-            .noFocusRing()
             .accessibilityLabel("收起正在播放")
+            .accessibilityHint("左右滑动切换上一首或下一首")
             .accessibilityIdentifier("portraitLargeArtwork")
         }
     }
@@ -1308,14 +1324,24 @@ struct NowPlayingView: View {
     }
 
     #if os(iOS)
-    /// Landscape artwork: swipe left/right to skip, tap to minimize now playing.
-    private func swipeableArtwork(size: CGFloat, cornerRadius: CGFloat?) -> some View {
-        let canGoPrevious = PlaybackAdvancePlan.previousIndex(
+    private var canSwipeToPrevious: Bool {
+        PlaybackAdvancePlan.previousIndex(
             queueCount: player.activeQueue.count, currentIndex: player.currentIndex,
             isFM: player.isFMMode, repeatMode: player.repeatMode) != nil
+    }
+
+    private var canSwipeToNext: Bool {
+        player.isFMMode || !player.playNextList.isEmpty
+            || player.activeQueue.indices.contains(player.currentIndex + 1)
+            || (player.repeatMode == .all && !player.activeQueue.isEmpty)
+    }
+
+    /// Landscape artwork: swipe left/right to skip, tap to minimize now playing.
+    private func swipeableArtwork(size: CGFloat, cornerRadius: CGFloat?) -> some View {
         return NowPlayingArtworkSwipe(
             cardWidth: size,
-            canGoPrevious: canGoPrevious,
+            canGoPrevious: canSwipeToPrevious,
+            canGoNext: canSwipeToNext,
             onOpen: { close() },
             onPrevious: { player.previous() },
             onNext: { player.next() }
@@ -2329,5 +2355,25 @@ private struct DesktopPlayerHandle: View {
         .environmentObject(NowPlayingArtworkStore())
         .tint(Theme.accent)
     #endif
+}
+#endif
+
+#if os(iOS)
+/// The shared portrait cover, observing only the swipe offset model so a
+/// finger drag redraws this cover alone, not the whole player page.
+private struct PortraitSwipeableArtwork: View {
+    @ObservedObject var model: ArtworkSwipeOffsetModel
+    let image: PlatformImage?
+    let isArtworkPage: Bool
+    let isPlaying: Bool
+    let cardWidth: CGFloat
+
+    var body: some View {
+        NowPlayingPortraitArtwork(image: image, isArtworkPage: isArtworkPage, isPlaying: isPlaying)
+            .modifier(ArtworkSwipeTransform(
+                offset: isArtworkPage ? model.offset : 0,
+                cardWidth: cardWidth,
+                presentationBox: model))
+    }
 }
 #endif

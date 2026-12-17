@@ -145,6 +145,11 @@ final class StorageSpaceModel: ObservableObject {
             case .imageCache:
                 try await images.clear()
                 MotionCoverStore.shared.clear()
+                #if os(iOS)
+                if #available(iOS 26.0, *) {
+                    _ = await LockScreenArtworkStore.shared.clearCache()
+                }
+                #endif
                 message = String(localized: "图片缓存已清除")
             case .musicCache:
                 try await AudioCache.shared.clear()

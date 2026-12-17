@@ -356,6 +356,12 @@ struct AdaptiveCapsulePlayerBar: View {
     private var expandGesture: some Gesture {
         DragGesture(minimumDistance: 8)
             .onEnded { value in
+                // Strict direction lock: diagonal drags never expand.
+                let vertical = max(abs(value.translation.height),
+                                   abs(value.predictedEndTranslation.height))
+                let horizontal = max(abs(value.translation.width),
+                                     abs(value.predictedEndTranslation.width))
+                guard vertical > horizontal * 1.4 else { return }
                 #if os(iOS)
                 guard NowPlayingPresentationMetrics.shouldExpandFromMiniPlayer(
                     translation: value.translation.height,
