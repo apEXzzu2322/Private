@@ -691,10 +691,15 @@ private enum HomeSectionLayout {
                 return Double(index)
             }
         }
-        return sections.enumerated()
-            .map { (element: $0.element, offset: $0.offset, rank: rank(at: $0.offset)) }
-            .sorted { $0.rank != $1.rank ? $0.rank < $1.rank : $0.offset < $1.offset }
-            .map(\.element)
+        typealias Ranked = (element: AggregateSection, offset: Int, rank: Double)
+        let ranked: [Ranked] = sections.enumerated().map { pair in
+            (element: pair.element, offset: pair.offset, rank: rank(at: pair.offset))
+        }
+        let ordered: [Ranked] = ranked.sorted { lhs, rhs in
+            if lhs.rank != rhs.rank { return lhs.rank < rhs.rank }
+            return lhs.offset < rhs.offset
+        }
+        return ordered.map { $0.element }
     }
 }
 

@@ -1227,7 +1227,7 @@ private struct MiniPlayerCurrentRow: View, Equatable {
                 .shadow(color: isInline ? .clear : .black.opacity(0.15), radius: isInline ? 0 : 4, y: isInline ? 0 : 1)
 
             SyncedMarqueePair(
-                resetKey: "\(track.id)-\(track.name)-\(track.artistNames)-\(isInline)",
+                resetKey: "\(track.identityKey)-\(track.name)-\(track.artistNames)-\(isInline)",
                 spacing: 0,
                 alignment: .leading,
                 showsSecondary: !isInline

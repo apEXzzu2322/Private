@@ -50,7 +50,10 @@ final class NowPlayingManager {
     /// still loading; published together with it, not before, so the
     /// Lock Screen never mixes this song's 1:1 with the previous
     /// song's held square/3:4.
-    private var pendingDynamicSquareArtwork: MPMediaItemAnimatedArtwork?
+    /// Type-erased: `MPMediaItemAnimatedArtwork` is iOS 26+, and a
+    /// stored property cannot be availability-gated. Only written and
+    /// read inside iOS 26 contexts, where it holds that type.
+    private var pendingDynamicSquareArtwork: Any?
     /// Warms the next song's cover + 3:4 preview after the current
     /// song's artwork is up, so a skip replaces fullscreen artwork
     /// in one step instead of waiting on fetch + framing.
@@ -335,9 +338,11 @@ final class NowPlayingManager {
         #endif
         var hasArtwork = info[MPMediaItemPropertyArtwork] != nil
         #if os(iOS)
-        hasArtwork = hasArtwork
-            || info[MPNowPlayingInfoProperty3x4AnimatedArtwork] != nil
-            || info[MPNowPlayingInfoProperty1x1AnimatedArtwork] != nil
+        if #available(iOS 26.0, *) {
+            hasArtwork = hasArtwork
+                || info[MPNowPlayingInfoProperty3x4AnimatedArtwork] != nil
+                || info[MPNowPlayingInfoProperty1x1AnimatedArtwork] != nil
+        }
         #endif
         if hasArtwork || (track.album.picUrl == nil && !motion) {
             publishInfoForcing()
@@ -809,9 +814,12 @@ final class NowPlayingManager {
             return
         }
         // Cached preview first; framing runs only on a cache miss.
-        let previewData = await LockScreenArtworkStore.shared
+        var previewData = await LockScreenArtworkStore.shared
             .cachedPreviewData(from: data)
-            ?? (try? await LockScreenArtworkStore.shared.previewData(from: data))
+        if previewData == nil {
+            previewData = try? await LockScreenArtworkStore.shared
+                .previewData(from: data)
+        }
         guard artworkGeneration == generation else { return }
         if dynamicTallGeneration == generation {
             publishSquareBesideDynamicTall(square, generation: generation)
