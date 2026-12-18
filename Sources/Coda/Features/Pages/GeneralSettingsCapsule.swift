@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // 「通用」页精简：主题/封面菜单弹窗（上下箭头），播放三开关单独拉出，
-// 音效/歌曲过渡进底部胶囊大卡（右箭头；背景是原界面的毛玻璃、不变暗，
-// 深浅色随系统 material 自适应）。呈现层从原「高级调节大卡」泛化而来，
+// 音效/歌曲过渡进底部胶囊大卡（右箭头；背景一层、胶囊一层，
+// 深浅色随系统自适应）。呈现层从原「高级调节大卡」泛化而来，
 // macOS 外观页的高级调节也走同一呈现层，原表单与功能不动。
 import SwiftUI
 
@@ -135,12 +135,11 @@ private struct CapsuleDragOffset: ViewModifier {
     }
 }
 
-// MARK: - 底部胶囊大卡呈现（毛玻璃背景不变暗、抓手区下滑关闭）
+// MARK: - 底部胶囊大卡呈现（背景一层+胶囊一层、抓手区下滑关闭）
 
-/// 把胶囊大卡挂到页面一级：背景是原界面的毛玻璃（不变暗），大卡从底部
+/// 把胶囊大卡挂到页面一级：背景是单层不透明分组色，大卡从底部
 /// 带轻微弹性升起、关闭反向下滑。下滑关闭只认抓手 + 标题区，内容滚动/
-/// 滑杆/拉杆不误触；过阈值或快甩关闭，没过弹回。原生 sheet 做不到不变暗
-/// + 左右小边距的浮卡，所以用页面级浮层；尺寸全部按页面实际大小算，
+/// 滑杆/拉杆不误触；过阈值或快甩关闭，没过弹回。原生 sheet 做不到左右小边距的浮卡，所以用页面级浮层；尺寸全部按页面实际大小算，
 /// 小屏/横屏/iPad/Mac 都不裁切、不溢出，内容内部滚动。
 /// iOS 16.0 起可用（不用 16.4 的 presentationBackground 等新 API）。
 struct BottomCapsulePresentation<Item: Hashable, CardContent: View>: ViewModifier {
@@ -152,7 +151,6 @@ struct BottomCapsulePresentation<Item: Hashable, CardContent: View>: ViewModifie
     private let cardContent: (Item) -> CardContent
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     /// 下滑关闭时大卡跟手的位移（只向下，上拉带橡皮筋阻尼）。
     /// 用 @State 只持有引用、不订阅发布：若用 @StateObject，位移每帧
     /// 发布都会让整个 modifier 的 body 重跑（背景+整卡+滚动内容全树
@@ -198,6 +196,12 @@ struct BottomCapsulePresentation<Item: Hashable, CardContent: View>: ViewModifie
                 .frame(width: proxy.size.width, height: proxy.size.height)
             }
             .animation(cardAnimation, value: item)
+            #if os(iOS)
+            // 胶囊打开时导航栏不再自带一层背景色：背景只剩 backdrop
+            // 一层，标题直接落在它上面，不再出现顶部色带。
+            .toolbarBackground(item == nil ? .automatic : .hidden,
+                               for: .navigationBar)
+            #endif
             // 关闭时浮层是空的，绝不能挡住页面本身的触摸；关闭动画
             // 期间也不再接收点按，避免重复关闭。
             .allowsHitTesting(item != nil)
@@ -220,40 +224,43 @@ struct BottomCapsulePresentation<Item: Hashable, CardContent: View>: ViewModifie
         }
     }
 
-    /// 原界面的毛玻璃：只模糊、不变暗，深浅色随系统 material 自适应。
-    /// 点背景关闭。拖动中背景保持恒定不淡出：模糊层淡出会让底下
-    /// 清晰原件透出，与模糊副本轮廓错开成双影（重影主因），且全屏
-    /// material 每帧改透明度要重新模糊合成。淡出只走关闭时的
-    /// .transition(.opacity)。
+    /// 背景只有一层：不透明的系统分组背景色，铺满安全区（盖住
+    /// 导航栏与底部边缘，不留上下色带）。不再用半透明毛玻璃——
+    /// 底页内容透出来会形成斑驳的第三、第四层颜色。点背景关闭；
+    /// 拖动中背景恒定，淡出只走关闭时的 .transition(.opacity)。
     private func backdrop(_ item: Item) -> some View {
         Button {
             // 打开动画期间吞掉点按但不关闭，防连点入口误关；
-            // 不用 .disabled，禁用态会把毛玻璃背景一起变淡。
+            // 不用 .disabled，禁用态会把背景一起变淡。
             if backdropArmed { dismiss() }
         } label: {
-            backdropFill
+            Rectangle()
+                .fill(backdropColor)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .ignoresSafeArea()
         .accessibilityLabel(Text("关闭") + Text(title(item)))
         .accessibilityIdentifier(accessibilityID(item) + "Backdrop")
     }
 
-    @ViewBuilder
-    private var backdropFill: some View {
-        if reduceTransparency {
-            Rectangle().fill(Platform.windowBackgroundColor)
-        } else {
-            Rectangle().fill(.thinMaterial)
-        }
+    private var backdropColor: Color {
+        #if os(iOS)
+        Color(uiColor: .systemGroupedBackground)
+        #elseif os(macOS)
+        Color(nsColor: .windowBackgroundColor)
+        #else
+        Platform.windowBackgroundColor
+        #endif
     }
 
-    /// 胶囊不透明底：系统次级背景（深色 #1C1C1E / 浅色 #F2F2F7），
-    /// 深浅随系统。只留背景一层毛玻璃，胶囊不再叠玻璃二次采样，
-    /// 下滑时不与静止的背景层错位出重影，颜色也不再层层发脏。
+    /// 胶囊不透明底：系统次级分组背景（深色 #1C1C1E / 浅色白色），
+    /// 与背景的分组色（深色黑 / 浅色 #F2F2F7）构成仅有的两层颜色；
+    /// 不能用 secondarySystemBackground，浅色下与背景同为 #F2F2F7
+    /// 会融成一层、胶囊边界消失。
     private var cardBackground: Color {
         #if os(iOS)
-        Color(uiColor: .secondarySystemBackground)
+        Color(uiColor: .secondarySystemGroupedBackground)
         #elseif os(macOS)
         Color(nsColor: .controlBackgroundColor)
         #else
@@ -267,7 +274,7 @@ struct BottomCapsulePresentation<Item: Hashable, CardContent: View>: ViewModifie
         // 底部浮起小边距；若页面底部还有播放栏等 chrome 占着安全区，
         // 再往上让开，避免大卡被 chrome 压住。
         let bottomMargin = 12 + max(0, proxy.safeAreaInsets.bottom - 34)
-        // 高度按入口内容比例占页面，顶部留一截毛玻璃背景可点按关闭；
+        // 高度按入口内容比例占页面，顶部留一截背景可点按关闭；
         // 横屏/小屏按可用高度钳制，内容内部滚动，不裁切。底部让开
         // chrome 后高度还要再钳一层，否则横屏小高时卡顶会溢出页面、
         // 抓手被裁。旋转后按新尺寸重算，残留下滑位移也钳在卡内。
@@ -288,14 +295,10 @@ struct BottomCapsulePresentation<Item: Hashable, CardContent: View>: ViewModifie
         // 卡内透明缝隙的点按也归卡片，不穿透到背景误关闭。
         .contentShape(shape)
         .clipShape(shape)
-        // 阴影只打在底色形状这一简单图层上：不用 compositingGroup
-        // 把整卡离屏合成再打阴影，跟手每帧不做整卡离屏渲染。
+        // 胶囊只有这一层底色：不加阴影、不加描边，阴影会在卡下
+        // 形成一条额外色带，描边是又一层颜色。
         .background {
             shape.fill(cardBackground)
-                .shadow(color: .black.opacity(0.12), radius: 12, y: 4)
-        }
-        .overlay {
-            shape.strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
         }
         .padding(.bottom, bottomMargin)
         .modifier(CapsuleDragOffset(state: dragState, maxOffset: max(height - 80, 0)))
@@ -334,8 +337,7 @@ struct BottomCapsulePresentation<Item: Hashable, CardContent: View>: ViewModifie
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(.secondary)
                         .frame(width: 32, height: 32)
-                        // 不透明浅底，不再叠第二层玻璃（单层毛玻璃方案）。
-                        .background(Color.primary.opacity(0.08), in: Circle())
+                        // 不带底色圆，胶囊内不再叠一层颜色。
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
