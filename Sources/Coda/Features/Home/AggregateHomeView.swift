@@ -191,27 +191,181 @@ private struct AggregateFeaturedRow: View, Equatable {
 /// window tab-swipe recognizer never receives card touches (so
 /// it cannot freeze the shelf), which leaves this guard as the
 /// only tap suppression on the featured row:
-/// a drag on the card suppresses its tap for the whole touch —
+/// a shelf drag suppresses the tap for the whole touch —
 /// including a finger that stops moving on the card for a while
 /// and then releases inside it, which a last-movement window
 /// alone let through as a tap — plus a short window after the
-/// drag ends, in case the button action lands after the gesture
-/// state resets. A genuine tap (no drag) is untouched;
-/// context-menu and play actions do not pass through the guard.
-/// Reference type so per-frame drag notes never re-evaluate the
-/// card. The active flag is driven by `@GestureState` at the call
-/// sites, so a cancelled drag can never leave it stuck on.
+/// drag ends, in case the button action lands late. A genuine
+/// tap (no drag) is untouched; context-menu and play actions do
+/// not pass through the guard. Reference type so drag notes
+/// never re-evaluate the card.
+///
+/// How the drag is observed matters, and is the root cause of
+/// the featured row not swiping while every shelf below it did.
+/// The shelves below share this row's exact container
+/// (`HorizontalPagingScrollView`, `LazyHStack`, clip disabled)
+/// and their cards are a plain button/link plus hover, or a tap
+/// plus `contextMenu` (the song rows) — no card below carries a
+/// SwiftUI drag or long-press gesture. The featured cards alone
+/// stacked two `simultaneousGesture` observers (drag for this
+/// guard, long press for the lift zIndex) on top of the button
+/// and its context menu, and that stack is what arbitrated
+/// against the shelf's own pan: the row froze, the shelves
+/// below — same container, no such gestures — scrolled. So on
+/// iOS the guard is now fed passively by the shelf scroll
+/// view's own pan recognizer (`FeaturedShelfDragObserver` adds
+/// a target, never a recognizer, and takes no touches), and
+/// the long-press lift observer is gone: the context menu's
+/// system preview is its own layer and the menu is modal while
+/// up, so the card underneath needs no raised zIndex and can
+/// never be left raised. The context menu itself stays — the
+/// song shelf below proves tap + context menu scrolls fine.
+/// macOS keeps the drag observer: there is no shelf pan to
+/// observe, and a mouse drag-release inside the card must
+/// still not fire it.
 final class CardTapDragGuard {
     private var lastDragAt: Date?
+    /// True from the shelf drag crossing the threshold until
+    /// the pan ends/cancels, however long the finger rests.
+    private(set) var isDragActive = false
 
     func noteDrag() { lastDragAt = Date() }
 
-    func suppressesTap(dragActive: Bool) -> Bool {
-        if dragActive { return true }
+    func setDragActive(_ active: Bool) {
+        isDragActive = active
+        noteDrag()
+    }
+
+    func suppressesTap() -> Bool {
+        if isDragActive { return true }
         guard let lastDragAt else { return false }
         return Date().timeIntervalSince(lastDragAt) < 0.25
     }
 }
+
+/// Feeds `CardTapDragGuard` for one featured card without
+/// adding any gesture the shelf must arbitrate against (see
+/// the guard's comment).
+struct FeaturedTapDragGuardModifier: ViewModifier {
+    let guardBox: CardTapDragGuard
+
+    func body(content: Content) -> some View {
+        #if os(iOS)
+        content.background(FeaturedShelfDragObserver(guardBox: guardBox))
+        #else
+        content.simultaneousGesture(
+            DragGesture(minimumDistance: 8)
+                .onChanged { _ in guardBox.setDragActive(true) }
+                .onEnded { _ in guardBox.setDragActive(false) }
+        )
+        // A cancelled drag may never deliver `onEnded`; never
+        // leave the guard stuck suppressing genuine taps.
+        .onDisappear { guardBox.setDragActive(false) }
+        #endif
+    }
+}
+
+#if os(iOS)
+/// Passive probe behind a featured card: finds the shelf scroll
+/// view above it and observes that scroll view's own pan
+/// recognizer. It installs no recognizer and takes no touches
+/// (`isUserInteractionEnabled = false`), so the shelf, the
+/// button and the context menu arbitrate exactly as they do on
+/// the shelves below the featured row.
+private struct FeaturedShelfDragObserver: UIViewRepresentable {
+    let guardBox: CardTapDragGuard
+
+    func makeUIView(context: Context) -> Probe {
+        let probe = Probe()
+        probe.guardBox = guardBox
+        return probe
+    }
+
+    func updateUIView(_ probe: Probe, context: Context) {
+        probe.guardBox = guardBox
+        probe.connect()
+    }
+
+    static func dismantleUIView(_ probe: Probe, coordinator: Void) {
+        probe.disconnect()
+    }
+
+    final class Probe: UIView {
+        var guardBox: CardTapDragGuard?
+        private weak var shelf: UIScrollView?
+        private var notifiedDrag = false
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            isUserInteractionEnabled = false
+            backgroundColor = .clear
+        }
+
+        required init?(coder: NSCoder) { fatalError() }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if window == nil { disconnect() } else { connect() }
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            connect()
+        }
+
+        /// The nearest scroll view above the card is the shelf;
+        /// the page's vertical scroller sits further up and is
+        /// never reached. Reconnects if the card is remounted
+        /// into a different shelf (lazy stack recycling).
+        func connect() {
+            guard window != nil else { return }
+            var ancestor = superview
+            while let view = ancestor {
+                if let scroll = view as? UIScrollView {
+                    guard scroll !== shelf else { return }
+                    disconnect()
+                    shelf = scroll
+                    scroll.panGestureRecognizer.addTarget(self, action: #selector(shelfPanChanged(_:)))
+                    return
+                }
+                ancestor = view.superview
+            }
+        }
+
+        func disconnect() {
+            shelf?.panGestureRecognizer.removeTarget(self, action: #selector(shelfPanChanged(_:)))
+            shelf = nil
+            // A card torn down mid-drag must not leave the guard
+            // stuck suppressing its next genuine tap; the short
+            // post-drag window still covers a late button action.
+            if notifiedDrag {
+                notifiedDrag = false
+                guardBox?.setDragActive(false)
+            }
+        }
+
+        @objc private func shelfPanChanged(_ pan: UIPanGestureRecognizer) {
+            guard let shelf else { return }
+            switch pan.state {
+            case .began, .changed:
+                // Same 8pt threshold the old drag observer used,
+                // measured on the shelf pan itself. Vertical page
+                // scrolls starting on the card move this pan
+                // mostly in y and never cross it in x.
+                guard !notifiedDrag, abs(pan.translation(in: shelf).x) >= 8 else { return }
+                notifiedDrag = true
+                guardBox?.setDragActive(true)
+            case .ended, .cancelled, .failed:
+                guard notifiedDrag else { return }
+                notifiedDrag = false
+                guardBox?.setDragActive(false)
+            default:
+                break
+            }
+        }
+    }
+}
+#endif
 
 private struct AggregateFeatureCard: View, Equatable {
     static func == (lhs: Self, rhs: Self) -> Bool { lhs.feature == rhs.feature }
@@ -220,26 +374,10 @@ private struct AggregateFeatureCard: View, Equatable {
     @Environment(\.openDestination) private var openDestination
     @State private var isHovering = false
     @State private var hoverExit: Task<Void, Never>?
-    /// Set when a long press lifts the card for its context menu. The
-    /// system preview owns the scale; this only raises the card above
-    /// its neighbours while lifted, and is cleared (with a rebuild of
-    /// the card subtree, dropping any preview transform the system
-    /// left behind) as soon as the row is swiped, so the lifted card
-    /// never slides over its neighbours still enlarged.
-    @State private var isLongPressed = false
-    @State private var resetGeneration = 0
-    /// Drops the raised zIndex once the context menu has presented.
-    /// SwiftUI's context menu reports no dismissal, so without this
-    /// the card stayed raised above its neighbours for good after
-    /// the menu closed (until a swipe happened to reset it).
-    @State private var longPressReset: Task<Void, Never>?
-    /// Last drag movement on this card, for tap suppression (see
+    /// Tap suppression after a shelf swipe (see
     /// `CardTapDragGuard`). A box, not `@State` value: writing it
-    /// per drag frame must not re-evaluate the card mid-scroll.
+    /// during a drag must not re-evaluate the card mid-scroll.
     @State private var tapDragGuard = CardTapDragGuard()
-    /// True for the whole drag touch, however long the finger
-    /// rests on the card before releasing (see `CardTapDragGuard`).
-    @GestureState private var isDragActive = false
     private let player = PlayerService.shared
 
     init(feature: AggregateFeature) { self.feature = feature }
@@ -262,55 +400,17 @@ private struct AggregateFeatureCard: View, Equatable {
         .scrollAwareHover(perform: hover)
         .onDisappear {
             hoverExit?.cancel()
-            longPressReset?.cancel()
             isHovering = false
-            isLongPressed = false
         }
         .contextMenu { Button("播放", systemImage: "play.fill", action: play) }
         .accessibilityAction(named: "播放", play)
-        // Simultaneous, so the button, the context menu and the row's
-        // scrolling all keep their gestures; these only observe.
-        .simultaneousGesture(
-            LongPressGesture(minimumDuration: 0.4)
-                .onEnded { _ in
-                    isLongPressed = true
-                    // The lift only needs the raised zIndex while
-                    // the menu presents; after that the preview is
-                    // the system's own layer and the card underneath
-                    // can return to row order, so closing the menu
-                    // (whenever that is) never leaves it raised.
-                    // No subtree rebuild here: that would tear down
-                    // the menu's source view mid-presentation.
-                    longPressReset?.cancel()
-                    longPressReset = Task {
-                        try? await Task.sleep(for: .milliseconds(800))
-                        guard !Task.isCancelled else { return }
-                        isLongPressed = false
-                    }
-                }
-        )
-        .simultaneousGesture(
-            DragGesture(minimumDistance: 8)
-                .updating($isDragActive) { _, active, _ in active = true }
-                .onChanged { _ in
-                    tapDragGuard.noteDrag()
-                    resetLongPress()
-                }
-                .onEnded { _ in tapDragGuard.noteDrag() }
-        )
-        .zIndex(isLongPressed ? 1 : 0)
-        .id(resetGeneration)
-    }
-
-    /// A swipe cancels the long-press state: zIndex back to the row's
-    /// order and a fresh card subtree (same size, cover seeded from
-    /// the memory cache), so no lifted scale/offset survives into
-    /// the scroll.
-    private func resetLongPress() {
-        longPressReset?.cancel()
-        guard isLongPressed else { return }
-        isLongPressed = false
-        resetGeneration += 1
+        // No SwiftUI drag/long-press observer on this card: that
+        // stack froze the shelf (see `CardTapDragGuard`). Tap
+        // suppression is fed passively by the shelf's own pan.
+        // The button, its press-pulse style and the hover play
+        // button above are untouched, so tap animation is the
+        // same as before.
+        .modifier(FeaturedTapDragGuardModifier(guardBox: tapDragGuard))
     }
 
     @ViewBuilder
@@ -343,7 +443,7 @@ private struct AggregateFeatureCard: View, Equatable {
     private func open() {
         // A swipe that started on this card must never end as its
         // tap (see `CardTapDragGuard`).
-        guard !tapDragGuard.suppressesTap(dragActive: isDragActive) else { return }
+        guard !tapDragGuard.suppressesTap() else { return }
         if case .open(let destination) = feature.action { openDestination(destination) } else { play() }
     }
 

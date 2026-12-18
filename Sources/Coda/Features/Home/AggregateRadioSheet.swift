@@ -21,12 +21,9 @@ struct AggregateRadioCard: View {
     @State private var hoverExit: Task<Void, Never>?
     @State private var showsConfig = false
     /// Same featured-row tap suppression as the daily cards (see
-    /// `CardTapDragGuard`): this card had no drag observer at all,
-    /// so a shelf swipe starting on it could only end as its tap.
+    /// `CardTapDragGuard`), fed passively by the shelf's own pan
+    /// on iOS — no SwiftUI drag observer on the card.
     @State private var tapDragGuard = CardTapDragGuard()
-    /// True for the whole drag touch, however long the finger
-    /// rests on the card before releasing (see `CardTapDragGuard`).
-    @GestureState private var isDragActive = false
     private let player = PlayerService.shared
 
     var body: some View {
@@ -59,15 +56,12 @@ struct AggregateRadioCard: View {
             }
             Button("配置聚合电台…", systemImage: "slider.horizontal.3") { showsConfig = true }
         }
-        // Simultaneous, so the button, the context menu and the
-        // row's scrolling all keep their gestures; this only
-        // observes drag movement for tap suppression.
-        .simultaneousGesture(
-            DragGesture(minimumDistance: 8)
-                .updating($isDragActive) { _, active, _ in active = true }
-                .onChanged { _ in tapDragGuard.noteDrag() }
-                .onEnded { _ in tapDragGuard.noteDrag() }
-        )
+        // No SwiftUI drag observer on this card: that froze the
+        // shelf (see `CardTapDragGuard`). Tap suppression is fed
+        // passively by the shelf's own pan; the button, its
+        // press-pulse style and the hover/loading play button
+        // are untouched, so tap animation is unchanged.
+        .modifier(FeaturedTapDragGuardModifier(guardBox: tapDragGuard))
         .accessibilityLabel("聚合电台，\(detail)")
         .accessibilityAction(named: "播放聚合电台", start)
         .sheet(isPresented: $showsConfig) {
@@ -99,7 +93,7 @@ struct AggregateRadioCard: View {
     /// card, so a shelf swipe never starts the radio. Context-menu
     /// and play-button actions call `start()` directly.
     private func tapStart() {
-        guard !tapDragGuard.suppressesTap(dragActive: isDragActive) else { return }
+        guard !tapDragGuard.suppressesTap() else { return }
         start()
     }
 
