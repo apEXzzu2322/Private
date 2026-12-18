@@ -539,12 +539,34 @@ final class MotionCoverModel: ObservableObject {
             // never re-fire to arm the deferred reveal; arm it
             // here. Button skips (no landing pending) cross at
             // once exactly as before.
+            //
+            // The button crossing must not restart the reveal
+            // from 0: the retained video is already on screen
+            // opaque under the frost peak (outgoing opacity 1),
+            // so resetting `revealProgress` dropped
+            // `incomingOpacity` to 0 and re-armed the
+            // scale/shift settle (0.94 / -12 for previous).
+            // The button frost then cleared onto the
+            // background/still layer first, and the video
+            // faded and settled back in as a second, separate
+            // settle — clicking previous to the dynamic song
+            // just left needed two settles instead of one.
+            // Keep the reveal complete so the layer stays
+            // opaque and unshifted, and only the frost lifts,
+            // once, over the same 0.55 as the button pulse.
+            // The swipe path keeps reveal 0: its placeholder
+            // square is what landed, and the crossing at
+            // landing exchanges it for the video.
+            if !swipeLandingPending {
+                presentationStartedAt = Date()
+                outgoingOpacityOverride = nil
+            }
             withTransaction(jump) {
                 cover = retained
                 outgoingCover = nil
                 isReady = true
                 phase = swipeLandingPending ? .holding : .crossing
-                revealProgress = 0
+                revealProgress = swipeLandingPending ? 0 : 1
             }
             if swipeLandingPending {
                 swipeRevealPending = true
