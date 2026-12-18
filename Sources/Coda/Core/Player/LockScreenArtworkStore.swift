@@ -6,6 +6,7 @@
 import CryptoKit
 import Foundation
 import OSLog
+import UIKit
 
 /// Prepares and caches the 1440×1920 videos the iOS 26 Lock Screen shows
 /// for fullscreen artwork.
@@ -26,6 +27,15 @@ actor LockScreenArtworkStore {
     )
 
     private static let maximumPreviewBytes = 30 * 1_024 * 1_024
+    /// Byte budget for the in-memory preview tier (the count cap alone
+    /// let three multi-megabyte PNGs — or one corrupt giant — sit in RAM).
+    private static let maximumPreviewMemoryBytes = 24 * 1_024 * 1_024
+    /// A single preview file larger than this is corrupt/foreign: a
+    /// 1440×1920 PNG cover never approaches it. Checked from the file
+    /// size *before* reading, so a planted giant is never loaded.
+    private static let maximumPreviewFileBytes = 16 * 1_024 * 1_024
+    /// Cover bytes handed in by callers; beyond this it is not a cover.
+    private static let maximumCoverBytes = 64 * 1_024 * 1_024
 
     private let encoder = LockScreenArtworkVideoEncoder()
     /// Separate encoder (own CIContext) so a transition encode
@@ -57,6 +67,26 @@ actor LockScreenArtworkStore {
     /// later one — never pays the Vision framing again.
     private var previewCache: [String: Data] = [:]
     private var previewCacheOrder: [String] = []
+    private var previewCacheBytes = 0
+
+    init() {
+        // Memory pressure: drop the in-memory preview tier (the disk
+        // tier and the on-screen video stay; previews recompute or
+        // reload on demand). Registered once per store creation; the
+        // handler always targets the shared store.
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil, queue: nil
+        ) { _ in
+            Task { await LockScreenArtworkStore.shared.handleMemoryWarning() }
+        }
+    }
+
+    private func handleMemoryWarning() {
+        previewCache = [:]
+        previewCacheOrder = []
+        previewCacheBytes = 0
+    }
     /// Transition encodes in flight, keyed by transition identifier.
     /// A pre-warm and the skip it was warming for ask for the same
     /// transition; without this they encoded it twice, in parallel,
@@ -72,6 +102,7 @@ actor LockScreenArtworkStore {
     /// ever running the framing. Callers check this before deciding
     /// the crop is worth computing at all.
     func cachedPreviewData(from data: Data) -> Data? {
+        guard !data.isEmpty, data.count <= Self.maximumCoverBytes else { return nil }
         let key = Self.identifier(data: data)
         if let cached = previewCache[key] {
             previewCacheOrder.removeAll { $0 == key }
@@ -79,7 +110,11 @@ actor LockScreenArtworkStore {
             return cached
         }
         let url = previewFileURL(key: key)
-        guard let preview = try? Data(contentsOf: url),
+        // Size-check from metadata before reading a single byte.
+        let fileSize = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? -1
+        guard fileSize > 8, fileSize <= Self.maximumPreviewFileBytes,
+              let preview = try? Data(contentsOf: url),
+              preview.count <= Self.maximumPreviewFileBytes,
               Self.isPNG(preview) else {
             // A torn or foreign file must not poison the slot: the
             // caller would publish it as the preview image.
@@ -92,6 +127,9 @@ actor LockScreenArtworkStore {
     }
 
     func previewData(from data: Data) async throws -> Data {
+        guard !data.isEmpty, data.count <= Self.maximumCoverBytes else {
+            throw URLError(.dataLengthExceedsMaximum)
+        }
         if let cached = cachedPreviewData(from: data) { return cached }
         let preview = try await encoder.previewData(from: data)
         let key = Self.identifier(data: data)
@@ -101,11 +139,20 @@ actor LockScreenArtworkStore {
     }
 
     private func rememberPreview(_ preview: Data, key: String) {
+        // Oversized previews are used by the caller but never retained.
+        guard preview.count <= Self.maximumPreviewMemoryBytes else { return }
+        if let replaced = previewCache[key] { previewCacheBytes -= replaced.count }
         previewCache[key] = preview
+        previewCacheBytes += preview.count
         previewCacheOrder.removeAll { $0 == key }
         previewCacheOrder.append(key)
-        while previewCacheOrder.count > 3 {
-            previewCache.removeValue(forKey: previewCacheOrder.removeFirst())
+        while !previewCacheOrder.isEmpty,
+              previewCacheOrder.count > 3
+                || previewCacheBytes > Self.maximumPreviewMemoryBytes {
+            let evicted = previewCacheOrder.removeFirst()
+            if let data = previewCache.removeValue(forKey: evicted) {
+                previewCacheBytes -= data.count
+            }
         }
     }
 
@@ -123,6 +170,7 @@ actor LockScreenArtworkStore {
     /// Best-effort: a preview that cannot be stored is recomputed
     /// next time, exactly as before the disk tier existed.
     private func storePreviewOnDisk(_ preview: Data, key: String) {
+        guard preview.count <= Self.maximumPreviewFileBytes else { return }
         let directory = CodaPaths.lockScreenArtworks
         guard (try? FileManager.default.createDirectory(
             at: directory, withIntermediateDirectories: true)) != nil,
@@ -142,7 +190,7 @@ actor LockScreenArtworkStore {
             return (url: url, size: values?.fileSize ?? 0,
                     date: values?.contentModificationDate ?? .distantPast)
         }.sorted { $0.date < $1.date }
-        var total = entries.reduce(0) { $0 + $1.size }
+        var total = entries.reduce(0) { min($0 + max($1.size, 0), Int.max / 2) }
         for entry in entries where total > Self.maximumPreviewBytes {
             if removeIfPresent(entry.url) { total -= entry.size }
         }
@@ -162,6 +210,18 @@ actor LockScreenArtworkStore {
             .map { String(format: "%02x", $0) }.joined()
     }
 
+    /// A cached video is only served when its size is plausible; a torn
+    /// or foreign file is removed so the caller re-encodes instead of
+    /// publishing something the system cannot play.
+    private func cachedVideoIsUsable(_ url: URL) -> Bool {
+        guard let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
+              size > 0, size <= Self.maximumVideoBytes else {
+            removeIfPresent(url)
+            return false
+        }
+        return true
+    }
+
     /// The video being prepared is for the song currently on screen when
     /// `onScreen` is true (the system asked for it through the artwork
     /// request); a pre-warm prepares the next song's video and passes
@@ -174,6 +234,9 @@ actor LockScreenArtworkStore {
         onScreen: Bool = false
     ) async throws -> URL {
         try Task.checkCancellation()
+        guard !data.isEmpty, data.count <= Self.maximumCoverBytes else {
+            throw URLError(.dataLengthExceedsMaximum)
+        }
         activeRequest = requestID
         let directory = CodaPaths.lockScreenArtworks
         try FileManager.default.createDirectory(
@@ -206,7 +269,7 @@ actor LockScreenArtworkStore {
         // The finished video first: a cached file needs no preview
         // crop at all, and computing one anyway (Vision framing +
         // 1440×1920 render) was pure battery cost on every repeat.
-        if FileManager.default.fileExists(atPath: output.path) {
+        if cachedVideoIsUsable(output) {
             try touch(output)
             try trim(directory: directory)
             return output
@@ -282,7 +345,7 @@ actor LockScreenArtworkStore {
         let key = Self.transitionIdentifier(spec: spec)
         let output = directory.appendingPathComponent(key)
             .appendingPathExtension("mp4")
-        if FileManager.default.fileExists(atPath: output.path) {
+        if cachedVideoIsUsable(output) {
             try? touch(output)
             return output
         }
@@ -445,6 +508,7 @@ actor LockScreenArtworkStore {
         // disk write never landed.
         previewCache = [:]
         previewCacheOrder = []
+        previewCacheBytes = 0
         return deleted
     }
 
@@ -466,7 +530,7 @@ actor LockScreenArtworkStore {
             let values = try url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
             return (url: url, size: values.fileSize ?? 0, date: values.contentModificationDate ?? .distantPast)
         }.sorted { $0.date < $1.date }
-        var total = entries.reduce(0) { $0 + $1.size }
+        var total = entries.reduce(0) { min($0 + max($1.size, 0), Int.max / 2) }
         for entry in entries where total > Self.maximumBytes
             && entry.url != activeFileURL && entry.url != onScreenFileURL
             && entry.url != protecting {
