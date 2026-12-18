@@ -417,8 +417,10 @@ struct GeneralCoverMenuRow: View {
         Menu {
             if #available(iOS 26.0, *) {
                 Toggle("锁屏全屏封面", isOn: $settings.lockScreenFullScreenArtworkEnabled)
+                    .tint(Theme.accent)
             }
             Toggle("动态封面", isOn: $settings.motionCoverEnabled)
+                .tint(Theme.accent)
         } label: {
             HStack(spacing: Theme.Spacing.control) {
                 Image(systemName: "photo")
@@ -429,13 +431,20 @@ struct GeneralCoverMenuRow: View {
                     .foregroundStyle(.primary)
                     .layoutPriority(1)
                 Spacer(minLength: Theme.Spacing.control)
+                // palette 渲染不受 Menu tint 覆盖，箭头保持红色。
                 Image(systemName: "chevron.up.chevron.down")
                     .font(.system(size: 13, weight: .semibold))
+                    .symbolRenderingMode(.palette)
                     .foregroundStyle(Theme.accent)
                     .accessibilityHidden(true)
             }
             .contentShape(Rectangle())
         }
+        // Menu label 颜色由 tint 决定、会覆盖 label 内的
+        // foregroundStyle（全局红色 tint 把图标标题整行染红）；
+        // tint 定 primary 后图标标题与主题一致黑白，
+        // 上下箭头靠 palette 保持红，菜单内打勾靠各自 tint 保持红。
+        .tint(.primary)
         .accessibilityIdentifier("generalEntryCover")
         .accessibilityHint("打开封面选项菜单")
     }
