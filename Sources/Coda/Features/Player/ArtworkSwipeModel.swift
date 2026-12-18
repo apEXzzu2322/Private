@@ -114,6 +114,77 @@ final class ArtworkSwipeOffsetModel: ObservableObject {
     /// never flashes the placeholder.
     var heldImage: (identityKey: String, image: PlatformImage)?
 
+    /// Motion-background handoff across a swipe landing. While a
+    /// finger/settle moves, the motion stack fades with swipe
+    /// progress; `finishCommit` then resets the offset to zero in
+    /// one step, which used to snap the stack straight back to
+    /// opaque (dynamic -> static: the old dynamic background
+    /// flashed back over the landed still card; static -> known
+    /// dynamic: the dynamic cover popped in over its square
+    /// placeholder). The landed opacity is therefore captured
+    /// here before the reset and animated to its resting value
+    /// by the player page in step with the motion reveal, so the
+    /// background exchange is one continuous crossfade. Nil means
+    /// no handoff is running and the stack derives its opacity
+    /// from the offset as before.
+    @Published var motionStackHandoffOpacity: Double?
+    /// Opacity the stack fades from when a new drag grabs the
+    /// card mid-handoff: the presentation opacity at grab time,
+    /// so the finger takes over from exactly what is on screen
+    /// instead of jumping back to opaque. Restored to 1 when a
+    /// spring-back settles home.
+    @Published var motionStackBaseOpacity: Double = 1
+    /// Latest presentation (visual) stack opacity, written by the
+    /// fade layer as animations run, like `presentationOffset`.
+    var presentationMotionStackOpacity: Double = 1
+    /// Identity of a heading song known to have a motion cover:
+    /// its frosted square placeholder is retained past landing
+    /// (below) instead of vanishing the frame the offset resets.
+    var landingPlaceholderIdentityKey: String?
+    /// The retained frosted placeholder card and its opacity,
+    /// faded out by the player page as the dynamic cover fades
+    /// in behind it, so static -> known dynamic dissolves
+    /// instead of swapping square for video in one frame.
+    @Published var landedMotionPlaceholder: ArtworkSwipeSnapshot?
+    @Published var landedMotionPlaceholderOpacity: Double = 0
+
+    /// A commit is landing (settle finished, or the landed card
+    /// was grabbed mid-settle): capture the stack opacity and
+    /// placeholder exactly as drawn, before the offset resets.
+    func landMotionHandoff(incoming: ArtworkSwipeSnapshot?) {
+        motionStackHandoffOpacity = min(max(presentationMotionStackOpacity, 0), 1)
+        if let incoming, incoming.identityKey == landingPlaceholderIdentityKey {
+            landedMotionPlaceholder = incoming
+            landedMotionPlaceholderOpacity = 1
+        } else {
+            landedMotionPlaceholder = nil
+            landedMotionPlaceholderOpacity = 0
+        }
+        landingPlaceholderIdentityKey = nil
+    }
+
+    /// A new drag takes over: fold any running handoff into the
+    /// base opacity the finger fade starts from. The retained
+    /// placeholder stays mounted and slides/fades with the card
+    /// (see `ArtworkSwipeCards`), so grabbing mid-reveal never
+    /// pops it off.
+    func beginMotionStackDrag() {
+        if motionStackHandoffOpacity != nil {
+            motionStackBaseOpacity = min(max(presentationMotionStackOpacity, 0), 1)
+            motionStackHandoffOpacity = nil
+        }
+    }
+
+    /// Handoff finished (or never applied): back to deriving the
+    /// stack opacity from the offset.
+    func clearMotionHandoff() {
+        motionStackHandoffOpacity = nil
+        motionStackBaseOpacity = 1
+        landedMotionPlaceholder = nil
+        landedMotionPlaceholderOpacity = 0
+        landingPlaceholderIdentityKey = nil
+    }
+
     /// Signed swipe progress in pages, clamped to one page either way.
     var progress: CGFloat {
         guard effectivePageWidth > 0 else { return 0 }
@@ -172,5 +243,7 @@ final class ArtworkSwipeOffsetModel: ObservableObject {
         activePageWidth = nil
         offset = 0
         presentationOffset = 0
+        clearMotionHandoff()
+        presentationMotionStackOpacity = 1
     }
 }

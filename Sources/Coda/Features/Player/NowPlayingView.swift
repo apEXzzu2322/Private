@@ -81,6 +81,9 @@ struct NowPlayingView: View {
     /// Frosted-glass transition for the previous/next buttons,
     /// isolated from the swipe above: it only reads its snapshots.
     @StateObject private var buttonSkipTransition = ButtonSkipTransitionModel()
+    /// Invalidates pending motion-background handoff cleanups
+    /// when a newer swipe/reveal supersedes them.
+    @State private var motionHandoffGeneration = 0
     /// Last settled fluid-background inputs. While a known motion
     /// cover is still prerolling, the backdrop keeps showing the
     /// previous song's image/colors instead of swapping to the
@@ -216,7 +219,12 @@ struct NowPlayingView: View {
                     picUrl: track.album.picUrl,
                     motionReady: motionCover.isReady(for: track),
                     suppressesStill: motionCoverEnabled
-                        && motionCover.suppressesStillCover(for: track))
+                        && motionCover.suppressesStillCover(for: track),
+                    motionRevealStarted: motionCover.phase == .crossing
+                        || motionCover.phase == .takeover
+                        || motionCover.phase == .releasing,
+                    motionSettled: motionCover.phase == .idle
+                        && !motionCover.suppressesStillCover(for: track))
             }
             // Keep the swipe model's current snapshot in step here
             // too: `loadArtwork` is keyed by artwork URL, so a
@@ -255,7 +263,10 @@ struct NowPlayingView: View {
         // once (read-only check; the swipe state is never written
         // by it), and enabling Reduce Motion ends it outright.
         .onChange(of: artworkSwipeOffset.frozen != nil || artworkSwipeOffset.offset != 0) { swiping in
-            if swiping { buttonSkipTransition.cancel() }
+            if swiping {
+                buttonSkipTransition.cancel()
+                motionHandoffGeneration += 1
+            }
         }
         .onChange(of: reducePlayerMotion) { reduced in
             if reduced { buttonSkipTransition.cancel() }
@@ -273,13 +284,37 @@ struct NowPlayingView: View {
                     noteSettledBackdrop(image: artworkImage, colors: colors)
                 }
             }
+            syncMotionSwipeHandoff()
         }
         .onChange(of: motionCover.phase) { phase in
+            // Button frost lifts with the motion reveal itself,
+            // never on a parallel timer.
+            if phase == .crossing || phase == .takeover || phase == .releasing {
+                buttonSkipTransition.noteMotionRevealStarted()
+            }
+            syncMotionSwipeHandoff()
             // Same stale-hold after a timeout/failure release
             // (no ready edge ever fires): settling back to the
             // still cover makes this song the held backdrop.
             if phase == .idle, let artworkImage {
                 noteSettledBackdrop(image: artworkImage, colors: colors)
+            }
+        }
+        .onChange(of: artworkSwipeOffset.frozen == nil) { landed in
+            if landed { syncMotionSwipeHandoff() }
+        }
+        .onChange(of: artworkSwipeOffset.offset == 0) { atRest in
+            // A grab mid-reveal that springs home re-enters the
+            // handoff here, so a retained placeholder can never
+            // be left sitting over the settled dynamic cover.
+            if atRest { syncMotionSwipeHandoff() }
+        }
+        .onChange(of: buttonSkipTransition.isActive) { active in
+            // A prepared button skip whose song never arrived
+            // (timeout reverse / swipe takeover): clear the
+            // motion frost back onto the song still playing.
+            if !active {
+                motionCover.restorePreparedSkipIfStillPlaying(player.currentTrack)
             }
         }
         .onChange(of: portraitShowsArtwork) { shows in
@@ -414,16 +449,6 @@ struct NowPlayingView: View {
             .environment(\.colorScheme, backgroundColorScheme)
             #if os(iOS)
             .overlay {
-                // Swipe-progress tint: background colors travel to the
-                // heading song with the finger, under the motion cover.
-                // Only the current song's own extracted palette may
-                // seed the swipe tint; `colors` deliberately keeps
-                // the outgoing song's until extraction lands, which
-                // would tint a swipe with the previous song.
-                ArtworkSwipeTintLayer(
-                    model: artworkSwipeOffset,
-                    currentColors: artworkSwipeOffset.current?.identityKey == player.currentTrack?.identityKey
-                        ? artworkSwipeOffset.current?.colors : nil)
                 // Button-skip tint, parallel to the swipe tint.
                 ButtonSkipTintLayer(model: buttonSkipTransition)
                 if usesPortraitLayout(size: size),
@@ -445,6 +470,23 @@ struct NowPlayingView: View {
                                 && (immersive || motionCover.stackOwnsPage))
                     }
                 }
+                // Swipe-progress tint above the motion stack:
+                // background colors travel to the heading song
+                // with the finger and are visible doing so,
+                // instead of the old dynamic interface staying
+                // fully itself until the card lands and only
+                // then changing colour. Only the current song's
+                // own extracted palette may seed the swipe tint;
+                // `colors` deliberately keeps the outgoing
+                // song's until extraction lands, which would
+                // tint a swipe with the previous song. The tint
+                // hold fades over the landing reveal, so a
+                // dynamic cover clears in already wearing the
+                // heading song's colours.
+                ArtworkSwipeTintLayer(
+                    model: artworkSwipeOffset,
+                    currentColors: artworkSwipeOffset.current?.identityKey == player.currentTrack?.identityKey
+                        ? artworkSwipeOffset.current?.colors : nil)
                 // Frosted glass over the motion stack / held
                 // background, below the controls. Outside the
                 // swipe fade, so it crosses a swipe landing and
@@ -542,6 +584,74 @@ struct NowPlayingView: View {
         heldBackdropImage = image
         heldBackdropColors = colors
         heldBackdropKey = player.currentTrack?.album.picUrl
+    }
+
+    /// Drives the swipe-landing motion handoff: the background
+    /// stack opacity captured at landing and the retained
+    /// frosted placeholder exchange in step with the motion
+    /// model's own reveal/release, instead of snapping when
+    /// the swipe offset resets. Holding states keep the landed
+    /// frame exactly (placeholder up, stack down, frost peak)
+    /// until the first frame or lookup settles.
+    private func syncMotionSwipeHandoff() {
+        guard artworkSwipeOffset.motionStackHandoffOpacity != nil
+                || artworkSwipeOffset.landedMotionPlaceholder != nil else { return }
+        // Still sliding: the finger/settle owns the visuals.
+        guard artworkSwipeOffset.frozen == nil else { return }
+        motionHandoffGeneration += 1
+        let generation = motionHandoffGeneration
+        let phase = motionCover.phase
+        let ready = motionCover.isReady(for: player.currentTrack)
+        func scheduleClear(after delay: Double) {
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(delay))
+                guard generation == motionHandoffGeneration,
+                      artworkSwipeOffset.frozen == nil,
+                      artworkSwipeOffset.offset == 0 else { return }
+                var jump = Transaction()
+                jump.disablesAnimations = true
+                withTransaction(jump) { artworkSwipeOffset.clearMotionHandoff() }
+            }
+        }
+        switch phase {
+        case .crossing, .takeover:
+            // Dynamic clearing in: stack up, placeholder down,
+            // over the reveal's own 0.55 (`revealProgress` is
+            // already at its destination value here).
+            let remaining = 0.55
+            withAnimation(.easeInOut(duration: remaining)) {
+                artworkSwipeOffset.motionStackHandoffOpacity = 1
+                artworkSwipeOffset.landedMotionPlaceholderOpacity = 0
+            }
+            scheduleClear(after: remaining + 0.08)
+        case .releasing:
+            // Static landing: stack stays down (the outgoing
+            // dynamic background never returns), placeholder
+            // dissolves onto the still card fading in beneath.
+            withAnimation(.easeInOut(duration: 0.45)) {
+                artworkSwipeOffset.landedMotionPlaceholderOpacity = 0
+            }
+            scheduleClear(after: 0.7)
+        case .idle:
+            if ready {
+                // Same-album / already-revealed dynamic: gentle
+                // crossfade from placeholder to video.
+                withAnimation(.easeInOut(duration: 0.38)) {
+                    artworkSwipeOffset.motionStackHandoffOpacity = 1
+                    artworkSwipeOffset.landedMotionPlaceholderOpacity = 0
+                }
+                scheduleClear(after: 0.46)
+            } else {
+                withAnimation(.easeInOut(duration: 0.35)) {
+                    artworkSwipeOffset.landedMotionPlaceholderOpacity = 0
+                }
+                scheduleClear(after: 0.43)
+            }
+        case .holding, .holdingOutgoing, .takeoverWaiting:
+            // Bounded by the motion model's own timeouts, which
+            // move the phase on and re-enter here.
+            break
+        }
     }
 
     // MARK: - Artwork swipe neighbors
@@ -689,6 +799,23 @@ struct NowPlayingView: View {
         return snapshot
     }
 
+    /// Swipe commit skip: prepare the motion takeover before
+    /// the track changes and defer its reveal/release until
+    /// the card lands, so the background, placeholder square
+    /// and frost exchange from the landing frame. Card geometry
+    /// and finger following are untouched.
+    private func swipeSkip(next: Bool) {
+        let expectedTrack = next ? swipeNextTrack : swipePreviousTrack
+        motionHandoffGeneration += 1
+        if motionCoverEnabled {
+            artworkSwipeOffset.landingPlaceholderIdentityKey =
+                motionCover.knownMotion(for: expectedTrack)
+                ? expectedTrack?.identityKey : nil
+            motionCover.prepareForSkip(to: expectedTrack, next: next, swipe: true)
+        }
+        if next { player.next() } else { player.previous() }
+    }
+
     // MARK: - Button skip transition
 
     /// Previous/next transport buttons on the iOS player page:
@@ -732,7 +859,16 @@ struct NowPlayingView: View {
             && (outgoingMotion
                 || motionCover.suppressesStillCover(for: current)
                 || incomingKnownMotion)
-        motionCover.noteSkipDirection(next: next)
+        // Take over the motion layers before the track changes,
+        // so the first frame of the new song already has the
+        // retained outgoing video, frost and still suppression
+        // in place instead of blinking through the gap before
+        // `load` runs.
+        if motionPulse {
+            motionCover.prepareForSkip(to: expectedTrack, next: next, swipe: false)
+        } else {
+            motionCover.noteSkipDirection(next: next)
+        }
         buttonSkipTransition.begin(direction: next ? .next : .previous,
                                    outgoing: outgoing,
                                    incoming: incoming,
@@ -753,7 +889,12 @@ struct NowPlayingView: View {
                 picUrl: landed.album.picUrl,
                 motionReady: motionCover.isReady(for: landed),
                 suppressesStill: motionCoverEnabled
-                    && motionCover.suppressesStillCover(for: landed))
+                    && motionCover.suppressesStillCover(for: landed),
+                motionRevealStarted: motionCover.phase == .crossing
+                    || motionCover.phase == .takeover
+                    || motionCover.phase == .releasing,
+                motionSettled: motionCover.phase == .idle
+                    && !motionCover.suppressesStillCover(for: landed))
             if let artworkImage {
                 buttonSkipTransition.noteLiveArtwork(
                     identityKey: landed.identityKey, image: artworkImage)
@@ -1261,6 +1402,13 @@ struct NowPlayingView: View {
                 onOpen: { close() },
                 onPrevious: { player.previous() },
                 onNext: { player.next() },
+                onCommitPrevious: { swipeSkip(next: false) },
+                onCommitNext: { swipeSkip(next: true) },
+                onCommitLanding: { motionCover.noteSwipeLanded() },
+                onCommitCancelled: {
+                    motionCover.noteSwipeCancelled(currentTrack: player.currentTrack)
+                    artworkSwipeOffset.clearMotionHandoff()
+                },
                 offsetModel: artworkSwipeOffset
             ) {
                 Color.clear

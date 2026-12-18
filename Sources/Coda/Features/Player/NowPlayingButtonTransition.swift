@@ -97,6 +97,10 @@ final class ButtonSkipTransitionModel: ObservableObject {
     private var liveArtworkReady = false
     private var incomingIsLiveResolution = false
     private var motionRevealScheduled = false
+    /// The motion model already started its reveal/release
+    /// before the song landed here; reveal on arrival instead
+    /// of holding a second, unsynchronized timer at frost peak.
+    private var motionRevealStarted = false
     private var isFadingOut = false
     private var tasks: [Task<Void, Never>] = []
 
@@ -186,6 +190,7 @@ final class ButtonSkipTransitionModel: ObservableObject {
         liveArtworkReady = false
         incomingIsLiveResolution = false
         motionRevealScheduled = false
+        motionRevealStarted = false
         isFadingOut = false
         phase = .frosting
 
@@ -216,7 +221,9 @@ final class ButtonSkipTransitionModel: ObservableObject {
     /// the skip action when it lands at once, and from the player
     /// page's track-change observer otherwise.
     func noteTrackArrived(snapshot: ArtworkSwipeSnapshot, picUrl: String?,
-                          motionReady: Bool, suppressesStill: Bool) {
+                          motionReady: Bool, suppressesStill: Bool,
+                          motionRevealStarted revealStarted: Bool = false,
+                          motionSettled: Bool = false) {
         guard isActive else { return }
         let gen = generation
         if phase == .revealing || phase == .finishing {
@@ -271,17 +278,31 @@ final class ButtonSkipTransitionModel: ObservableObject {
         if isMotionPulse {
             guard !motionRevealScheduled else { return }
             motionRevealScheduled = true
-            // Same-album video already ready: lift after a minimum
-            // pulse. A known motion cover still loading: wait for
-            // readiness (`noteMotionReady`), bounded past the
-            // still-cover release. Otherwise the still cover is
-            // already showing under the frost; lift soon and let
-            // a late-found video take over through frost.
-            // Static landing: lift as the frost peaks, in step
-            // with the motion model's release (0.42), instead of
-            // holding a second, longer timer at peak.
-            let delay = motionReady ? 0.3 : (suppressesStill ? 3.2 : 0.45)
-            schedule(gen, after: delay) { [weak self] in self?.reveal(gen) }
+            // The frost lift is driven by the motion model, not
+            // by a parallel timer here: the old fixed 0.45s lift
+            // cleared ahead of an unknown landing's release, so
+            // the outgoing dynamic cover came back sharp under
+            // the new title before fading. Reveal when its
+            // crossing/release/takeover starts
+            // (`noteMotionRevealStarted`), or at once if that
+            // already happened / already settled before arrival.
+            // Same-album video ready throughout: minimum pulse.
+            // Every wait stays bounded so a motion state that
+            // never moves cannot hold the frost forever.
+            if revealStarted || motionRevealStarted || motionSettled {
+                schedule(gen, after: motionReady ? 0.3 : 0.05) {
+                    [weak self] in self?.reveal(gen)
+                }
+            } else if motionReady {
+                schedule(gen, after: 0.3) { [weak self] in self?.reveal(gen) }
+            } else {
+                // A dynamic side may still be resolving an
+                // unknown lookup; hold for its reveal signal
+                // past the lookup window before giving up.
+                let bound = suppressesStill || outgoingMotion
+                    || incomingKnownMotion ? 3.2 : 1.8
+                schedule(gen, after: bound) { [weak self] in self?.reveal(gen) }
+            }
         } else if incomingReady {
             reveal(gen)
         }
@@ -310,6 +331,18 @@ final class ButtonSkipTransitionModel: ObservableObject {
     /// The new motion cover's first frame is ready; lift the frost.
     func noteMotionReady() {
         guard isActive, isMotionPulse, arrived else { return }
+        reveal(generation)
+    }
+
+    /// The motion model started crossing/releasing/taking over:
+    /// lift this frost in the same moment, over the same 0.55,
+    /// so the outgoing layer, incoming layer, still card and
+    /// frost all exchange together. Remembered if the song has
+    /// not landed here yet.
+    func noteMotionRevealStarted() {
+        guard isActive, isMotionPulse else { return }
+        motionRevealStarted = true
+        guard arrived else { return }
         reveal(generation)
     }
 
@@ -429,6 +462,7 @@ final class ButtonSkipTransitionModel: ObservableObject {
         liveArtworkReady = false
         incomingIsLiveResolution = false
         motionRevealScheduled = false
+        motionRevealStarted = false
         isFadingOut = false
     }
 

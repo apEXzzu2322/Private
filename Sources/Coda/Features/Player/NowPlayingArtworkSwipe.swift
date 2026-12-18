@@ -32,6 +32,19 @@ struct NowPlayingArtworkSwipe<Content: View>: View {
     let onOpen: (() -> Void)?
     let onPrevious: () -> Void
     let onNext: () -> Void
+    /// Commit-only skip actions (a swipe that actually pages),
+    /// distinct from the accessibility actions above: the player
+    /// page prepares the motion-cover takeover and defers its
+    /// reveal until `onCommitLanding`, which an accessibility
+    /// skip — no card ever slides — must not arm.
+    var onCommitPrevious: (() -> Void)? = nil
+    var onCommitNext: (() -> Void)? = nil
+    /// The committed card landed (settle finished, tapped home,
+    /// or grabbed after the track already changed).
+    var onCommitLanding: (() -> Void)? = nil
+    /// A committed skip never landed (sprung back from a
+    /// no-preview hold, surface torn down mid-settle).
+    var onCommitCancelled: (() -> Void)? = nil
     /// When set, the offset and snapshots live here so sibling views
     /// (portrait overlay cover, background tint, title) can follow.
     var offsetModel: ArtworkSwipeOffsetModel? = nil
@@ -178,6 +191,7 @@ struct NowPlayingArtworkSwipe<Content: View>: View {
     }
 
     private func resetSwipeState() {
+        if model.frozen != nil { onCommitCancelled?() }
         settleGeneration += 1
         isSettling = false
         isDragging = false
@@ -360,6 +374,11 @@ struct NowPlayingArtworkSwipe<Content: View>: View {
                 // preview/tint/title are the song just left, not the
                 // stale neighbours. The skip has landed, so a fresh
                 // commit from this drag is a new skip, not a repeat.
+                // The grab is the landing for the motion handoff:
+                // capture it and start the deferred reveal before
+                // rebasing, exactly like `finishCommit`.
+                model.landMotionHandoff(incoming: frozen.incoming)
+                onCommitLanding?()
                 model.frozen = nil
                 clearPendingArrival()
                 model.rotateAfterCommit(frozen)
@@ -383,6 +402,10 @@ struct NowPlayingArtworkSwipe<Content: View>: View {
         } else {
             dragBaseOffset = presentation
         }
+        // Fold any running motion-background handoff into the
+        // opacity this drag fades from, at its presentation
+        // value, so grabbing mid-reveal never jumps the stack.
+        model.beginMotionStackDrag()
         var jump = Transaction()
         jump.disablesAnimations = true
         withTransaction(jump) { publish(dragBaseOffset) }
@@ -440,11 +463,28 @@ struct NowPlayingArtworkSwipe<Content: View>: View {
         // pending skip is done and its guard clears with it; with
         // no incoming yet the guard stays until expiry, so a
         // re-flick cannot fire the still-loading skip again.
-        if model.frozen?.incoming != nil { clearPendingArrival() }
+        if let incoming = model.frozen?.incoming {
+            clearPendingArrival()
+            // The track already changed: this spring home is the
+            // motion landing, not a cancellation.
+            model.landMotionHandoff(incoming: incoming)
+            onCommitLanding?()
+        } else if model.frozen != nil {
+            onCommitCancelled?()
+        }
         model.frozen = nil
         if model.activePageWidth == nil { model.activePageWidth = pageWidth }
         withAnimation(snapAnimation(velocity: vx, target: 0)) {
             publish(0)
+        }
+        // A drag that grabbed the stack mid-handoff faded it
+        // from a partial base; settle that base home with the
+        // card so the resting background is fully itself again.
+        if model.motionStackHandoffOpacity == nil,
+           model.motionStackBaseOpacity != 1 {
+            withAnimation(.easeInOut(duration: 0.45)) {
+                model.motionStackBaseOpacity = 1
+            }
         }
         scheduleSettleEnd(generation: generation, after: 0.5)
     }
@@ -498,12 +538,14 @@ struct NowPlayingArtworkSwipe<Content: View>: View {
             resumePendingCommit(direction: direction, velocity: vx)
             return
         }
-        let action = direction < 0 ? onNext : onPrevious
+        let action = direction < 0 ? (onCommitNext ?? onNext)
+            : (onCommitPrevious ?? onPrevious)
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         settleGeneration += 1
         let generation = settleGeneration
         if reduceMotion {
             action()
+            onCommitLanding?()
             var jump = Transaction()
             jump.disablesAnimations = true
             withTransaction(jump) { publish(0) }
@@ -623,6 +665,12 @@ struct NowPlayingArtworkSwipe<Content: View>: View {
         isHoldingForArrival = false
         clearPendingArrival()
         let incoming = model.frozen?.incoming
+        // Capture the motion background/placeholder exactly as
+        // drawn and start the deferred motion reveal before the
+        // offset resets below: resetting first snapped the
+        // background stack back to opaque over the landed card.
+        model.landMotionHandoff(incoming: incoming)
+        onCommitLanding?()
         if let frozen = model.frozen {
             model.rotateAfterCommit(frozen)
         }
@@ -700,6 +748,12 @@ struct ArtworkSwipeCards<Current: View>: View, Animatable {
     /// frozen trio, so finger-following visuals are unchanged.
     var stillOverrideProgress: Double? = nil
     var stillOverrideFadesOut: Bool = false
+    /// Frosted placeholder retained past a known-dynamic
+    /// landing, faded out over the dynamic cover's reveal so
+    /// the square dissolves instead of swapping in one frame.
+    /// Slides/fades with the card if grabbed mid-reveal.
+    var landedPlaceholder: ArtworkSwipeSnapshot? = nil
+    var landedPlaceholderOpacity: Double = 0
     @ViewBuilder let current: () -> Current
 
     /// Offset plus the takeover/release progress, so the card's
@@ -752,6 +806,14 @@ struct ArtworkSwipeCards<Current: View>: View, Animatable {
                     : Double(1 - (heading == nil && outgoingBlursWithoutHeading
                         ? 0.45 : 0.18) * progress)))
                 .offset(x: offset)
+            if let landedPlaceholder {
+                // Exactly the frosted heading card that just
+                // landed, now dissolving over the dynamic cover
+                // as it clears in behind the frost.
+                neighborCard(landedPlaceholder, progress: 1, motionKnown: true)
+                    .opacity(landedPlaceholderOpacity * Double(1 - progress))
+                    .offset(x: offset)
+            }
             if offset < 0, let next {
                 neighborCard(next, progress: progress,
                              motionKnown: nextMotionKnown)
@@ -928,7 +990,10 @@ struct ArtworkSwipeCardsLayer<Current: View>: View {
             previousMotionKnown: previousMotionKnown,
             nextMotionKnown: nextMotionKnown,
             stillOverrideProgress: model.frozen == nil ? stillOverrideProgress : nil,
-            stillOverrideFadesOut: stillOverrideFadesOut
+            stillOverrideFadesOut: stillOverrideFadesOut,
+            landedPlaceholder: model.frozen == nil
+                ? model.landedMotionPlaceholder : nil,
+            landedPlaceholderOpacity: model.landedMotionPlaceholderOpacity
         ) {
             if let frozenCurrent = model.frozen?.current {
                 ArtworkSwipeSnapshotCard(snapshot: frozenCurrent, cardSize: cardSize,
@@ -1036,24 +1101,45 @@ struct ArtworkSwipeMotionFade<Content: View>: View, Animatable {
     let pageWidth: CGFloat
     let immersive: Bool
     /// A motion transition (holding/crossing/takeover/release)
-    /// owns the stack: its opacity is the model's own reveal,
-    /// not `1 - swipeProgress`. While a finger/settle is moving
-    /// the offset the swipe fade still applies exactly as
-    /// before; the difference is only at rest after landing,
-    /// where the retained outgoing layer and frost must not jump
-    /// when `finishCommit` resets the offset to zero.
+    /// owns the stack. While a finger/settle is moving the
+    /// offset the swipe fade still applies exactly as before;
+    /// the difference is only at rest after landing, where the
+    /// retained outgoing layer and frost must not jump when
+    /// `finishCommit` resets the offset to zero.
     var stackOwnsPage: Bool = false
+    /// Landed handoff opacity (`ArtworkSwipeOffsetModel`),
+    /// -1 when no handoff is running. Animated by the player
+    /// page in step with the motion reveal; part of the
+    /// animatable data so its presentation value can be
+    /// recorded for a mid-reveal grab.
+    var handoffOpacity: Double = -1
+    /// Opacity a drag grabbed mid-handoff fades from.
+    var baseOpacity: Double = 1
+    var presentationBox: ArtworkSwipeOffsetModel? = nil
     @ViewBuilder let content: () -> Content
 
-    var animatableData: CGFloat {
-        get { offset }
-        set { offset = newValue }
+    var animatableData: AnimatablePair<CGFloat, CGFloat> {
+        get { AnimatablePair(offset, CGFloat(handoffOpacity)) }
+        set {
+            offset = newValue.first
+            handoffOpacity = Double(newValue.second)
+        }
     }
 
     var body: some View {
         let progress = pageWidth > 0 ? min(abs(offset) / pageWidth, 1) : 0
+        // Slightly front-loaded: the dynamic background gives
+        // way to the heading song's tint/fluid background early
+        // in the swipe instead of staying the old song's
+        // interface until the card nearly lands. Card geometry
+        // and finger following are untouched.
+        let swipeFade = pow(Double(1 - progress), 1.35)
+        let opacity = handoffOpacity >= 0
+            ? min(max(handoffOpacity, 0), 1)
+            : immersive || stackOwnsPage ? baseOpacity * swipeFade : 0
+        let _ = { presentationBox?.presentationMotionStackOpacity = opacity }()
         content()
-            .opacity(immersive || stackOwnsPage ? Double(1 - progress) : 0)
+            .opacity(opacity)
     }
 }
 
@@ -1069,7 +1155,10 @@ struct ArtworkSwipeMotionLayer<Content: View>: View {
         ArtworkSwipeMotionFade(offset: model.offset,
                                pageWidth: model.effectivePageWidth,
                                immersive: immersive,
-                               stackOwnsPage: stackOwnsPage) {
+                               stackOwnsPage: stackOwnsPage,
+                               handoffOpacity: model.motionStackHandoffOpacity ?? -1,
+                               baseOpacity: model.motionStackBaseOpacity,
+                               presentationBox: model) {
             content()
         }
     }
