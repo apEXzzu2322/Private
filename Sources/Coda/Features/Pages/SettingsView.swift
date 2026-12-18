@@ -245,8 +245,14 @@ private struct GeneralSettingsPage: View {
                     GeneralCoverMenuRow()
                 }
             }
+            // 播放三项单独拉出来，保持开关按钮，不进胶囊/菜单。
+            // 摇一摇切换横竖屏只在 iPhone 上有意义，条件与原通用页一致。
             Section {
-                GeneralCapsuleEntryRow(kind: .playback, presented: $presentedCapsule)
+                Toggle("播放页常亮", isOn: $settings.keepNowPlayingAwake)
+                Toggle("与其他应用同播", isOn: $settings.mixWithOtherApps)
+                if UIDevice.current.userInterfaceIdiom == .phone {
+                    Toggle("摇一摇横竖屏", isOn: $settings.shakeToRotate)
+                }
             }
             Section {
                 GeneralCapsuleEntryRow(kind: .sound, presented: $presentedCapsule)

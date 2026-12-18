@@ -10,13 +10,11 @@ import SwiftUI
 // MARK: - 通用页胶囊入口
 
 enum GeneralCapsuleKind: Hashable {
-    case playback
     case sound
     case aiStems
 
     var title: LocalizedStringKey {
         switch self {
-        case .playback: return "播放"
         case .sound: return "音效"
         case .aiStems: return "分轨"
         }
@@ -24,7 +22,6 @@ enum GeneralCapsuleKind: Hashable {
 
     var systemImage: String {
         switch self {
-        case .playback: return "play.circle"
         case .sound: return "slider.horizontal.3"
         case .aiStems: return "waveform"
         }
@@ -34,7 +31,6 @@ enum GeneralCapsuleKind: Hashable {
     /// 大字号/横屏时内容在胶囊内部滚动，不裁切功能。
     var heightFraction: CGFloat {
         switch self {
-        case .playback: return 0.46
         // 音效收起高级调节时按此比例，高级展开时页面层升到 0.88，
         // 胶囊随展开/收缩弹性长高/变矮，不留大片空玻璃。
         case .sound: return 0.46
@@ -44,7 +40,6 @@ enum GeneralCapsuleKind: Hashable {
 
     var minHeight: CGFloat {
         switch self {
-        case .playback: return 300
         case .sound: return 320
         case .aiStems: return 520
         }
@@ -52,7 +47,6 @@ enum GeneralCapsuleKind: Hashable {
 
     var accessibilityID: String {
         switch self {
-        case .playback: return "generalCapsulePlayback"
         case .sound: return "generalCapsuleSound"
         case .aiStems: return "generalCapsuleAIStems"
         }
@@ -60,7 +54,6 @@ enum GeneralCapsuleKind: Hashable {
 
     var entryAccessibilityID: String {
         switch self {
-        case .playback: return "generalEntryPlayback"
         case .sound: return "generalEntrySound"
         case .aiStems: return "generalEntryAIStems"
         }
@@ -414,31 +407,9 @@ struct GeneralCapsuleContent: View {
 
     var body: some View {
         switch kind {
-        case .playback: GeneralPlaybackCapsuleContent()
         case .sound: StudioTuningCapsuleContent(advancedExpanded: $soundAdvancedExpanded)
         case .aiStems: GeneralAIStemsCapsuleContent()
         }
-    }
-}
-
-private struct GeneralPlaybackCapsuleContent: View {
-    @EnvironmentObject private var settings: SettingsManager
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: Theme.Spacing.component) {
-            Toggle("播放页常亮", isOn: $settings.keepNowPlayingAwake)
-                .frame(maxWidth: .infinity, minHeight: 36)
-            Divider()
-            Toggle("允许与其他应用同时播放", isOn: $settings.mixWithOtherApps)
-                .frame(maxWidth: .infinity, minHeight: 36)
-            // 摇一摇切换横竖屏只在 iPhone 上有意义，条件与原通用页一致。
-            if UIDevice.current.userInterfaceIdiom == .phone {
-                Divider()
-                Toggle("摇一摇切换横竖屏", isOn: $settings.shakeToRotate)
-                    .frame(maxWidth: .infinity, minHeight: 36)
-            }
-        }
-        .capsuleContentPadding()
     }
 }
 
