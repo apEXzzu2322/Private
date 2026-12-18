@@ -254,8 +254,10 @@ private struct GeneralSettingsPage: View {
                     Toggle("摇一摇横竖屏", isOn: $settings.shakeToRotate)
                 }
             }
+            // 音效 + 歌曲过渡 + 分轨一组，底部胶囊、右箭头。
             Section {
                 GeneralCapsuleEntryRow(kind: .sound, presented: $presentedCapsule)
+                GeneralCapsuleEntryRow(kind: .autoMix, presented: $presentedCapsule)
                 GeneralCapsuleEntryRow(kind: .aiStems, presented: $presentedCapsule)
             }
         }

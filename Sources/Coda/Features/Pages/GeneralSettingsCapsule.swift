@@ -11,11 +11,13 @@ import SwiftUI
 
 enum GeneralCapsuleKind: Hashable {
     case sound
+    case autoMix
     case aiStems
 
     var title: LocalizedStringKey {
         switch self {
         case .sound: return "音效"
+        case .autoMix: return "歌曲过渡"
         case .aiStems: return "分轨"
         }
     }
@@ -23,6 +25,7 @@ enum GeneralCapsuleKind: Hashable {
     var systemImage: String {
         switch self {
         case .sound: return "slider.horizontal.3"
+        case .autoMix: return "point.topleft.down.to.point.bottomright.curvepath"
         case .aiStems: return "waveform"
         }
     }
@@ -34,6 +37,7 @@ enum GeneralCapsuleKind: Hashable {
         // 音效收起高级调节时按此比例，高级展开时页面层升到 0.88，
         // 胶囊随展开/收缩弹性长高/变矮，不留大片空玻璃。
         case .sound: return 0.46
+        case .autoMix: return 0.78
         case .aiStems: return 0.78
         }
     }
@@ -41,6 +45,7 @@ enum GeneralCapsuleKind: Hashable {
     var minHeight: CGFloat {
         switch self {
         case .sound: return 320
+        case .autoMix: return 520
         case .aiStems: return 520
         }
     }
@@ -48,6 +53,7 @@ enum GeneralCapsuleKind: Hashable {
     var accessibilityID: String {
         switch self {
         case .sound: return "generalCapsuleSound"
+        case .autoMix: return "generalCapsuleAutoMix"
         case .aiStems: return "generalCapsuleAIStems"
         }
     }
@@ -55,6 +61,7 @@ enum GeneralCapsuleKind: Hashable {
     var entryAccessibilityID: String {
         switch self {
         case .sound: return "generalEntrySound"
+        case .autoMix: return "generalEntryAutoMix"
         case .aiStems: return "generalEntryAIStems"
         }
     }
@@ -408,6 +415,7 @@ struct GeneralCapsuleContent: View {
     var body: some View {
         switch kind {
         case .sound: StudioTuningCapsuleContent(advancedExpanded: $soundAdvancedExpanded)
+        case .autoMix: GeneralAutoMixCapsuleContent()
         case .aiStems: GeneralAIStemsCapsuleContent()
         }
     }
@@ -711,4 +719,143 @@ private struct GeneralAIStemsCapsuleContent: View {
         return String(format: "%d:%02d", total / 60, total % 60)
     }
 }
+/// 歌曲过渡胶囊：原设置模块全部控件搬入（无缝播放/AutoMix 互斥在
+/// SettingsManager 里，偏好在 AutoMixPreferences，逻辑零改动）。
+/// AutoMix 打开时胶囊弹性变高、展开内容淡入上浮；模式切换同理。
+private struct GeneralAutoMixCapsuleContent: View {
+    @EnvironmentObject private var settings: SettingsManager
+    @ObservedObject private var preferences = AutoMixPreferences.shared
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var expandAnimation: Animation {
+        reduceMotion ? .easeOut(duration: 0.2)
+                     : .spring(response: 0.5, dampingFraction: 0.86)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.component) {
+            Toggle(isOn: $settings.gaplessPlaybackEnabled) {
+                caption("无缝播放", detail: "提前预载下一首实现零停顿切歌，开启时自动关闭 AutoMix。")
+            }
+            .accessibilityIdentifier("gaplessPlaybackEnabled")
+            Divider()
+            Toggle(isOn: $settings.automixEnabled) {
+                caption("AutoMix", detail: "在歌曲之间平滑过渡，不再生硬切歌。")
+            }
+            .accessibilityIdentifier("autoMixEnabled")
+            if settings.automixEnabled {
+                expandedOptions
+                    .transition(reduceMotion ? .opacity
+                                : .opacity.combined(with: .move(edge: .top)))
+            } else if settings.gaplessPlaybackEnabled {
+                Text("当前已开启「无缝播放」，开启 AutoMix 将自动关闭无缝播放。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .transition(.opacity)
+            }
+        }
+        .capsuleContentPadding()
+        .animation(expandAnimation, value: settings.automixEnabled)
+        .animation(expandAnimation, value: settings.gaplessPlaybackEnabled)
+        .animation(expandAnimation, value: preferences.mode)
+        .animation(expandAnimation, value: preferences.tempoMatchingEnabled)
+    }
+
+    @ViewBuilder private var expandedOptions: some View {
+        Divider()
+        GeneralCapsulePickerRow("混音方式", selection: $preferences.mode) {
+            ForEach(AutoMixMode.allCases) { Text($0.title).tag($0) }
+        }
+        if preferences.mode == .smart {
+            smartOptions
+                .transition(.opacity)
+        } else {
+            slider("交叉淡化时长", value: $preferences.fixedDuration,
+                   in: AutoMixPreferences.fixedDurationRange, step: 1) {
+                "\(Int($0)) 秒"
+            }
+            .transition(.opacity)
+        }
+        Divider()
+        GeneralCapsulePickerRow("淡化曲线", selection: $preferences.fadeCurve) {
+            ForEach(AutoMixFadeCurve.allCases) { Text($0.title).tag($0) }
+        }
+        slider("提前准备", value: $preferences.preloadLeadTime,
+               in: AutoMixPreferences.preloadLeadTimeRange, step: 10) {
+            "结束前 \(Int($0)) 秒"
+        }
+        Button("恢复默认设置") { preferences.reset() }
+            .tint(Theme.accent)
+        Text(footer)
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+    }
+
+    @ViewBuilder private var smartOptions: some View {
+        GeneralCapsulePickerRow("过渡长度", selection: $preferences.transitionBars) {
+            ForEach(AutoMixTransitionBars.allCases) { Text($0.title).tag($0) }
+        }
+        GeneralCapsulePickerRow("提前结束", selection: $preferences.tailCutBars) {
+            ForEach(AutoMixTailCutBars.allCases) { Text($0.title).tag($0) }
+        }
+        Toggle(isOn: $preferences.tempoMatchingEnabled) {
+            caption("速度匹配", detail: "过渡期间微调速度，让两首歌的节拍对齐。")
+        }
+        if preferences.tempoMatchingEnabled {
+            slider("最大速度调整", value: $preferences.maximumTempoAdjustmentPercent,
+                   in: AutoMixPreferences.maximumTempoAdjustmentPercentRange, step: 0.5) {
+                $0.formatted(.number.precision(.fractionLength(0...1))) + "%"
+            }
+            .transition(.opacity)
+        }
+        Toggle("跳过安静的开头", isOn: $preferences.skipsQuietOpening)
+        Toggle(isOn: $preferences.analyzesStreamingTracks) {
+            caption("分析在线歌曲", detail: "关闭后只分析已缓存或已下载的歌曲，可节省流量。")
+        }
+        slider("最低分析置信度", value: $preferences.minimumAnalysisConfidence,
+               in: AutoMixPreferences.minimumAnalysisConfidenceRange, step: 0.02) {
+            $0.formatted(.percent.precision(.fractionLength(0)))
+        }
+        GeneralCapsulePickerRow("分析失败时", selection: $preferences.fallbackBehavior) {
+            ForEach(AutoMixFallbackBehavior.allCases) { Text($0.title).tag($0) }
+        }
+    }
+
+    private var footer: String {
+        switch preferences.mode {
+        case .smart:
+            "\(preferences.mode.description)\(preferences.fallbackBehavior.description)"
+        case .fixed:
+            "\(preferences.mode.description)\(preferences.fadeCurve.description)"
+        }
+    }
+
+    private func caption(_ title: LocalizedStringKey, detail: LocalizedStringKey) -> some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.tight) {
+            Text(title)
+            Text(detail)
+                .font(Theme.Typography.caption)
+                .foregroundStyle(.secondary)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private func slider(_ title: LocalizedStringKey, value: Binding<Double>,
+                        in range: ClosedRange<Double>, step: Double,
+                        format: @escaping (Double) -> String) -> some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.tight) {
+            HStack {
+                Text(title)
+                Spacer()
+                Text(format(value.wrappedValue))
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            }
+            Slider(value: value, in: range, step: step)
+                .tint(Theme.accent)
+                .accessibilityValue(format(value.wrappedValue))
+        }
+    }
+}
+
 #endif
