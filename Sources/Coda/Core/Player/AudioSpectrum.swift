@@ -217,6 +217,12 @@ final class SpectrumOnsetMailbox: @unchecked Sendable {
             return result
         }
     }
+
+    /// Non-blocking clear for the audio thread; a contended lock just leaves
+    /// peaks that expire on their own within 0.15s.
+    func clear() {
+        _ = storage.withLockIfAvailable { $0 = Peaks() }
+    }
 }
 
 // MARK: - Spectrum store shared with the audio thread
@@ -234,6 +240,10 @@ private final class SpectrumStore: @unchecked Sendable {
     private let levels: UnsafeMutablePointer<Float>
     /// Whether the tap has produced audio recently.
     private let liveFlag: UnsafeMutablePointer<Int32>
+    /// Set by `reset()` from any thread; consumed on the audio thread at
+    /// the next buffer, which is the only thread allowed to touch the
+    /// analysis state below.
+    private let resetFlag: UnsafeMutablePointer<Int32>
 
     /// Scratch buffers — preallocated because the audio thread must not malloc.
     private let window: UnsafeMutablePointer<Float>
@@ -281,6 +291,8 @@ private final class SpectrumStore: @unchecked Sendable {
         levels.initialize(repeating: 0, count: Self.totalBands)
         liveFlag = .allocate(capacity: 1)
         liveFlag.initialize(to: 0)
+        resetFlag = .allocate(capacity: 1)
+        resetFlag.initialize(to: 0)
         window = .allocate(capacity: n)
         mono = .allocate(capacity: n)
         ring = .allocate(capacity: n)
@@ -324,6 +336,7 @@ private final class SpectrumStore: @unchecked Sendable {
         detectors.deallocate()
         levels.deallocate()
         liveFlag.deallocate()
+        resetFlag.deallocate()
         window.deallocate()
         mono.deallocate()
         ring.deallocate()
@@ -345,7 +358,20 @@ private final class SpectrumStore: @unchecked Sendable {
         return levels[index]
     }
 
+    /// Callable from any thread (the UI pauses/resets while the tap may
+    /// still be delivering): publish silence immediately and flag the
+    /// analysis state for reset on the audio thread. Mutating ringFill,
+    /// detectors or the tracking windows here raced `process`/`analyze`.
     func reset() {
+        resetFlag.pointee = 1
+        for i in 0..<Self.totalBands { levels[i] = 0 }
+        onsets.clear()
+        liveFlag.pointee = 0
+    }
+
+    /// Audio thread only.
+    private func resetState() {
+        resetFlag.pointee = 0
         for i in 0..<Self.totalBands {
             levels[i] = 0
             // Start each track from the calibrated window rather than inheriting
@@ -360,7 +386,7 @@ private final class SpectrumStore: @unchecked Sendable {
         for i in 0..<AudioSpectrum.bandCount { detectors[i] = SpectrumOnsetDetector() }
         pendingBass = 0
         pendingMelody = 0
-        _ = onsets.take(now: AudioSpectrum.uptimeSeconds())
+        onsets.clear()
         liveFlag.pointee = 0
     }
 
@@ -379,6 +405,9 @@ private final class SpectrumStore: @unchecked Sendable {
     /// first buffer of the list either way, which is the left channel there and
     /// the interleaved frames if the format ever changes under us.
     func ingest(_ buffer: AVAudioPCMBuffer) {
+        // Consume a pending reset here, on the audio thread, before any
+        // analysis state is touched for this buffer.
+        if resetFlag.pointee != 0 { resetState() }
         guard AudioSpectrum.isSamplingEnabled && AudioSpectrum.hasActiveConsumers else { return }
         adoptIfNeeded(buffer.format.streamDescription.pointee)
         process(buffer.mutableAudioBufferList, frames: Int(buffer.frameLength))
@@ -396,7 +425,8 @@ private final class SpectrumStore: @unchecked Sendable {
         adopt(format: format)
     }
     private func adopt(format: AudioStreamBasicDescription) {
-        reset()
+        // Already on the audio thread: reset in place, then re-seed below.
+        resetState()
         sampleRate = format.mSampleRate > 0 ? format.mSampleRate : 44_100
         // Decimate 88.2/96/176.4/192 kHz Hi-Res streams down to ~44.1–48 kHz so FFT
         // rate stays bounded (~86–94 Hz instead of 375 Hz) and low-frequency bins

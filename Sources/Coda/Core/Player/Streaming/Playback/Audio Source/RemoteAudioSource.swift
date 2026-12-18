@@ -72,6 +72,10 @@ public class RemoteAudioSource: AudioStreamSource {
     private var mp4RequiredRestructure = false
 
     public let underlyingQueue: DispatchQueue
+    /// Marks blocks already running on `underlyingQueue` so seek/close can
+    /// execute inline there instead of deadlocking on a sync dispatch or
+    /// reordering behind the operation that requested them.
+    private let queueKey = DispatchSpecificKey<Void>()
     let streamOperationQueue: OperationQueue
     let netStatusService: NetStatusProvider
     var waitingForNetwork = false
@@ -142,6 +146,7 @@ public class RemoteAudioSource: AudioStreamSource {
         netStatusService = netStatusProvider
         self.icycastHeadersProcessor = icycastHeadersProcessor
         self.underlyingQueue = underlyingQueue
+        underlyingQueue.setSpecific(key: queueKey, value: ())
         streamOperationQueue = OperationQueue()
         streamOperationQueue.underlyingQueue = underlyingQueue
         streamOperationQueue.maxConcurrentOperationCount = 1
@@ -199,7 +204,28 @@ public class RemoteAudioSource: AudioStreamSource {
                   httpHeaders: [:])
     }
 
+    /// Every state mutation (seek/close, network events, retries) runs on
+    /// the one serial `underlyingQueue` — the same queue the stream
+    /// operations decode on. Seek used to run on the caller's thread and
+    /// race the network callbacks over `streamRequest`, `seekOffset`,
+    /// `supportsSeek` and the mp4/metadata processors.
+    private func onSourceQueue(_ block: @escaping () -> Void) {
+        if DispatchQueue.getSpecific(key: queueKey) != nil {
+            block()
+        } else {
+            underlyingQueue.async(execute: block)
+        }
+    }
+
     public func close() {
+        // Invalidate in-flight bytes immediately, even if the queue is busy;
+        // the teardown itself is serialized with everything else.
+        requestGeneration.write { $0 &+= 1 }
+        retrierTimeout.cancel()
+        onSourceQueue { [weak self] in self?.closeOnQueue() }
+    }
+
+    private func closeOnQueue() {
         requestGeneration.write { $0 &+= 1 }
         retrierTimeout.cancel()
         streamOperationQueue.isSuspended = false
@@ -212,41 +238,48 @@ public class RemoteAudioSource: AudioStreamSource {
     }
 
     public func seek(at offset: Int) {
-        close()
+        let offset = max(offset, 0)
+        requestGeneration.write { $0 &+= 1 }
+        onSourceQueue { [weak self] in
+            guard let self else { return }
+            self.closeOnQueue()
 
-        relativePosition = 0
-        seekOffset = offset
+            self.relativePosition = 0
+            self.seekOffset = offset
 
-        if !supportsSeek, offset != relativePosition, networkingClient.cachedChunkReader == nil {
-            return
+            if !self.supportsSeek, offset != self.relativePosition,
+               self.networkingClient.cachedChunkReader == nil {
+                return
+            }
+
+            self.mp4Restructure.clear()
+            self.retrierTimeout.cancel()
+            self.metadataStreamProcessor.reset()
+            self.icycastHeadersProcessor.reset()
+            self.shouldTryParsingIcycastHeaders = false
+
+            self.performOpen(seek: offset)
         }
-
-        mp4Restructure.clear()
-        retrierTimeout.cancel()
-        metadataStreamProcessor.reset()
-        icycastHeadersProcessor.reset()
-        shouldTryParsingIcycastHeaders = false
-
-        performOpen(seek: offset)
     }
 
     public func suspend() {
-        streamOperationQueue.isSuspended = true
+        onSourceQueue { [weak self] in self?.streamOperationQueue.isSuspended = true }
     }
 
     public func resume() {
-        streamOperationQueue.isSuspended = false
+        onSourceQueue { [weak self] in self?.streamOperationQueue.isSuspended = false }
     }
 
     // MARK: Private
 
     private func startNetworkService() {
         netStatusService.start { [weak self] connection in
-            guard let self = self else { return }
-            guard connection.isConnected else { return }
-            if self.waitingForNetwork {
-                self.seek(at: self.supportsSeek ? self.position : 0)
-                self.waitingForNetwork = false
+            guard let self = self, connection.isConnected else { return }
+            self.onSourceQueue {
+                if self.waitingForNetwork {
+                    self.waitingForNetwork = false
+                    self.seek(at: self.supportsSeek ? self.position : 0)
+                }
             }
         }
     }
@@ -368,8 +401,11 @@ public class RemoteAudioSource: AudioStreamSource {
         let urlRequest = buildUrlRequest(with: url, seekIfNeeded: seekOffset)
         streamRequest = networkingClient.stream(request: urlRequest)
             .responseStream { [weak self] event in
-                guard let self = self, self.isCurrent(generation) else { return }
-                self.handleResponse(event: event, generation: generation)
+                guard let self = self else { return }
+                self.onSourceQueue {
+                    guard self.isCurrent(generation) else { return }
+                    self.handleResponse(event: event, generation: generation)
+                }
             }
             .resume()
 
@@ -382,7 +418,9 @@ public class RemoteAudioSource: AudioStreamSource {
         // Owned like the main stream, so close() also stops a pending probe.
         streamRequest = task
         task.responseStream { [weak self, weak task] event in
-            guard let self, self.isCurrent(generation) else { return }
+            guard let self else { return }
+            self.onSourceQueue {
+            guard self.isCurrent(generation) else { return }
             switch event {
             case let .response(urlResponse):
                 if let task {
@@ -406,12 +444,15 @@ public class RemoteAudioSource: AudioStreamSource {
             case .stream(.success):
                 break
             }
+            }
         }.resume()
     }
 
     private func handleMp4Files(generation: Int) {
         mp4Restructure.optimizeIfNeeded { [weak self] result in
-            guard let self, self.isCurrent(generation) else { return }
+            guard let self else { return }
+            self.onSourceQueue {
+            guard self.isCurrent(generation) else { return }
             switch result {
             case let .success(value):
                 if let value {
@@ -425,6 +466,7 @@ public class RemoteAudioSource: AudioStreamSource {
                 }
             case let .failure(failure):
                 self.delegate?.errorOccurred(source: self, error: failure)
+            }
             }
         }
     }
@@ -646,7 +688,7 @@ public class RemoteAudioSource: AudioStreamSource {
     private func retryOnError() {
         retrierTimeout.retry { [weak self] in
             guard let self = self else { return }
-            self.seek(at: self.supportsSeek ? self.position : 0)
+            self.onSourceQueue { self.seek(at: self.supportsSeek ? self.position : 0) }
         }
     }
 
