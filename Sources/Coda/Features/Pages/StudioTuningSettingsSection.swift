@@ -129,9 +129,12 @@ struct StudioTuningCapsuleContent: View {
                 .accessibilityValue(advancedExpanded ? "已展开" : "已收起")
                 .accessibilityHint(advancedExpanded ? "收起高级调节" : "展开高级调节")
                 if advancedExpanded {
+                    // 只淡入淡出，不整块平移：高级调节上千 pt 高，
+                    // .move(edge: .top) 会让它平移穿过上面的预设/
+                    // 高级调节行和标题区，重叠且像丢帧瞬间开关。
+                    // 高度变化交给 sheet 的 detent 动画（见呈现层）。
                     StudioTuningAdvancedControls()
-                        .transition(reduceMotion ? .opacity
-                                                 : .opacity.combined(with: .move(edge: .top)))
+                        .transition(.opacity)
                 }
             }
         }

@@ -150,6 +150,13 @@ struct BottomCapsulePresentation<Item: Hashable, CardContent: View>: ViewModifie
     private let title: (Item) -> LocalizedStringKey
     private let heightFraction: (Item) -> CGFloat
     private let minHeight: (Item) -> CGFloat
+    /// 高度会随内容状态变化的入口（音效展开高级调节、AutoMix
+    /// 开关/模式）预先声明全部档位：detent 集合不变、只改
+    /// selection，系统才能平滑动画过渡高度；临时把唯一 detent
+    /// 整个换掉时系统经常直接跳到新高度，像丢帧瞬间开关。
+    /// 每档带自己的 minHeight，换算口径与当前档一致，保证当前
+    /// 比例必然落在集合里。nil 表示高度固定，只用当前一档。
+    private let detentOptions: ((Item) -> [(fraction: CGFloat, minHeight: CGFloat)])?
     private let accessibilityID: (Item) -> String
     private let cardContent: (Item) -> CardContent
 
@@ -169,18 +176,27 @@ struct BottomCapsulePresentation<Item: Hashable, CardContent: View>: ViewModifie
     @State private var containerHeight: CGFloat = 0
     /// 最近打开的入口快照，关闭动画期间维持 sheet 内容显示。
     @State private var lastPresentedItem: Item?
+    /// 当前选中的 detent：内容状态让比例变化时由呈现层动画切档；
+    /// 用户手动拖到另一档也记在这里，不与系统打架。打开新入口
+    /// 时清掉，回到该入口当前比例，不带上一入口的档位。
+    @State private var selectedDetent: PresentationDetent?
+    /// 上一次的当前比例，判断这次是展开还是收起（收起要把滚动
+    /// 复位到顶部，防内容高度塌掉时 offset 被钳制跳一下）。
+    @State private var lastDetentFraction: CGFloat?
     #endif
 
     init(item: Binding<Item?>,
          title: @escaping (Item) -> LocalizedStringKey,
          heightFraction: @escaping (Item) -> CGFloat = { _ in 0.88 },
          minHeight: @escaping (Item) -> CGFloat = { _ in 300 },
+         detentOptions: ((Item) -> [(fraction: CGFloat, minHeight: CGFloat)])? = nil,
          accessibilityID: @escaping (Item) -> String = { _ in "bottomCapsule" },
          @ViewBuilder cardContent: @escaping (Item) -> CardContent) {
         _item = item
         self.title = title
         self.heightFraction = heightFraction
         self.minHeight = minHeight
+        self.detentOptions = detentOptions
         self.accessibilityID = accessibilityID
         self.cardContent = cardContent
     }
@@ -219,7 +235,13 @@ struct BottomCapsulePresentation<Item: Hashable, CardContent: View>: ViewModifie
             .onChange(of: item) { newItem in
                 // 留一份最近打开的入口快照：关闭动画期间 item 已是
                 // nil，sheet 内容靠快照继续显示，不会先变空白再下滑。
-                if let newItem { lastPresentedItem = newItem }
+                if let newItem {
+                    lastPresentedItem = newItem
+                    // 新入口不继承上一入口手动拖到的档位与比例记录，
+                    // selection 回落到该入口当前比例。
+                    selectedDetent = nil
+                    lastDetentFraction = nil
+                }
             }
             .sheet(isPresented: presentedBinding) {
                 if let shownItem = item ?? lastPresentedItem {
@@ -239,10 +261,32 @@ struct BottomCapsulePresentation<Item: Hashable, CardContent: View>: ViewModifie
     /// 钳在 0.25...0.95，顶部始终留一截系统压暗背景可点按关闭，
     /// 内容超出时在 sheet 内滚动，不裁切功能。
     private func detentFraction(_ item: Item) -> CGFloat {
+        clampedDetentFraction(heightFraction(item), minHeight: minHeight(item))
+    }
+
+    /// 单档比例换算：入口比例与 minHeight 换算比例取大，
+    /// 钳在 0.25...0.95。当前档与预声明各档共用同一口径，
+    /// 当前比例必然与集合中某一档逐位相等。
+    private func clampedDetentFraction(_ fraction: CGFloat,
+                                       minHeight: CGFloat) -> CGFloat {
         let minFraction = containerHeight > 0
-            ? minHeight(item) / containerHeight
+            ? minHeight / containerHeight
             : 0
-        return min(max(max(heightFraction(item), minFraction), 0.25), 0.95)
+        return min(max(max(fraction, minFraction), 0.25), 0.95)
+    }
+
+    /// 预声明的全部档位（去重保序：小屏上 minHeight 可能把两档
+    /// 顶成同一比例）。没声明档位的入口只有当前一档。当前比例
+    /// 若不在集合里（调用方档位与当前状态对不上）补进去，
+    /// selection 永远合法，不让系统落到未知档位。
+    private func detentFractions(_ item: Item, current: CGFloat) -> [CGFloat] {
+        guard let detentOptions else { return [current] }
+        var seen = Set<CGFloat>()
+        var fractions = detentOptions(item)
+            .map { clampedDetentFraction($0.fraction, minHeight: $0.minHeight) }
+            .filter { seen.insert($0).inserted }
+        if !fractions.contains(current) { fractions.append(current) }
+        return fractions
     }
 
     /// sheet 内容自带 NavigationStack：源管理折叠胶囊里点插件行
@@ -250,10 +294,35 @@ struct BottomCapsulePresentation<Item: Hashable, CardContent: View>: ViewModifie
     /// 一致；播放设置三个胶囊无导航链接，多一层栈只提供标题栏。
     private func sheetCard(_ item: Item) -> some View {
         let fraction = detentFraction(item)
+        let fractions = detentFractions(item, current: fraction)
         return NavigationStack {
-            ScrollView {
-                cardContent(item)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+            ScrollViewReader { proxy in
+                ScrollView {
+                    cardContent(item)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        // 收起时滚动复位的锚点（内容顶部）。
+                        .id("bottomCapsuleScrollTop")
+                }
+                .onAppear { lastDetentFraction = fraction }
+                .onChange(of: fraction) { newFraction in
+                    let previous = lastDetentFraction
+                    lastDetentFraction = newFraction
+                    // 内容状态变高/变矮：detent 集合不变，只动画
+                    // 切 selection，系统平滑过渡 sheet 高度，
+                    // 不再整档替换瞬间跳变。
+                    withAnimation(cardAnimation) {
+                        selectedDetent = .fraction(newFraction)
+                    }
+                    // 收起时先把滚动复位到顶部：展开后滚到底部再
+                    // 收起，内容高度塌掉会把 offset 钳回合法范围
+                    // 猛跳一下；主动滚回顶部与变矮同曲线进行。
+                    if let previous, newFraction < previous {
+                        withAnimation(cardAnimation) {
+                            proxy.scrollTo("bottomCapsuleScrollTop",
+                                           anchor: .top)
+                        }
+                    }
+                }
             }
             .navigationTitle(title(item))
             .navigationBarTitleDisplayMode(.inline)
@@ -275,16 +344,17 @@ struct BottomCapsulePresentation<Item: Hashable, CardContent: View>: ViewModifie
                 }
             }
         }
-        // detent 集合与 selection 都由当前比例派生：音效展开高级
-        // 调节、AutoMix 开关等让比例变化时，selection 跟着变，
-        // 系统动画过渡到新高度；只有一个 detent，下滑直接关闭，
-        // 不会在中途档位停住。selection 的 set 忽略——高度只由
-        // 内容状态决定，不接受手势改档。
+        // detent 集合预先声明全部档位、保持不变，高度变化只切
+        // selection 并带动画，系统平滑过渡；旧写法把唯一 detent
+        // 整个换掉，系统经常直接跳到新高度。selection 存状态：
+        // 内容状态切档由上方 onChange 写入，用户手动拖到另一档
+        // 也记下不打架；未切过档时回落当前比例。固定高度入口
+        // 只有一档，下滑直接关闭，与原来一致。
         .presentationDetents(
-            [.fraction(fraction)],
+            Set(fractions.map { PresentationDetent.fraction($0) }),
             selection: Binding(
-                get: { PresentationDetent.fraction(fraction) },
-                set: { _ in }
+                get: { selectedDetent ?? .fraction(fraction) },
+                set: { selectedDetent = $0 }
             )
         )
         .presentationDragIndicator(.visible)
@@ -659,9 +729,10 @@ private struct GeneralAutoMixCapsuleContent: View {
             }
             .accessibilityIdentifier("autoMixEnabled")
             if settings.automixEnabled {
+                // 与高级调节一致只淡入淡出：整块 .move 平移会穿过
+                // 上面的开关行重叠，高度交给 detent 动画。
                 expandedOptions
-                    .transition(reduceMotion ? .opacity
-                                : .opacity.combined(with: .move(edge: .top)))
+                    .transition(.opacity)
             } else if settings.gaplessPlaybackEnabled {
                 Text("当前已开启「无缝播放」，开启 AutoMix 将自动关闭无缝播放。")
                     .font(.footnote)

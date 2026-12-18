@@ -377,6 +377,23 @@ private struct PlaybackSettingsPage: View {
                     return kind.minHeight
                 }
             },
+            // 与上面 heightFraction/minHeight 各状态一一对应的全部
+            // 档位，预先声明给 detent 集合：展开/收起只切
+            // selection 动画过渡高度，不整档替换瞬间跳变。
+            detentOptions: { kind in
+                switch kind {
+                case .sound:
+                    // Studio 关 / 开但高级收起 / 高级展开
+                    return [(0.32, 220),
+                            (kind.heightFraction, kind.minHeight),
+                            (0.88, 480)]
+                case .autoMix:
+                    // AutoMix 关 / 固定淡化 / 智能块
+                    return [(0.34, 260), (0.66, 460), (0.88, 560)]
+                default:
+                    return [(kind.heightFraction, kind.minHeight)]
+                }
+            },
             accessibilityID: { $0.accessibilityID }
         ) { kind in
             GeneralCapsuleContent(kind: kind, soundAdvancedExpanded: $soundAdvancedExpanded)
