@@ -1,6 +1,64 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// iCloud 开关行：同步设置页 iCloud 组的第一行。
+/// 开启时可能要选 iCloud Drive 文件夹，宿主页必须挂 filePickerHost。
+struct SyncToggleRow: View {
+    @ObservedObject private var sync = SyncService.shared
+    @EnvironmentObject private var fileImporter: FilePicker
+    @State private var connectionError: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.small) {
+            Toggle("iCloud 同步", isOn: Binding(
+                get: { sync.enabled },
+                set: { enabled in
+                    Task {
+                        connectionError = nil
+                        if enabled {
+                            do { if try await !sync.enable() { pickDirectory() } }
+                            catch is CancellationError { return }
+                            catch { connectionError = error.localizedDescription }
+                        } else { await sync.disable() }
+                    }
+                }
+            ))
+            Text("在设备间接续播放和同步设置。开启后请选择 iCloud Drive 中的文件夹，各设备选同一个")
+                .font(Theme.Typography.caption)
+                .foregroundStyle(.secondary)
+            if let error = connectionError ?? sync.errorMessage {
+                Text(error).font(Theme.Typography.caption).foregroundStyle(.red)
+            }
+        }
+    }
+
+    private func pickDirectory() {
+        #if os(iOS)
+        let allowsMultipleSelection = true
+        #else
+        let allowsMultipleSelection = false
+        #endif
+        fileImporter.present([.folder], allowsMultipleSelection: allowsMultipleSelection) { result in
+            switch result {
+            case .success(let directories):
+                guard let directory = directories.first else { return }
+                guard directories.count == 1 else {
+                    connectionError = String(localized: "只能选择一个同步文件夹，请重新选择")
+                    return
+                }
+                connectionError = nil
+                Task { await sync.connect(to: directory) }
+            case .failure(let error):
+                if (error as? CocoaError)?.code != .userCancelled {
+                    connectionError = error.localizedDescription
+                }
+            }
+        }
+    }
+}
+
+/// iCloud 同步设置详情：同步账号/插件、立即上传/同步、文件夹。
+/// 总开关在同步设置页，这里不重复。
 struct SyncSettingsSection: View {
     @ObservedObject private var sync = SyncService.shared
     @ObservedObject private var plugins = PluginManager.shared
@@ -12,24 +70,6 @@ struct SyncSettingsSection: View {
 
     var body: some View {
         Section {
-            VStack(alignment: .leading, spacing: Theme.Spacing.small) {
-                Toggle("同步", isOn: Binding(
-                    get: { sync.enabled },
-                    set: { enabled in
-                        Task {
-                            connectionError = nil
-                            if enabled {
-                                do { if try await !sync.enable() { pickDirectory() } }
-                                catch is CancellationError { return }
-                                catch { connectionError = error.localizedDescription }
-                            } else { await sync.disable() }
-                        }
-                    }
-                ))
-                Text("在设备间接续播放和同步设置。开启后请选择 iCloud Drive 中的文件夹，各设备选同一个")
-                    .font(Theme.Typography.caption)
-                    .foregroundStyle(.secondary)
-            }
             // Shown before sync is on too, so the choice comes before the first round.
             choice("同步账号", detail: "在一台设备上登录或退出，其他设备会跟着改变。关闭只影响本机：账号保持登录，本机上传的登录信息会从 iCloud 移除", isOn: sync.includesAccounts) { sync.setIncludesAccounts($0) }
             choice("同步插件", detail: "在一台设备上安装、卸载或停用，其他设备会跟着改变。关闭只影响本机：已安装的插件会保留", isOn: sync.includesPlugins) { sync.setIncludesPlugins($0) }

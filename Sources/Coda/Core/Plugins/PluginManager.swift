@@ -785,6 +785,107 @@ final class PluginManager: ObservableObject {
         RunLog.info(.plugin, "已启用 \(waiting.count) 个同步的插件")
     }
 
+    // MARK: - 剪贴板清单同步
+
+    /// 插件清单（列表+状态+插件源索引），经剪贴板搬到另一台设备。
+    /// 不含安装包、storage、cookies 与钥匙串 secrets；缺的插件靠
+    /// 索引重新安装，启用状态经待确认流程由用户在本机确认。
+    private struct ClipboardManifest: Codable {
+        struct Entry: Codable {
+            var id: String
+            var name: String
+            var version: String
+            var digest: String
+            var approved: Bool
+            var states: [String: PluginSourceState]
+        }
+        var format: String
+        var version: Int
+        var plugins: [Entry]
+        var indexes: [String]
+    }
+
+    struct ClipboardImportResult {
+        var applied: Int
+        var missing: [String]
+        var indexesAdded: Int
+    }
+
+    enum ClipboardError: LocalizedError {
+        case empty
+        case invalid
+        var errorDescription: String? {
+            switch self {
+            case .empty: String(localized: "没有可导出的插件")
+            case .invalid: String(localized: "剪贴板里没有有效的插件清单")
+            }
+        }
+    }
+
+    func exportPluginManifest() throws -> String {
+        let entries = plugins.filter { !$0.isDevelopment }.map { plugin in
+            ClipboardManifest.Entry(
+                id: plugin.id,
+                name: plugin.manifest.name.localized,
+                version: plugin.manifest.version,
+                digest: plugin.digest,
+                approved: plugin.isApproved || awaitingApproval[plugin.id] == plugin.digest,
+                states: Dictionary(uniqueKeysWithValues: plugin.manifest.sources.compactMap {
+                    source in states[source.id].map { (source.id, $0) }
+                }))
+        }
+        guard !entries.isEmpty || !indexes.isEmpty else { throw ClipboardError.empty }
+        let manifest = ClipboardManifest(format: "coda-plugins", version: 1,
+                                         plugins: entries, indexes: indexes.map(\.url))
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        return String(decoding: try encoder.encode(manifest), as: UTF8.self)
+    }
+
+    func importPluginManifest(_ text: String) throws -> ClipboardImportResult {
+        guard text.utf8.count <= 1_000_000,
+              let manifest = try? JSONDecoder().decode(ClipboardManifest.self, from: Data(text.utf8)),
+              manifest.format == "coda-plugins", manifest.version == 1,
+              manifest.plugins.count <= 200, manifest.indexes.count <= 200,
+              Set(manifest.plugins.map(\.id)).count == manifest.plugins.count,
+              manifest.plugins.allSatisfy({ PluginManifest.isValidID($0.id) && $0.states.count <= 64 }),
+              manifest.indexes.allSatisfy({ URL(string: $0)?.scheme == "https" })
+        else { throw ClipboardError.invalid }
+
+        var indexesAdded = 0
+        for address in manifest.indexes where !indexes.contains(where: { $0.url == address }) {
+            indexes.append(PluginIndex(url: address, name: URL(string: address)?.host ?? address, entries: []))
+            indexesAdded += 1
+        }
+        var applied = 0
+        var missing: [String] = []
+        for entry in manifest.plugins {
+            guard let local = plugin(entry.id), !local.isDevelopment else {
+                missing.append(entry.name)
+                continue
+            }
+            for source in local.manifest.sources {
+                if let state = entry.states[source.id] { states[source.id] = state }
+            }
+            if entry.approved, entry.digest == local.digest, !local.isApproved {
+                if UserDefaults.standard.bool(forKey: Self.trustsSyncedKey) {
+                    if let position = plugins.firstIndex(where: { $0.id == entry.id }) {
+                        plugins[position].approvedDigest = entry.digest
+                    }
+                } else {
+                    setAwaitingApproval(entry.id, entry.digest)
+                }
+            }
+            applied += 1
+            stop(entry.id)
+            if let updated = plugin(entry.id), updated.isApproved, isInUse(updated) { start(entry.id) }
+        }
+        save()
+        if indexesAdded > 0 { Task { await refreshIndexes() } }
+        RunLog.info(.plugin, "已从剪贴板导入插件清单：应用 \(applied)，缺失 \(missing.count)，新增插件源 \(indexesAdded)")
+        return ClipboardImportResult(applied: applied, missing: missing, indexesAdded: indexesAdded)
+    }
+
     private func setAwaitingApproval(_ id: String, _ digest: String?) {
         guard awaitingApproval[id] != digest else { return }
         awaitingApproval[id] = digest

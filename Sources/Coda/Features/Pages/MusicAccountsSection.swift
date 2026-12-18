@@ -114,30 +114,6 @@ struct MusicAccountsSection: View {
                 }
                 .modifier(AccountActionStyle())
                 .disabled(manager.isSwitching)
-                Button {
-                    do {
-                        Platform.copyToPasteboard(string: try manager.exportLoginData())
-                        ToastCenter.shared.show("登录数据已复制到剪贴板")
-                    } catch { presentation.errorMessage = error.localizedDescription }
-                } label: {
-                    actionLabel("导出登录数据到剪贴板", systemImage: "square.and.arrow.up")
-                }
-                .modifier(AccountActionStyle())
-                .disabled(manager.isSwitching)
-                Button {
-                    do {
-                        let count = try manager.importLoginData(Platform.pasteboardString ?? "")
-                        Task {
-                            if !AccountStore.shared.hasAuthCookie { await aggregate.adoptBase() }
-                            await aggregate.refresh(force: true)
-                        }
-                        ToastCenter.shared.show(count > 0 ? "已导入 \(count) 个账号，可在列表中启用" : "当前账号已登录，无需重复导入")
-                    } catch { presentation.errorMessage = error.localizedDescription }
-                } label: {
-                    actionLabel("从剪贴板导入登录数据", systemImage: "square.and.arrow.down")
-                }
-                .modifier(AccountActionStyle())
-                .disabled(manager.isSwitching)
             }
             if manager.isSwitching { ProgressView("正在更新账号…") }
         }
