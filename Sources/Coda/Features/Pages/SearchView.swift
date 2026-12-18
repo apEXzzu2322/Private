@@ -587,12 +587,11 @@ struct SearchView: View {
                 #if os(iOS)
                 AppTabRootTitleHeader(pageGapBelow: Theme.Spacing.section + 8)
                 if UIDevice.current.userInterfaceIdiom == .pad || phoneLayout.isEnabled {
+                    // Original Coda-Public iPad search field is
+                    // full width (content inset only); the 720 cap
+                    // left an empty right side misaligned with the
+                    // full-width shelves below. Glass capsule kept.
                     inlineSearchField
-                        // Wide iPad: a full-bleed capsule reads as an
-                        // empty bar; cap it and keep it leading-aligned.
-                        // Phone and compact windows keep the full width.
-                        .frame(maxWidth: phoneLayout.isEnabled ? nil : 720,
-                               alignment: .leading)
                         .padding(.horizontal, phoneLayout.contentInset)
                         .pageHeaderTopPadding(8)
                         .aboveHorizontalScroller()
@@ -704,9 +703,11 @@ struct SearchView: View {
         }
         .pickerStyle(.segmented)
         .labelsHidden()
-        // Wide windows align with the capped search field instead of
-        // stretching the segments across the whole screen.
+        // iOS full width, aligned with the search field above it;
+        // Mac keeps its previous capped width.
+        #if os(macOS)
         .frame(maxWidth: phoneLayout.isEnabled ? nil : 720, alignment: .leading)
+        #endif
         .padding(.horizontal, Theme.Layout.contentInset)
         .accessibilityIdentifier("searchScopePicker")
     }
