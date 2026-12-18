@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // 「通用」页精简：主题/封面菜单弹窗（上下箭头），播放三开关单独拉出，
-// 音效/歌曲过渡进底部胶囊大卡（右箭头；背景一层、胶囊一层，
-// 深浅色随系统自适应）。呈现层从原「高级调节大卡」泛化而来，
+// 音效/歌曲过渡进底部胶囊大卡（右箭头；两层液态玻璃：背景
+// thinMaterial 磨砂 + 低透明压暗，胶囊 compatGlass，深浅色随系统
+// 自适应）。呈现层从原「高级调节大卡」泛化而来，
 // macOS 外观页的高级调节也走同一呈现层，原表单与功能不动。
 import SwiftUI
 
@@ -135,9 +136,9 @@ private struct CapsuleDragOffset: ViewModifier {
     }
 }
 
-// MARK: - 底部胶囊大卡呈现（背景一层+胶囊一层、抓手区下滑关闭）
+// MARK: - 底部胶囊大卡呈现（两层液态玻璃、抓手区下滑关闭）
 
-/// 把胶囊大卡挂到页面一级：背景是单层不透明分组色，大卡从底部
+/// 把胶囊大卡挂到页面一级：背景是 thinMaterial 磨砂层，大卡从底部
 /// 带轻微弹性升起、关闭反向下滑。下滑关闭只认抓手 + 标题区，内容滚动/
 /// 滑杆/拉杆不误触；过阈值或快甩关闭，没过弹回。原生 sheet 做不到左右小边距的浮卡，所以用页面级浮层；尺寸全部按页面实际大小算，
 /// 小屏/横屏/iPad/Mac 都不裁切、不溢出，内容内部滚动。
@@ -151,6 +152,7 @@ struct BottomCapsulePresentation<Item: Hashable, CardContent: View>: ViewModifie
     private let cardContent: (Item) -> CardContent
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
     /// 下滑关闭时大卡跟手的位移（只向下，上拉带橡皮筋阻尼）。
     /// 用 @State 只持有引用、不订阅发布：若用 @StateObject，位移每帧
     /// 发布都会让整个 modifier 的 body 重跑（背景+整卡+滚动内容全树
@@ -224,10 +226,12 @@ struct BottomCapsulePresentation<Item: Hashable, CardContent: View>: ViewModifie
         }
     }
 
-    /// 背景只有一层：不透明的系统分组背景色，铺满安全区（盖住
-    /// 导航栏与底部边缘，不留上下色带）。不再用半透明毛玻璃——
-    /// 底页内容透出来会形成斑驳的第三、第四层颜色。点背景关闭；
-    /// 拖动中背景恒定，淡出只走关闭时的 .transition(.opacity)。
+    /// 背景是两层液态玻璃的第一层：thinMaterial 磨砂模糊透出下层
+    /// 页面内容，再叠一层低透明度暗色统一色调，不是半透明纯色、
+    /// 更不是不透明底色。铺满安全区（盖住导航栏与底部边缘，不留
+    /// 上下色带）。点背景关闭；拖动中背景恒定不淡出（淡出会让
+    /// 模糊副本与透出的清晰原件错位成双影），淡出只走关闭时的
+    /// .transition(.opacity)。
     private func backdrop(_ item: Item) -> some View {
         Button {
             // 打开动画期间吞掉点按但不关闭，防连点入口误关；
@@ -235,37 +239,16 @@ struct BottomCapsulePresentation<Item: Hashable, CardContent: View>: ViewModifie
             if backdropArmed { dismiss() }
         } label: {
             Rectangle()
-                .fill(backdropColor)
+                .fill(.thinMaterial)
+                .overlay {
+                    Color.black.opacity(colorScheme == .dark ? 0.18 : 0.08)
+                }
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .ignoresSafeArea()
         .accessibilityLabel(Text("关闭") + Text(title(item)))
         .accessibilityIdentifier(accessibilityID(item) + "Backdrop")
-    }
-
-    private var backdropColor: Color {
-        #if os(iOS)
-        Color(uiColor: .systemGroupedBackground)
-        #elseif os(macOS)
-        Color(nsColor: .windowBackgroundColor)
-        #else
-        Platform.windowBackgroundColor
-        #endif
-    }
-
-    /// 胶囊不透明底：系统次级分组背景（深色 #1C1C1E / 浅色白色），
-    /// 与背景的分组色（深色黑 / 浅色 #F2F2F7）构成仅有的两层颜色；
-    /// 不能用 secondarySystemBackground，浅色下与背景同为 #F2F2F7
-    /// 会融成一层、胶囊边界消失。
-    private var cardBackground: Color {
-        #if os(iOS)
-        Color(uiColor: .secondarySystemGroupedBackground)
-        #elseif os(macOS)
-        Color(nsColor: .controlBackgroundColor)
-        #else
-        Platform.windowBackgroundColor
-        #endif
     }
 
     private func card(_ item: Item, in proxy: GeometryProxy) -> some View {
@@ -294,12 +277,12 @@ struct BottomCapsulePresentation<Item: Hashable, CardContent: View>: ViewModifie
         .frame(width: width, height: height)
         // 卡内透明缝隙的点按也归卡片，不穿透到背景误关闭。
         .contentShape(shape)
+        // 胶囊是两层液态玻璃的第二层：compatGlass（iOS 26 原生
+        // glassEffect，旧系统 ultraThinMaterial 磨砂 + 半透明面 +
+        // 边缘高光），透出背景层，不是不透明底色。不另加阴影，
+        // 阴影会在卡下形成一条额外色带。
+        .compatGlass(in: shape)
         .clipShape(shape)
-        // 胶囊只有这一层底色：不加阴影、不加描边，阴影会在卡下
-        // 形成一条额外色带，描边是又一层颜色。
-        .background {
-            shape.fill(cardBackground)
-        }
         .padding(.bottom, bottomMargin)
         .modifier(CapsuleDragOffset(state: dragState, maxOffset: max(height - 80, 0)))
         .animation(cardAnimation, value: height)
