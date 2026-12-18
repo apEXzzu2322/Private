@@ -363,14 +363,14 @@ struct GeneralCapsuleEntryRow: View {
                 Spacer(minLength: Theme.Spacing.control)
                 Image(systemName: "chevron.right")
                     .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Theme.accent)
                     .accessibilityHidden(true)
             }
             .contentShape(Rectangle())
         }
         // 入口是导航行不是动作按钮：plain 样式避免全局红色 tint
-        // 把标题/图标/状态/箭头整行染红；颜色在 label 内显式定：
-        // 标题图标 primary、状态与箭头 secondary，只有选项值才红。
+        // 把标题/图标整行染红；颜色在 label 内显式定：
+        // 标题图标 primary，箭头与选项值红色。
         .buttonStyle(.plain)
         .accessibilityIdentifier(kind.entryAccessibilityID)
         .accessibilityValue(presented == kind ? "已打开" : "未打开")
