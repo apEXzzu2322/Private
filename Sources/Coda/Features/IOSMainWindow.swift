@@ -1625,12 +1625,19 @@ public struct IOSMainWindow: View {
 /// the screen is ever an empty (black) void mid-swipe. Only the
 /// sharp layers are sequenced — the outgoing title is blurred
 /// away before the incoming title sharpens — so the two titles
-/// are never both legible at once, and the neutral background
-/// shows (gently tinted) in the gap between them. On native
-/// pages the blur is a pre-rendered snapshot crossfaded by
-/// opacity; only translation and opacity move per frame.
+/// are never both legible at once. The gap between them is not
+/// a hard-edged strip of background: each page's facing edge
+/// feathers into the background over `featherWidth` (a static
+/// gradient, strongest mid-swipe and gone at both rests), and
+/// the background tint in the gap is itself a soft horizontal
+/// gradient centred on the gap, so the two pages melt into a
+/// gently shifting background with no visible boundary. On
+/// native pages the blur is a pre-rendered snapshot crossfaded
+/// by opacity; only translation and opacity move per frame.
 private enum TabSwipeMetrics {
     static let gap: CGFloat = 28
+    /// Width of the edge feather on each page's gap-facing side.
+    static let featherWidth: CGFloat = 44
     /// Custom pages only (native pages crossfade to a pre-rendered
     /// blurred snapshot, see `apply`): a small radius, quantized in
     /// coarse steps, so the live page is re-filtered at most a few
@@ -1710,9 +1717,19 @@ private enum TabSwipeMetrics {
 
     /// Gap-background tint: peaks mid-swipe, gone at both rests,
     /// so the background colour hands over softly instead of
-    /// showing a hard seam between the two pages.
+    /// showing a hard seam between the two pages. Applied to a
+    /// gradient strip centred on the gap (transparent at both
+    /// ends), never to a full-frame solid — a solid tint is
+    /// exactly the hard grey bar this replaces.
     static func backdropAlpha(_ progress: CGFloat) -> CGFloat {
         sin(progress * .pi) * 0.05
+    }
+
+    /// Edge-feather strength: full mid-swipe, gone at both
+    /// rests, so a centred page is never washed at its edge and
+    /// the feather only exists while the gap is on screen.
+    static func featherAlpha(_ progress: CGFloat) -> CGFloat {
+        sin(min(max(progress, 0), 1) * .pi)
     }
 }
 
@@ -1758,9 +1775,91 @@ private final class TabSwipeDragModel: ObservableObject {
     @Published var direction: Int = 0
 }
 
-/// The gap background on custom (pre-iOS 26) pages: a whisper of
-/// label color peaking mid-swipe, gone at both rests, matching
-/// the native pages' backdrop overlay. Observes only the drag
+/// A static horizontal gradient strip for the native pages'
+/// swipe overlays: an edge feather (system background fading
+/// to its own transparent self, so interpolation never passes
+/// through grey) or the gap tint (label colour fading in and
+/// out). Colours are resolved against the current trait
+/// collection and re-resolved if the appearance flips, so both
+/// themes feather into their own background. Per frame only
+/// the view's transform and alpha move — the gradient itself
+/// is never redrawn.
+private final class TabSwipeGradientView: UIView {
+    enum Kind { case feather, gapTint }
+
+    private let kind: Kind
+
+    override class var layerClass: AnyClass { CAGradientLayer.self }
+    private var gradientLayer: CAGradientLayer {
+        // Safe: `layerClass` above guarantees the type.
+        layer as! CAGradientLayer
+    }
+
+    init(kind: Kind) {
+        self.kind = kind
+        super.init(frame: .zero)
+        isUserInteractionEnabled = false
+        alpha = 0
+        switch kind {
+        case .feather:
+            // Opaque at the start point (the page edge),
+            // easing out across the strip.
+            gradientLayer.locations = [0, 0.28, 0.58, 1]
+        case .gapTint:
+            gradientLayer.locations = [0, 0.5, 1]
+        }
+        refreshColors()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        // Created off-hierarchy, where the trait collection may
+        // not yet carry the window's appearance (e.g. a forced
+        // dark style): re-resolve once actually in place.
+        if window != nil { refreshColors() }
+    }
+
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        if traitCollection.hasDifferentColorAppearance(comparedTo: previousTraitCollection) {
+            refreshColors()
+        }
+    }
+
+    private func refreshColors() {
+        switch kind {
+        case .feather:
+            let background = UIColor.systemBackground
+                .resolvedColor(with: traitCollection)
+            gradientLayer.colors = [CGFloat(1), 0.68, 0.30, 0].map {
+                background.withAlphaComponent($0).cgColor
+            }
+        case .gapTint:
+            let label = UIColor.label.resolvedColor(with: traitCollection)
+            gradientLayer.colors = [CGFloat(0), 1, 0].map {
+                label.withAlphaComponent($0).cgColor
+            }
+        }
+    }
+
+    /// Points the feather's opaque end at the left or right
+    /// edge of the strip. Called only when the swipe direction
+    /// changes, never per frame.
+    func setOpaqueEdge(left: Bool) {
+        gradientLayer.startPoint = CGPoint(x: left ? 0 : 1, y: 0.5)
+        gradientLayer.endPoint = CGPoint(x: left ? 1 : 0, y: 0.5)
+    }
+}
+
+/// The gap background on custom (pre-iOS 26) pages: a soft
+/// gradient strip centred on the gap between the pages — a
+/// whisper of label colour at its centre, transparent at both
+/// ends so it melts into the page feathers either side —
+/// peaking mid-swipe and gone at both rests, matching the
+/// native pages' backdrop overlay. Observes only the drag
 /// model, so a swipe never re-evaluates the pages for it.
 private struct TabSwipeBackdrop: View {
     @ObservedObject var model: TabSwipeDragModel
@@ -1770,10 +1869,28 @@ private struct TabSwipeBackdrop: View {
         let pageDistance = width + TabSwipeMetrics.gap
         let progress = pageDistance > 0
             ? min(abs(model.offset) / pageDistance, 1) : 0
-        // Opacity is a compositor property and this view already
-        // re-evaluates per drag frame: unquantized, so the gap
-        // tint hands over smoothly instead of in five steps.
-        Color.primary
+        // Centre of the gap relative to the stack centre: the
+        // current page's facing edge plus half the gap. The
+        // strip is wide and soft, so it tolerates the page
+        // width differing from `width` by the safe insets.
+        let gapCenter = model.offset
+            + CGFloat(model.direction) * pageDistance / 2
+        // Opacity and offset are compositor properties and this
+        // view already re-evaluates per drag frame: unquantized,
+        // so the gap tint hands over smoothly. The transparent
+        // stops keep the primary colour's hue at zero alpha —
+        // interpolating to clear black would grey the edges.
+        LinearGradient(
+            stops: [
+                .init(color: Color.primary.opacity(0), location: 0),
+                .init(color: Color.primary, location: 0.5),
+                .init(color: Color.primary.opacity(0), location: 1),
+            ],
+            startPoint: .leading, endPoint: .trailing)
+            .frame(width: TabSwipeMetrics.gap
+                   + 2 * TabSwipeMetrics.featherWidth)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .offset(x: model.direction == 0 ? 0 : gapCenter)
             .opacity(model.direction == 0 ? 0
                      : Double(TabSwipeMetrics.backdropAlpha(progress)))
             .allowsHitTesting(false)
@@ -1832,12 +1949,45 @@ private struct TabSwipePageEffect: ViewModifier {
             : isCurrent ? Double(TabSwipeMetrics.outgoingAlpha(progress))
             : isTarget ? Double(TabSwipeMetrics.incomingAlpha(progress))
             : 0
+        // Edge feather on the gap-facing side of each moving
+        // page: the system background (the colour behind the
+        // gap, in either theme) fading to its own transparent
+        // self across the strip, so the page — sharp and
+        // blurred alike — melts into the gap instead of ending
+        // at a hard vertical boundary. Strongest mid-swipe,
+        // gone at both rests. A static gradient carried by the
+        // page's offset; only its opacity moves per frame.
+        let feathers = model.direction != 0 && (isCurrent || isTarget)
+        let featherOnTrailing = isCurrent
+            ? model.direction > 0 : model.direction < 0
+        let background = Color(uiColor: .systemBackground)
+        let featherStops: [Gradient.Stop] = featherOnTrailing
+            ? [.init(color: background.opacity(0), location: 0),
+               .init(color: background.opacity(0.30), location: 0.42),
+               .init(color: background.opacity(0.68), location: 0.72),
+               .init(color: background, location: 1)]
+            : [.init(color: background, location: 0),
+               .init(color: background.opacity(0.68), location: 0.28),
+               .init(color: background.opacity(0.30), location: 0.58),
+               .init(color: background.opacity(0), location: 1)]
         content
-            .offset(x: offset)
             .blur(radius: blur)
             // A tab passing behind the two in motion stays out of
             // sight without group-opacity fading.
             .opacity(opacity)
+            .overlay(alignment: featherOnTrailing ? .trailing : .leading) {
+                LinearGradient(
+                    stops: featherStops,
+                    startPoint: .leading, endPoint: .trailing)
+                    .frame(width: TabSwipeMetrics.featherWidth)
+                    .frame(maxHeight: .infinity)
+                    .opacity(feathers
+                             ? Double(TabSwipeMetrics.featherAlpha(progress))
+                             : 0)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+            .offset(x: offset)
             .zIndex(isCurrent ? 1 : 0)
     }
 }
@@ -1846,8 +1996,9 @@ private struct TabSwipePageEffect: ViewModifier {
 /// with the artwork swipe's feel: the outgoing page follows the
 /// finger, gradually blurring/dimming as it leaves; the incoming
 /// page slides in from the other side a fixed gap away (never
-/// overlapping), gradually sharpening; the soft system background
-/// shows and gently dims in the gap between them; on release a
+/// overlapping), gradually sharpening; both facing edges feather
+/// into the softly tinted background in the gap, with no hard
+/// boundary; on release a
 /// spring (slight overshoot, release velocity carried) snaps the
 /// new page home or returns the old one. Grabbing mid-settle takes
 /// over from the visual position.
@@ -2004,7 +2155,16 @@ private struct TabSwipeGestureView: UIViewRepresentable {
         // Native-page preview overlays.
         private weak var pageContainer: UIView?
         private var snapshot: UIView?
-        private var backdrop: UIView?
+        /// Soft gradient tint centred on the gap between the
+        /// pages (see `TabSwipeGradientView`).
+        private var backdrop: TabSwipeGradientView?
+        /// Edge feathers over each page's gap-facing side, so
+        /// neither page ends at a hard boundary against the gap.
+        private var outgoingFeather: TabSwipeGradientView?
+        private var incomingFeather: TabSwipeGradientView?
+        /// Direction the feather/backdrop frames and gradient
+        /// orientations are configured for; 0 = not configured.
+        private var featherDirection = 0
         /// Set when a settle finishes: overlays stay one turn so a
         /// cancel switch-back never flashes the previewed page, and
         /// the next preview must recapture rather than reuse them.
@@ -2740,8 +2900,10 @@ private struct TabSwipeGestureView: UIViewRepresentable {
         /// (never a black void) for the whole travel. Titles
         /// ride their sharp layers, which are sequenced, so the
         /// old title is blurred away before the new one reads.
-        /// Between the pages the neutral backdrop shows with a
-        /// whisper of tint, peaking mid-swipe.
+        /// Between the pages there is no hard-edged strip: each
+        /// page's facing edge feathers into the background and
+        /// the gap tint is a soft gradient centred on the gap,
+        /// both peaking mid-swipe and gone at the rests.
         private func apply(_ offset: CGFloat) {
             currentOffset = offset
             guard pageDistance > 0 else { return }
@@ -2790,6 +2952,21 @@ private struct TabSwipeGestureView: UIViewRepresentable {
                             translationX: incomingX, y: 0)
                         pageContainer?.alpha = TabSwipeMetrics.incomingAlpha(progress)
                     }
+                    // Feathers ride their pages (transform only)
+                    // above both the sharp and blurred layers, so
+                    // the blurred twins' edges feather too; the
+                    // gap tint strip rides the outgoing page's
+                    // travel, staying centred on the gap.
+                    configureFeathersIfNeeded()
+                    let featherAlpha = TabSwipeMetrics.featherAlpha(progress)
+                    outgoingFeather?.transform = CGAffineTransform(
+                        translationX: offset, y: 0)
+                    outgoingFeather?.alpha = featherAlpha
+                    incomingFeather?.transform = CGAffineTransform(
+                        translationX: incomingX, y: 0)
+                    incomingFeather?.alpha = featherAlpha
+                    backdrop?.transform = CGAffineTransform(
+                        translationX: offset, y: 0)
                     backdrop?.alpha = TabSwipeMetrics.backdropAlpha(progress)
                 } else if hasTarget {
                     // Snapshot capture failed: the selection already
@@ -2834,15 +3011,64 @@ private struct TabSwipeGestureView: UIViewRepresentable {
             snapshot?.isUserInteractionEnabled = false
             outgoingBlurred = reduceMotion ? nil
                 : Self.blurredImageView(of: pageContainer)
-            let backdrop = UIView(frame: pageContainer.frame)
-            // Label color at a whisper of alpha (see `apply`):
-            // darkens the gap in light mode, lightens it in dark.
-            // It sits over the host's system background, so the
-            // gap mid-swipe is neutral — not the incoming page.
-            backdrop.backgroundColor = .label
-            backdrop.isUserInteractionEnabled = false
-            backdrop.alpha = 0
-            self.backdrop = backdrop
+            // Gap tint and edge feathers (frames/orientations
+            // set by `configureFeathersIfNeeded` once the
+            // direction is applied): the tint darkens the gap
+            // in light mode and lightens it in dark, as a soft
+            // gradient over the host's system background — the
+            // gap mid-swipe is neutral, not the incoming page,
+            // and no longer a hard grey strip.
+            backdrop?.removeFromSuperview()
+            outgoingFeather?.removeFromSuperview()
+            incomingFeather?.removeFromSuperview()
+            backdrop = TabSwipeGradientView(kind: .gapTint)
+            outgoingFeather = TabSwipeGradientView(kind: .feather)
+            incomingFeather = TabSwipeGradientView(kind: .feather)
+            featherDirection = 0
+        }
+
+        /// Frames and gradient orientations for the gap tint
+        /// and the two edge feathers, for the current swipe
+        /// direction. Runs on the first `apply` of a preview
+        /// and on a direction reversal only — per frame, `apply`
+        /// moves these views by transform and alpha alone.
+        private func configureFeathersIfNeeded() {
+            guard featherDirection != direction, direction != 0,
+                  let pageContainer else { return }
+            featherDirection = direction
+            // A reversal reaches here with last frame's
+            // translation still applied, and `frame` must not
+            // be set under a non-identity transform: reset
+            // first — `apply` re-applies the translation in
+            // the same turn, so nothing flashes.
+            outgoingFeather?.transform = .identity
+            incomingFeather?.transform = .identity
+            backdrop?.transform = .identity
+            let frame = pageContainer.frame
+            let feather = TabSwipeMetrics.featherWidth
+            let forward = direction > 0
+            // Outgoing page's gap-facing edge: trailing when
+            // swiping to the next tab, leading to the previous.
+            outgoingFeather?.frame = CGRect(
+                x: forward ? frame.maxX - feather : frame.minX,
+                y: frame.minY, width: feather, height: frame.height)
+            outgoingFeather?.setOpaqueEdge(left: !forward)
+            // Incoming page's gap-facing edge is the opposite.
+            incomingFeather?.frame = CGRect(
+                x: forward ? frame.minX : frame.maxX - feather,
+                y: frame.minY, width: feather, height: frame.height)
+            incomingFeather?.setOpaqueEdge(left: forward)
+            // Tint strip centred on the gap at rest; `apply`
+            // translates it with the outgoing page so it stays
+            // centred as the gap travels.
+            let stripWidth = TabSwipeMetrics.gap + 2 * feather
+            let gapCenter = forward
+                ? frame.maxX + TabSwipeMetrics.gap / 2
+                : frame.minX - TabSwipeMetrics.gap / 2
+            backdrop?.frame = CGRect(
+                x: gapCenter - stripWidth / 2,
+                y: frame.minY, width: stripWidth, height: frame.height)
+            backdrop?.setOpaqueEdge(left: true)
         }
 
         private func insertOverlays() {
@@ -2856,11 +3082,13 @@ private struct TabSwipeGestureView: UIViewRepresentable {
             // under its sharp twin, outgoing blurred under its
             // sharp twin, outgoing above incoming (the pages
             // keep their gap, so the order only matters for the
-            // blurred twins' soft edges).
+            // blurred twins' soft edges), and the edge feathers
+            // topmost so both layers of each page feather.
             var below = pageContainer
             let layers: [UIView?] = [captureCover, incomingBlurred,
                                      incomingSnapshot, outgoingBlurred,
-                                     snapshot]
+                                     snapshot, incomingFeather,
+                                     outgoingFeather]
             for layer in layers {
                 guard let layer else { continue }
                 if layer.superview == nil {
@@ -2885,9 +3113,14 @@ private struct TabSwipeGestureView: UIViewRepresentable {
             snapshot?.removeFromSuperview()
             outgoingBlurred?.removeFromSuperview()
             backdrop?.removeFromSuperview()
+            outgoingFeather?.removeFromSuperview()
+            incomingFeather?.removeFromSuperview()
             snapshot = nil
             outgoingBlurred = nil
             backdrop = nil
+            outgoingFeather = nil
+            incomingFeather = nil
+            featherDirection = 0
             removeIncoming()
             pageContainer?.transform = .identity
             pageContainer?.alpha = 1
