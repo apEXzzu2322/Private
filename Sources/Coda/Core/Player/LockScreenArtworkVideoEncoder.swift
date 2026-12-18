@@ -218,7 +218,9 @@ actor LockScreenArtworkVideoEncoder {
         // per frame; the pool hands a buffer back only once the
         // writer has released it, so frames in flight never alias.
         let pool = makePixelBufferPool(size: frameSize)
-        let frameRate: Int64 = 60
+        // CMTimeScale is Int32; keep the rate in that type so the
+        // timescale arguments below need no narrowing conversion.
+        let frameRate: CMTimeScale = 60
         let frameCount = 55
         let gap: CGFloat = 48
         var finalBuffer: CVReadOnlyPixelBuffer?
@@ -252,8 +254,8 @@ actor LockScreenArtworkVideoEncoder {
                 try await receiver.append(
                     finalBuffer,
                     with: CMTime(
-                        value: Int64(frameCount - 1) + frameRate
-                            + Int64(hold) * frameRate,
+                        value: Int64(frameCount - 1) + Int64(frameRate)
+                            + Int64(hold) * Int64(frameRate),
                         timescale: frameRate)
                 )
             }
