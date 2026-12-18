@@ -197,6 +197,9 @@ private extension View {
 
 private struct GeneralSettingsPage: View {
     @EnvironmentObject private var settings: SettingsManager
+    /// 「高级调节」大卡是否打开。状态放在页面一级，大卡浮层才能盖满整页
+    /// 从底部升起，而不是锚定在行内原地展开。
+    @State private var advancedTuningPresented = false
 
     var body: some View {
         #if os(macOS)
@@ -210,9 +213,12 @@ private struct GeneralSettingsPage: View {
                     Toggle("桌面歌词水平居中", isOn: $settings.desktopLyricsCentered)
                 }
             }
-            StudioTuningSettingsSection()
+            StudioTuningSettingsSection(advancedPresented: $advancedTuningPresented)
         }
         .settingsPageTitle("外观")
+        .modifier(StudioTuningAdvancedPresentation(isPresented: $advancedTuningPresented) {
+            StudioTuningAdvancedCard()
+        })
         #else
         SettingsPageForm {
             Section { themePicker }
@@ -223,7 +229,7 @@ private struct GeneralSettingsPage: View {
                     Toggle("摇一摇切换横竖屏", isOn: $settings.shakeToRotate)
                 }
             }
-            StudioTuningSettingsSection()
+            StudioTuningSettingsSection(advancedPresented: $advancedTuningPresented)
             // Fullscreen Lock Screen artwork is an iPhone + iOS 26
             // feature; showing its toggle on iPad or below iOS 26
             // offered a switch that could never do anything. The
@@ -241,6 +247,11 @@ private struct GeneralSettingsPage: View {
             }
         }
         .settingsPageTitle("通用")
+        // 大卡打开时不让返回按钮把整页带走，关闭走下滑/点背景/关闭按钮。
+        .navigationBarBackButtonHidden(advancedTuningPresented)
+        .modifier(StudioTuningAdvancedPresentation(isPresented: $advancedTuningPresented) {
+            StudioTuningAdvancedCard()
+        })
         #endif
     }
 

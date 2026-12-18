@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // 放置位置：Sources/Coda/Features/Pages/StudioTuningSettingsSection.swift
 // 嵌入设置「通用」页（GeneralSettingsPage）：开关、预设 Picker 与「高级调节」
-// 行留在 grouped Form 里（系统 Picker、红色上下箭头、字体与动画均为源码原值）；
-// 点「高级调节」在该行下方弹出一个大圆角液态玻璃胶囊（popover），全部高级
-// 功能在胶囊内部滚动，不拉长通用页。均衡器在胶囊内为 10 根竖直柱状拉杆
-// （dB 在拉杆上方、频段在下方），其余滑杆保持横向滑杆原样，选项保持系统
-// Picker。深浅色走系统 Form、Theme 与 compatGlass，不写死颜色。
+// 行留在 grouped Form 里（系统 Picker、红色上下箭头、字体与动画均为源码原值）。
+// 点「高级调节」从页面底部升起一张大卡（sheet 式浮层，不是原地展开、没有
+// popover 小箭头）：左右只留小边距，全部高级功能在大卡内部滚动，不拉长通用
+// 页；背景是原界面的毛玻璃、不变暗，下滑卡片顶部或点背景关闭。均衡器为
+// 10 根竖直柱状拉杆（dB 在拉杆上方、频段在下方），其余滑杆保持横向滑杆
+// 原样，选项保持系统 Picker。深浅色走系统 Form、Theme 与 compatGlass，
+// 不写死颜色。呈现层只改外观与手势，绑定/预设/持久化/DSP 不动。
 import SwiftUI
 
 struct StudioTuningSettingsSection: View {
+    /// 大卡是否打开。状态放在通用页一级，浮层才能盖满整页而不是锚定行内。
+    @Binding var advancedPresented: Bool
     @ObservedObject private var controller = StudioTuningController.shared
     /// Presets grouped once, not re-filtered on every body evaluation
     /// (slider drags re-evaluate this section constantly).
@@ -16,15 +20,13 @@ struct StudioTuningSettingsSection: View {
         AudioEffectCategory.allCases.filter { $0 != .custom }.map { category in
             (category, AudioEffectPreset.builtInPresets.filter { $0.category == category })
         }
-    /// 「高级调节」胶囊是否弹出（锚定在该行下方，不原地展开）。
-    @State private var advancedPresented = false
 
     var body: some View {
         Section {
             Toggle("Studio 调音", isOn: $controller.enabled)
                 .accessibilityIdentifier("studioTuningEnabled")
                 .onChange(of: controller.enabled) { enabled in
-                    // 关掉调音时高级调节行随之消失，胶囊不能留着悬空。
+                    // 关掉调音时高级调节行随之消失，大卡不能留着悬空。
                     if !enabled { advancedPresented = false }
                 }
             if controller.enabled {
@@ -40,7 +42,7 @@ struct StudioTuningSettingsSection: View {
                     Text("自定义").tag(StudioTuningController.customID)
                 }
                 Button {
-                    withAnimation(AppAnimation.quick) { advancedPresented = true }
+                    advancedPresented = true
                 } label: {
                     HStack {
                         Text("高级调节")
@@ -49,32 +51,203 @@ struct StudioTuningSettingsSection: View {
                         Image(systemName: "chevron.right")
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(.secondary)
-                            .rotationEffect(.degrees(advancedPresented ? 90 : 0))
-                            .animation(AppAnimation.quick, value: advancedPresented)
                     }
                     .contentShape(Rectangle())
                 }
                 .accessibilityIdentifier("studioTuningAdvanced")
-                .accessibilityValue(advancedPresented ? "已展开" : "已收起")
-                .popover(isPresented: $advancedPresented,
-                         attachmentAnchor: .rect(.bounds), arrowEdge: .top) {
-                    advancedCapsule
-                        .modifier(AdvancedCapsulePresentation())
-                }
+                .accessibilityValue(advancedPresented ? "已打开" : "未打开")
             }
         } header: {
             Text("音效")
         }
     }
+}
 
-    // MARK: - 高级调节胶囊（内部滚动，全部功能不压缩）
+// MARK: - 高级调节大卡呈现（底部升起、毛玻璃背景不变暗）
 
-    private var advancedCapsule: some View {
+/// 把高级调节大卡挂到通用页一级：背景是原界面的毛玻璃（不变暗），大卡从
+/// 底部带轻微弹性升起、关闭反向下滑；下滑卡片顶部或点背景关闭。原生
+/// sheet 做不到不变暗 + 左右小边距的浮卡，所以用页面级浮层；尺寸全部按
+/// 页面实际大小算，小屏/横屏/iPad/Mac 都不裁切、不溢出，内容内部滚动。
+/// iOS 16.0 起可用（不用 16.4 的 presentationBackground 等新 API）。
+struct StudioTuningAdvancedPresentation<CardContent: View>: ViewModifier {
+    @Binding var isPresented: Bool
+    @ViewBuilder var cardContent: () -> CardContent
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    /// 下滑关闭时大卡跟手的位移（只向下，上拉带橡皮筋阻尼）。
+    @State private var dragOffset: CGFloat = 0
+
+    init(isPresented: Binding<Bool>, @ViewBuilder cardContent: @escaping () -> CardContent) {
+        _isPresented = isPresented
+        self.cardContent = cardContent
+    }
+
+    /// 升起/收起共用同一条轻微弹性曲线，关闭即反向下滑。
+    private var cardAnimation: Animation {
+        reduceMotion ? .easeOut(duration: 0.2)
+                     : .spring(response: 0.45, dampingFraction: 0.84)
+    }
+
+    func body(content: Content) -> some View {
+        content.overlay {
+            GeometryReader { proxy in
+                ZStack(alignment: .bottom) {
+                    if isPresented {
+                        backdrop
+                            .transition(.opacity)
+                        card(in: proxy)
+                            .transition(reduceMotion ? .opacity : .move(edge: .bottom))
+                    }
+                }
+                .frame(width: proxy.size.width, height: proxy.size.height)
+            }
+            .animation(cardAnimation, value: isPresented)
+            // 关闭时浮层是空的，绝不能挡住通用页本身的触摸；关闭动画
+            // 期间也不再接收点按，避免重复关闭。
+            .allowsHitTesting(isPresented)
+            .onChange(of: isPresented) { presented in
+                // 关闭动画中途又打开时，把残留的下滑位移弹回原位，
+                // 大卡不能停在半路。
+                if presented && dragOffset != 0 {
+                    withAnimation(cardAnimation) { dragOffset = 0 }
+                }
+            }
+        }
+    }
+
+    /// 原界面的毛玻璃：只模糊、不变暗，深浅色随系统 material 自适应。
+    /// 点背景关闭。下滑大卡时背景随之变淡，松手关闭则继续淡出。
+    private var backdrop: some View {
+        Button {
+            dismiss()
+        } label: {
+            backdropFill
+                .opacity(1 - min(max(dragOffset, 0) / 500, 0.5))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("关闭高级调节")
+        .accessibilityIdentifier("studioTuningAdvancedBackdrop")
+    }
+
+    @ViewBuilder
+    private var backdropFill: some View {
+        if reduceTransparency {
+            Rectangle().fill(Platform.windowBackgroundColor)
+        } else {
+            Rectangle().fill(.thinMaterial)
+        }
+    }
+
+    private func card(in proxy: GeometryProxy) -> some View {
+        // 左右只留 12pt 小边距；大屏封顶宽度居中，拉杆不被拉得过散。
+        let width = min(max(proxy.size.width - 24, 0), 620)
+        // 高度占页面大半，顶部留一截毛玻璃背景可点按关闭；横屏/小屏
+        // 按比例缩，内容内部滚动，不裁切。
+        let height = min(max(proxy.size.height * 0.88, 0), 780)
+        // 底部浮起小边距；若页面底部还有播放栏等 chrome 占着安全区，
+        // 再往上让开，避免大卡被 chrome 压住。
+        let bottomMargin = 12 + max(0, proxy.safeAreaInsets.bottom - 34)
+        let shape = RoundedRectangle(cornerRadius: 32, style: .continuous)
+        return VStack(spacing: 0) {
+            cardHeader
+            Divider()
+                .padding(.horizontal, Theme.Spacing.phonePage)
+            cardContent()
+        }
+        .frame(width: width, height: height)
+        // 卡内透明缝隙的点按也归卡片，不穿透到背景误关闭。
+        .contentShape(shape)
+        .clipShape(shape)
+        .compatGlass(in: shape)
+        .shadow(color: .black.opacity(0.18), radius: 28, y: 10)
+        .padding(.bottom, bottomMargin)
+        .offset(y: dragOffset)
+        // 大卡是独立呈现层，显式带上原版红色，保证 Picker 上下箭头、
+        // 滑杆填充与通用页原行一致。
+        .tint(Theme.accent)
+        .accessibilityAddTraits(.isModal)
+        .accessibilityIdentifier("studioTuningAdvancedCard")
+        .accessibilityAction(.escape) { dismiss() }
+        .onDisappear {
+            // 关闭动画走完后清掉下滑位移，下次打开从原位升起。
+            // 滑杆/拉杆的草稿提交在各自的 onDisappear 里，不受影响。
+            dragOffset = 0
+        }
+    }
+
+    /// 卡片顶部：抓手 + 标题 + 关闭按钮，整条可下滑拖动关闭。
+    /// 拖动区在滚动区之外，不和内部滚动、滑杆抢手势。
+    private var cardHeader: some View {
+        VStack(spacing: Theme.Spacing.small) {
+            Capsule()
+                .fill(Color.secondary.opacity(0.35))
+                .frame(width: 36, height: 5)
+                .accessibilityHidden(true)
+            HStack {
+                Text("高级调节")
+                    .font(Theme.Typography.cardTitle)
+                Spacer()
+                Button {
+                    dismiss()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 32, height: 32)
+                        .compatGlass(interactive: true, in: Circle())
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut(.cancelAction)
+                .accessibilityLabel("关闭")
+                .accessibilityIdentifier("studioTuningAdvancedClose")
+            }
+        }
+        .padding(.horizontal, Theme.Spacing.phonePage)
+        .padding(.top, Theme.Spacing.control)
+        .padding(.bottom, Theme.Spacing.control)
+        .contentShape(Rectangle())
+        .gesture(dismissDrag)
+    }
+
+    private var dismissDrag: some Gesture {
+        DragGesture(minimumDistance: 8)
+            .onChanged { value in
+                let height = value.translation.height
+                // 向下跟手；向上只给一点橡皮筋阻尼，不把卡片顶出原位。
+                dragOffset = height >= 0 ? height : max(height * 0.25, -24)
+            }
+            .onEnded { value in
+                if value.translation.height > 110
+                    || value.predictedEndTranslation.height > 220 {
+                    dismiss()
+                } else {
+                    withAnimation(cardAnimation) { dragOffset = 0 }
+                }
+            }
+    }
+
+    private func dismiss() {
+        // 不在这里清 dragOffset：关闭的下滑过渡从当前拖动位置继续，
+        // 不跳变；位移在卡片消失后由 onDisappear 清掉。
+        isPresented = false
+    }
+}
+
+// MARK: - 高级调节大卡内容（内部滚动，全部功能不压缩）
+
+struct StudioTuningAdvancedCard: View {
+    @ObservedObject private var controller = StudioTuningController.shared
+
+    var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: Theme.Spacing.group) {
-                capsuleSection {
+            VStack(alignment: .leading, spacing: Theme.Spacing.group + Theme.Spacing.small) {
+                cardSection {
                     HStack(alignment: .firstTextBaseline) {
-                        capsuleHeader("均衡器")
+                        cardHeader("均衡器")
                         Spacer()
                         Text("dB")
                             .font(Theme.Typography.caption)
@@ -92,10 +265,13 @@ struct StudioTuningSettingsSection: View {
                         controller.editCustom { $0.eqGains = [Float](repeating: 0, count: 10); $0.preampDB = 0 }
                     }
                     .foregroundStyle(Theme.accent)
+                    .frame(minHeight: 36, alignment: .leading)
                 }
 
-                capsuleSection {
-                    capsuleHeader("空间与混响")
+                Divider()
+
+                cardSection {
+                    cardHeader("空间与混响")
                     pickerRow("混响", selection: reverbBinding) {
                         ForEach(AudioReverbKind.allCases) { Text($0.rawValue).tag($0) }
                     }
@@ -117,8 +293,10 @@ struct StudioTuningSettingsSection: View {
                     }
                 }
 
-                capsuleSection {
-                    capsuleHeader("音色")
+                Divider()
+
+                cardSection {
+                    cardHeader("音色")
                     slider("低频增强", value: floatBinding(\.bassPunch), in: 0...1, step: 0.01) {
                         $0.formatted(.percent.precision(.fractionLength(0)))
                     }
@@ -135,27 +313,22 @@ struct StudioTuningSettingsSection: View {
                         ForEach(DynamicsMode.allCases) { Text($0.rawValue).tag($0) }
                     }
                     Button("恢复默认设置", role: .destructive) { controller.resetCustom() }
+                        .frame(minHeight: 36, alignment: .leading)
                 }
             }
-            .padding(Theme.Spacing.component)
+            .padding(.horizontal, Theme.Spacing.phonePage)
+            .padding(.top, Theme.Spacing.component)
+            .padding(.bottom, Theme.Spacing.group)
         }
-        .frame(width: 344, height: 480)
-        .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
-        .compatGlass(in: RoundedRectangle(cornerRadius: 28, style: .continuous))
-        .shadow(color: .black.opacity(0.18), radius: 24, y: 8)
-        // 胶囊是独立呈现层，显式带上原版红色，保证 Picker 上下箭头、
-        // 滑杆填充与通用页原行一致。
-        .tint(Theme.accent)
-        .accessibilityIdentifier("studioTuningAdvancedCapsule")
     }
 
-    private func capsuleSection<Content: View>(@ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: Theme.Spacing.control) {
+    private func cardSection<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.component) {
             content()
         }
     }
 
-    private func capsuleHeader(_ title: LocalizedStringKey) -> some View {
+    private func cardHeader(_ title: LocalizedStringKey) -> some View {
         Text(title)
             .font(Theme.Typography.caption.weight(.semibold))
             .foregroundStyle(.secondary)
@@ -176,6 +349,7 @@ struct StudioTuningSettingsSection: View {
                 .pickerStyle(.menu)
                 .accessibilityLabel(Text(title))
         }
+        .frame(minHeight: 36)
     }
 
     // MARK: - Bindings（改动即切自定义，以当前预设为底）
@@ -227,48 +401,36 @@ struct StudioTuningSettingsSection: View {
     }
 }
 
-/// 紧凑宽度下也保持 popover 胶囊（贴近行下方），而不是升成底部 sheet；
-/// 背景透明，让胶囊自身的液态玻璃显形。旧系统走系统默认呈现。
-private struct AdvancedCapsulePresentation: ViewModifier {
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        if #available(iOS 16.4, macOS 13.3, *) {
-            content
-                .presentationCompactAdaptation(.popover)
-                .presentationBackground(.clear)
-        } else {
-            content
-        }
-    }
-}
-
 /// One vertical EQ fader (−12…+12 dB, step 0.5): dB value above, band label
 /// below. Like `StudioSliderRow` it only drafts while dragging and commits
 /// on release, so a drag does not re-encode/persist the custom preset per
 /// tick. The drag is high-priority so starting on a fader adjusts it
-/// instead of scrolling the capsule; scrolling still works from anywhere
-/// else in the capsule.
+/// instead of scrolling the card; scrolling still works from anywhere
+/// else in the card.
 private struct StudioEQFader: View {
     let label: String
     let value: Binding<Double>
     @State private var draft: Double?
 
-    private static let trackHeight: CGFloat = 150
+    private static let trackHeight: CGFloat = 168
     private static let thumbDiameter: CGFloat = 22
 
     var body: some View {
         let shown = draft ?? value.wrappedValue
-        VStack(spacing: Theme.Spacing.tight) {
+        VStack(spacing: Theme.Spacing.small) {
+            // dB 在拉杆上方完整显示：窄屏时先缩字号，不裁切、不换行。
             Text(String(format: "%+.1f", shown))
                 .font(.system(size: 10))
                 .monospacedDigit()
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
+                .minimumScaleFactor(0.8)
             track(shown: shown)
             Text(label)
                 .font(Theme.Typography.badge)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
+                .minimumScaleFactor(0.8)
         }
         .frame(maxWidth: .infinity)
         .accessibilityElement(children: .ignore)
@@ -285,7 +447,7 @@ private struct StudioEQFader: View {
             }
         }
         .onDisappear {
-            // Dismissing the capsule mid-drag must not lose the adjustment.
+            // Dismissing the card mid-drag must not lose the adjustment.
             if let draft { value.wrappedValue = draft }
             draft = nil
         }
@@ -349,7 +511,7 @@ private struct StudioSliderRow: View {
 
     var body: some View {
         let shown = draft ?? value.wrappedValue
-        VStack(alignment: .leading, spacing: Theme.Spacing.tight) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.small) {
             HStack {
                 Text(title)
                 Spacer()
@@ -369,7 +531,7 @@ private struct StudioSliderRow: View {
             .accessibilityValue(format(shown))
         }
         .onDisappear {
-            // Dismissing the capsule mid-drag must not lose the adjustment.
+            // Dismissing the card mid-drag must not lose the adjustment.
             if let draft { value.wrappedValue = draft }
             draft = nil
         }
