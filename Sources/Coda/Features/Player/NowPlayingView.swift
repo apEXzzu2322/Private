@@ -69,6 +69,9 @@ struct NowPlayingView: View {
     /// Swipe offset for the expanded portrait cover, observed only by the
     /// cover overlay so finger movement never re-evaluates the whole page.
     @StateObject private var artworkSwipeOffset = ArtworkSwipeOffsetModel()
+    /// Frosted-glass transition for the previous/next buttons,
+    /// isolated from the swipe above: it only reads its snapshots.
+    @StateObject private var buttonSkipTransition = ButtonSkipTransitionModel()
     @State private var portraitLyricsEntrancePresented = true
     @State private var portraitLyricsEntranceStartedAt: ContinuousClock.Instant?
     @State private var portraitLyricsExitStartedAt: ContinuousClock.Instant?
@@ -178,6 +181,17 @@ struct NowPlayingView: View {
             let isArrival = frozen != nil && incoming == nil
                 && key != nil && key != frozen?.current?.identityKey
             stillCoverShownTrackKey = incoming?.identityKey == key || isArrival ? key : nil
+            // Button transition: the landed song (expected, or a
+            // failure/auto-advance landing) reveals the frost.
+            if let key, let track = player.currentTrack {
+                buttonSkipTransition.noteTrackArrived(
+                    snapshot: arrivalSnapshot(track: track, key: key,
+                                              direction: buttonSkipTransition.direction.swipeDirection),
+                    picUrl: track.album.picUrl,
+                    motionReady: motionCover.isReady(for: track),
+                    suppressesStill: motionCoverEnabled
+                        && motionCover.suppressesStillCover(for: track))
+            }
             // Keep the swipe model's current snapshot in step here
             // too: `loadArtwork` is keyed by artwork URL, so a
             // same-album skip never re-ran it and the next commit
@@ -203,12 +217,33 @@ struct NowPlayingView: View {
         }
         .onChange(of: player.showNowPlaying) { shown in
             if !shown {
+                buttonSkipTransition.cancel()
                 stillCoverShownTrackKey = nil
                 // Same-album reopen must recompute still-cover
                 // suppression and re-arm its release timer.
                 motionCover.playerClosed()
             }
         }
+        #if os(iOS)
+        // A swipe taking over cancels the button transition at
+        // once (read-only check; the swipe state is never written
+        // by it), and enabling Reduce Motion ends it outright.
+        .onChange(of: artworkSwipeOffset.frozen != nil || artworkSwipeOffset.offset != 0) { swiping in
+            if swiping { buttonSkipTransition.cancel() }
+        }
+        .onChange(of: reducePlayerMotion) { reduced in
+            if reduced { buttonSkipTransition.cancel() }
+        }
+        .onChange(of: motionCover.isReady(for: player.currentTrack)) { ready in
+            if ready { buttonSkipTransition.noteMotionReady() }
+        }
+        .onChange(of: portraitShowsArtwork) { shows in
+            if !shows, buttonSkipTransition.isMotionPulse {
+                buttonSkipTransition.cancel()
+            }
+        }
+        .onDisappear { buttonSkipTransition.cancel() }
+        #endif
         #endif
         .onAppear {
             if iPadPanel == .comments, let track = player.currentTrack, iPadComments?.trackID != track.id {
@@ -232,6 +267,16 @@ struct NowPlayingView: View {
     private var swipeModelForRow: ArtworkSwipeOffsetModel? {
         #if os(iOS)
         artworkSwipeOffset
+        #else
+        nil
+        #endif
+    }
+
+    /// The button-transition model for metadata rows; iOS only,
+    /// macOS rows keep the plain metadata.
+    private var buttonSkipModelForRow: ButtonSkipTransitionModel? {
+        #if os(iOS)
+        buttonSkipTransition
         #else
         nil
         #endif
@@ -311,6 +356,8 @@ struct NowPlayingView: View {
                     model: artworkSwipeOffset,
                     currentColors: artworkSwipeOffset.current?.identityKey == player.currentTrack?.identityKey
                         ? artworkSwipeOffset.current?.colors : nil)
+                // Button-skip tint, parallel to the swipe tint.
+                ButtonSkipTintLayer(model: buttonSkipTransition)
                 if let cover = motionCover.cover, usesPortraitLayout(size: size) {
                     // Mounted but paused behind the lyrics, so returning to the
                     // artwork shows a frame at once. A cover swipe fades it
@@ -323,8 +370,16 @@ struct NowPlayingView: View {
                     .id(cover.url)
                     .transition(.opacity)
                 }
+                // Motion-cover button skip: material frost pulse
+                // over the video, below the controls.
+                ButtonSkipMotionPulseLayer(model: buttonSkipTransition)
             }
             .animation(.easeInOut(duration: 0.45), value: motionCover.cover)
+            .onChange(of: usesPortraitLayout(size: size)) { portrait in
+                if !portrait, buttonSkipTransition.isMotionPulse {
+                    buttonSkipTransition.cancel()
+                }
+            }
             #endif
     }
 
@@ -365,6 +420,8 @@ struct NowPlayingView: View {
             let extracted = await ArtworkPalette.extractAsync(from: image, cacheKey: urlString)
             guard !Task.isCancelled, currentArtworkURL == url else { return }
             loadedArtwork.finish(image, for: url)
+            buttonSkipTransition.noteLiveArtwork(
+                identityKey: player.currentTrack?.identityKey, image: image)
             withAnimation(.easeInOut(duration: 0.45)) { loadedArtworkColors = extracted }
             syncSwipeCurrentSnapshot(image: image, colors: extracted)
         }
@@ -522,6 +579,67 @@ struct NowPlayingView: View {
         }
         return snapshot
     }
+
+    // MARK: - Button skip transition
+
+    /// Previous/next transport buttons on the iOS player page:
+    /// skip at once (never debounced), wrapped in the frosted-glass
+    /// transition. Strictly isolated from the swipe — it only
+    /// reads the swipe model's snapshots and checks its state;
+    /// while a swipe is in flight, with Reduce Motion, or when
+    /// there is nowhere to skip to, the plain skip runs exactly as
+    /// before (including the queue-end toast). `motionContext` is
+    /// the portrait artwork page, the only place a motion cover
+    /// can own the screen; there the transition is the material
+    /// pulse instead of the card frost.
+    private func buttonSkip(next: Bool, motionContext: Bool) {
+        let canSkip = next ? canSwipeToNext : canSwipeToPrevious
+        guard canSkip, let current = player.currentTrack, !reducePlayerMotion,
+              artworkSwipeOffset.frozen == nil, artworkSwipeOffset.offset == 0,
+              artworkSwipeOffset.presentationOffset == 0 else {
+            if next { player.next() } else { player.previous() }
+            return
+        }
+        let expectedTrack = next ? swipeNextTrack : swipePreviousTrack
+        var outgoing = artworkSwipeOffset.current?.identityKey == current.identityKey
+            ? artworkSwipeOffset.current!
+            : ArtworkSwipeSnapshot(identityKey: current.identityKey, title: current.name,
+                                   artist: current.artistNames)
+        if outgoing.image == nil { outgoing.image = artworkImage }
+        let incoming: ArtworkSwipeSnapshot? = expectedTrack.map { track in
+            let neighbor = next ? artworkSwipeOffset.next : artworkSwipeOffset.previous
+            if let neighbor, neighbor.identityKey == track.identityKey { return neighbor }
+            return ArtworkSwipeSnapshot(identityKey: track.identityKey, title: track.name,
+                                        artist: track.artistNames)
+        }
+        let motionPulse = motionContext && portraitShowsArtwork && motionCoverEnabled
+            && (motionCover.isReady(for: current)
+                || motionCover.suppressesStillCover(for: current))
+        buttonSkipTransition.begin(direction: next ? .next : .previous,
+                                   outgoing: outgoing,
+                                   incoming: incoming,
+                                   incomingPicUrl: expectedTrack?.album.picUrl,
+                                   motionPulse: motionPulse)
+        if next { player.next() } else { player.previous() }
+        // Queue/play-next skips land synchronously; continuations
+        // (FM/Qishui/offline) arrive through the track-change
+        // observer while the frost holds.
+        if let landed = player.currentTrack,
+           landed.identityKey == expectedTrack?.identityKey
+               || (expectedTrack == nil && landed.identityKey != current.identityKey) {
+            buttonSkipTransition.noteTrackArrived(
+                snapshot: arrivalSnapshot(track: landed, key: landed.identityKey,
+                                          direction: next ? -1 : 1),
+                picUrl: landed.album.picUrl,
+                motionReady: motionCover.isReady(for: landed),
+                suppressesStill: motionCoverEnabled
+                    && motionCover.suppressesStillCover(for: landed))
+            if let artworkImage {
+                buttonSkipTransition.noteLiveArtwork(
+                    identityKey: landed.identityKey, image: artworkImage)
+            }
+        }
+    }
     #endif
 
     // MARK: - Layouts
@@ -544,6 +662,7 @@ struct NowPlayingView: View {
 
     private func playbackControls<Utility: View>(width: CGFloat, animated: Bool = false,
                                                  metrics: ControlMetrics? = nil,
+                                                 buttonSkipMotionContext: Bool = false,
                                                  @ViewBuilder utility: () -> Utility) -> some View {
         let metrics = metrics ?? ControlMetrics(width: width)
         return VStack(spacing: 0) {
@@ -554,7 +673,14 @@ struct NowPlayingView: View {
             }
             Color.clear.frame(height: metrics.progressGap)
             controlLayer(animated: animated, offset: 165, showDelay: 0.05, hideDelay: 0.05) {
+                #if os(iOS)
+                PlayerTransportControls(
+                    width: width, height: metrics.transportHeight,
+                    onPrevious: { buttonSkip(next: false, motionContext: buttonSkipMotionContext) },
+                    onNext: { buttonSkip(next: true, motionContext: buttonSkipMotionContext) })
+                #else
                 PlayerTransportControls(width: width, height: metrics.transportHeight)
+                #endif
             }
             Color.clear.frame(height: metrics.transportGap)
             controlLayer(animated: animated, offset: 148, showDelay: 0.075, hideDelay: 0.025) {
@@ -869,7 +995,8 @@ struct NowPlayingView: View {
                 showsMoreBesideFavorite: true,
                 metadataWidth: max(0, controlsWidth - portraitMetadataActionsWidth),
                 onAddToPlaylist: togglePlaylistPanel,
-                swipeModel: swipeModelForRow
+                swipeModel: swipeModelForRow,
+                buttonSkipModel: buttonSkipModelForRow
             )
             .frame(width: controlsWidth, alignment: .leading)
             .frame(minHeight: iPadMetadataHeight)
@@ -912,12 +1039,27 @@ struct NowPlayingView: View {
             // its center never moves. No isPlaying animation here:
             // it would animate this frame again. The scale/shadow
             // animation lives inside `PortraitSwipeableArtwork`.
-            PortraitSwipeableArtwork(model: artworkSwipeOffset, image: artworkImage,
-                                     identityKey: player.currentTrack?.identityKey,
-                                     isArtworkPage: expanded, isPlaying: player.isPlaying,
-                                     cardWidth: frame.width,
-                                     motionReady: expanded && motionReady,
-                                     suppressStill: expanded && suppressStill)
+            ZStack {
+                PortraitSwipeableArtwork(model: artworkSwipeOffset, image: artworkImage,
+                                         identityKey: player.currentTrack?.identityKey,
+                                         isArtworkPage: expanded, isPlaying: player.isPlaying,
+                                         cardWidth: frame.width,
+                                         motionReady: expanded && motionReady,
+                                         suppressStill: expanded && suppressStill)
+                if expanded {
+                    // Button-skip frost over the cover layer; the
+                    // paused 0.74 shrink multiplies inside it.
+                    ButtonSkipArtworkOverlay(
+                        model: buttonSkipTransition, cardSize: frame.width,
+                        cornerRadius: 12,
+                        shadowOpacity: player.isPlaying ? 0.34 : 0.18,
+                        shadowRadius: 26, shadowY: 15,
+                        baseScale: player.isPlaying ? 1 : 0.74)
+                        .animation(reducePlayerMotion ? nil
+                                   : PortraitPageMotion.smooth(duration: 0.48),
+                                   value: player.isPlaying)
+                }
+            }
                 .frame(width: displayedFrame.width, height: displayedFrame.height)
                 .position(x: displayedFrame.midX, y: displayedFrame.midY)
                 .animation(PortraitPageMotion.artwork(reduced: reducePlayerMotion), value: expanded)
@@ -988,7 +1130,8 @@ struct NowPlayingView: View {
     private func portraitPlaybackControls(width: CGFloat, allowsArtwork: Bool,
                                           metrics: ControlMetrics? = nil) -> some View {
         let controlsWidth = portraitControlsWidth(availableWidth: width)
-        return playbackControls(width: controlsWidth, animated: true, metrics: metrics) {
+        return playbackControls(width: controlsWidth, animated: true, metrics: metrics,
+                                buttonSkipMotionContext: allowsArtwork) {
             portraitUtilityBar(allowsArtwork: allowsArtwork)
         }
         .background {
@@ -1245,7 +1388,8 @@ struct NowPlayingView: View {
                                        metadataWidth: max(0, coverSize - portraitMetadataActionsWidth),
                                        metadataLineSpacing: 1,
                                        onAddToPlaylist: togglePlaylistPanel,
-                                       swipeModel: swipeModelForRow)
+                                       swipeModel: swipeModelForRow,
+                                       buttonSkipModel: buttonSkipModelForRow)
                     .frame(width: coverSize, height: iPadMetadataHeight)
                     .offset(y: -rowBottomInset)
             }
@@ -1461,14 +1605,23 @@ struct NowPlayingView: View {
                                        metadataScale: plan.scale * iPadMetadataHeight
                                            / NowPlayingSplitColumnPlan.baseMetadataHeight,
                                        onAddToPlaylist: onAddToPlaylist,
-                                       swipeModel: swipeModelForRow)
+                                       swipeModel: swipeModelForRow,
+                                       buttonSkipModel: buttonSkipModelForRow)
                     .frame(height: plan.metadataHeight)
                     .padding(.bottom, plan.metadataGap)
                 NowPlayingScrubber(showsRemainingTime: true, rowHeight: plan.progressHeight,
                                    trackHeight: trackHeight)
                     .padding(.bottom, plan.progressGap)
+                #if os(iOS)
+                PlayerTransportControls(
+                    width: controlsWidth, height: plan.transportHeight,
+                    maxGlyphScale: plan.scale,
+                    onPrevious: { buttonSkip(next: false, motionContext: false) },
+                    onNext: { buttonSkip(next: true, motionContext: false) })
+                #else
                 PlayerTransportControls(width: controlsWidth, height: plan.transportHeight,
                                         maxGlyphScale: plan.scale)
+                #endif
                 if plan.showsVolume {
                     volumeControl(rowHeight: plan.volumeHeight, trackHeight: trackHeight)
                         .padding(.top, plan.transportGap)
@@ -1608,6 +1761,17 @@ struct NowPlayingView: View {
             ) { displayed in
                 artworkSurface(size: size, cornerRadius: cornerRadius, image: displayed)
             }
+        }
+        .overlay {
+            // Button-skip frost over the cover layer; never
+            // hit-tests, so the swipe surface below is untouched.
+            // The paused 0.95 shrink multiplies inside it.
+            ButtonSkipArtworkOverlay(
+                model: buttonSkipTransition, cardSize: size,
+                cornerRadius: cornerRadius ?? min(18, max(6, size * 18 / 340)),
+                shadowOpacity: 0.45, shadowRadius: 36, shadowY: 18,
+                baseScale: player.isPlaying ? 1 : 0.95)
+                .animation(AppAnimation.bouncy, value: player.isPlaying)
         }
         .accessibilityLabel("收起正在播放")
         .accessibilityHint("左右滑动切换上一首或下一首")
@@ -1822,6 +1986,9 @@ private struct NowPlayingTrackInfoRow: View {
     /// When set (iOS artwork pages), title/artist crossfade to the
     /// heading song with swipe progress, in step with the cards.
     var swipeModel: ArtworkSwipeOffsetModel? = nil
+    /// When set (iOS artwork pages), title/artist frost through a
+    /// button skip in an independent layer over the swipe fade.
+    var buttonSkipModel: ButtonSkipTransitionModel? = nil
 
     private var titleFont: Font {
         if usesQueueRowSizing { return Theme.Typography.body.weight(.medium) }
@@ -1925,7 +2092,7 @@ private struct NowPlayingTrackInfoRow: View {
             }
         }
         .multilineTextAlignment(textAlignment)
-        return Group {
+        let content = Group {
             if let swipeModel {
                 SwipeMetadataFadeLayer(model: swipeModel, titleFont: titleFont,
                                        subtitleFont: subtitleFont, alignment: alignment,
@@ -1936,6 +2103,20 @@ private struct NowPlayingTrackInfoRow: View {
                 }
             } else {
                 base
+            }
+        }
+        return Group {
+            if let buttonSkipModel {
+                ButtonSkipMetadataLayer(
+                    model: buttonSkipModel, titleFont: titleFont,
+                    subtitleFont: subtitleFont, alignment: alignment,
+                    width: metadataWidth,
+                    lineSpacing: metadataLineSpacing
+                        ?? (usesPortraitHeaderSizing ? 1 : Theme.Spacing.tight)) {
+                    content
+                }
+            } else {
+                content
             }
         }
         .accessibilityElement(children: .contain)
