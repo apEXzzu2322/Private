@@ -63,7 +63,7 @@ struct AggregateRadioCard: View {
         // row's scrolling all keep their gestures; this only
         // observes drag movement for tap suppression.
         .simultaneousGesture(
-            DragGesture(minimumDistance: 10)
+            DragGesture(minimumDistance: 8)
                 .updating($isDragActive) { _, active, _ in active = true }
                 .onChanged { _ in tapDragGuard.noteDrag() }
                 .onEnded { _ in tapDragGuard.noteDrag() }

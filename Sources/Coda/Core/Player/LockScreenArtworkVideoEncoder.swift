@@ -7,7 +7,6 @@ import AVFoundation
 import CoreGraphics
 import CoreImage
 import CoreMedia
-import CoreText
 import CoreVideo
 import CryptoKit
 import Foundation
@@ -23,19 +22,16 @@ import Vision
 /// One track-change transition to encode: the previous song's 3:4
 /// preview (the video's first frame, so the published preview image
 /// matches it) sliding out left with blur while the next song's
-/// preview slides in from the right sharpening, titles fading out
-/// then in without overlap, background colour crossfading between
-/// the covers' average colours. The last frame is the new cover
-/// full-frame; it is held (sparse identical frames) until the
-/// manager swaps in the plain static artwork, so the loop point is
-/// ~13s out and normally never reached.
+/// preview slides in from the right sharpening, background colour
+/// crossfading between the covers' average colours. No title or
+/// artist is drawn into the video — the cover carries no text; the
+/// song name lives only on the system's own playback card. The last
+/// frame is the new cover full-frame; it is held (sparse identical
+/// frames) until the manager swaps in the plain static artwork, so
+/// the loop point is ~12s out and normally never reached.
 struct LockScreenArtworkTransitionSpec {
     let fromPreviewData: Data
     let toPreviewData: Data
-    let fromTitle: String
-    let fromArtist: String
-    let toTitle: String
-    let toArtist: String
 }
 
 /// Everything here runs on iOS 26 only (the feature's availability gate),
@@ -126,33 +122,51 @@ actor LockScreenArtworkVideoEncoder {
         }
     }
 
-    /// Track-change transition video. 1080×1440 at 30fps for 0.9s
-    /// (28 frames) is plenty under motion+blur and encodes fast on
-    /// the hardware encoder; the settle swap to the 1440×1920
-    /// static artwork restores full sharpness. Blur is faked by
-    /// crossfading to a pre-blurred copy of each cover (computed
-    /// once), so per-frame work is transforms + alpha composites.
+    /// Track-change transition video. 1080×1440 at 60fps for 0.9s
+    /// (55 frames): the Lock Screen is a 120Hz surface on current
+    /// phones, and 30fps full-frame sliding read as judder, so the
+    /// frame rate — not the resolution, which motion+blur hides and
+    /// the settle swap restores — is where the budget goes. Both
+    /// covers and their blurred copies are materialised to bitmaps
+    /// once (the blurred ones at half resolution; they are blurred
+    /// anyway), so per-frame work is only transforms and alpha
+    /// composites of bitmap-backed images instead of re-running the
+    /// decode, the downscale and a radius-24 Gaussian blur for
+    /// every frame. That is what keeps a pre-warmed encode cheap
+    /// and an on-demand one fast enough to publish promptly.
     func encodeTransition(
         _ spec: LockScreenArtworkTransitionSpec, to url: URL
     ) async throws {
         try Task.checkCancellation()
         let frameSize = CGSize(width: 1_080, height: 1_440)
         let frameRect = CGRect(origin: .zero, size: frameSize)
+        let halfSize = CGSize(
+            width: frameSize.width / 2, height: frameSize.height / 2)
+        let halfRect = CGRect(origin: .zero, size: halfSize)
         guard let fromRaw = CIImage(data: spec.fromPreviewData),
               let toRaw = CIImage(data: spec.toPreviewData) else {
             throw URLError(.cannotDecodeContentData)
         }
-        let from = scaledToFrame(fromRaw, frameSize: frameSize)
-        let to = scaledToFrame(toRaw, frameSize: frameSize)
-        let fromBlurred = blurred(from, rect: frameRect)
-        let toBlurred = blurred(to, rect: frameRect)
+        let from = materialized(
+            scaledToFrame(fromRaw, frameSize: frameSize), rect: frameRect)
+        let to = materialized(
+            scaledToFrame(toRaw, frameSize: frameSize), rect: frameRect)
+        // Half-resolution blurred copies, scaled back up once in
+        // the graph (a transform node, no per-frame resampling of
+        // anything but the composite itself). Radius halves with
+        // the resolution for the same visual blur.
+        let fromBlurred = materialized(
+            blurred(scaledToFrame(fromRaw, frameSize: halfSize),
+                    rect: halfRect, radius: 12),
+            rect: halfRect
+        ).transformed(by: CGAffineTransform(scaleX: 2, y: 2))
+        let toBlurred = materialized(
+            blurred(scaledToFrame(toRaw, frameSize: halfSize),
+                    rect: halfRect, radius: 12),
+            rect: halfRect
+        ).transformed(by: CGAffineTransform(scaleX: 2, y: 2))
         let fromBackground = averageColor(of: from, rect: frameRect)
         let toBackground = averageColor(of: to, rect: frameRect)
-        let fromText = textImage(title: spec.fromTitle, artist: spec.fromArtist,
-                                 frameSize: frameSize)
-        let toText = textImage(title: spec.toTitle, artist: spec.toArtist,
-                               frameSize: frameSize)
-        let scrim = bottomScrim(rect: frameRect)
 
         let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
         defer {
@@ -165,9 +179,25 @@ actor LockScreenArtworkVideoEncoder {
                 AVVideoWidthKey: Int(frameSize.width),
                 AVVideoHeightKey: Int(frameSize.height),
                 AVVideoCompressionPropertiesKey: [
-                    AVVideoAverageBitRateKey: 6_000_000,
-                    AVVideoExpectedSourceFrameRateKey: 30,
-                    AVVideoMaxKeyFrameIntervalKey: 30,
+                    // Full-frame sliding + blur crossfade is the
+                    // hardest content there is to encode; at the
+                    // old 6 Mbps the encoder starved and the
+                    // motion broke up. 16 Mbps for 0.9s is ~1.8 MB
+                    // and decodes trivially in hardware.
+                    AVVideoAverageBitRateKey: 16_000_000,
+                    AVVideoExpectedSourceFrameRateKey: 60,
+                    // No mid-animation keyframe (a bitrate spike
+                    // and quality dip exactly while moving) and no
+                    // B-frames (decode reorder is latency and
+                    // pacing risk for zero benefit at this
+                    // bitrate): one keyframe up front, then plain
+                    // P-frames the decoder presents in order.
+                    AVVideoMaxKeyFrameIntervalKey: 600,
+                    AVVideoAllowFrameReorderingKey: false,
+                    AVVideoProfileLevelKey:
+                        AVVideoProfileLevelH264HighAutoLevel,
+                    AVVideoH264EntropyModeKey:
+                        AVVideoH264EntropyModeCABAC,
                 ],
                 AVVideoColorPropertiesKey: [
                     AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709_2,
@@ -184,9 +214,14 @@ actor LockScreenArtworkVideoEncoder {
         try writer.start()
         writer.startSession(atSourceTime: .zero)
 
-        let frameCount = 28
+        // Reused IOSurface buffers instead of a fresh allocation
+        // per frame; the pool hands a buffer back only once the
+        // writer has released it, so frames in flight never alias.
+        let pool = makePixelBufferPool(size: frameSize)
+        let frameRate: Int64 = 60
+        let frameCount = 55
         let gap: CGFloat = 48
-        var finalFrame: CIImage?
+        var finalBuffer: CVReadOnlyPixelBuffer?
         for frame in 0..<frameCount {
             try Task.checkCancellation()
             let progress = CGFloat(frame) / CGFloat(frameCount - 1)
@@ -194,13 +229,13 @@ actor LockScreenArtworkVideoEncoder {
                 progress: progress, frameRect: frameRect, gap: gap,
                 from: from, fromBlurred: fromBlurred,
                 to: to, toBlurred: toBlurred,
-                fromBackground: fromBackground, toBackground: toBackground,
-                fromText: fromText, toText: toText, scrim: scrim)
-            if frame == frameCount - 1 { finalFrame = image }
-            let buffer = try pixelBuffer(for: image, size: frameSize)
+                fromBackground: fromBackground, toBackground: toBackground)
+            let buffer = try pixelBuffer(
+                for: image, size: frameSize, pool: pool)
+            if frame == frameCount - 1 { finalBuffer = buffer }
             try await receiver.append(
                 buffer,
-                with: CMTime(value: Int64(frame), timescale: 30)
+                with: CMTime(value: Int64(frame), timescale: frameRate)
             )
         }
         // Hold the final frame with sparse identical samples out to
@@ -208,14 +243,18 @@ actor LockScreenArtworkVideoEncoder {
         // would replay the transition. The manager normally swaps
         // in the static artwork ~2.6s after publishing, long
         // before this loop point; the hold only matters if that
-        // swap is delayed (e.g. the app was suspended).
-        if let finalFrame {
+        // swap is delayed (e.g. the app was suspended). The same
+        // read-only buffer is appended repeatedly — its contents
+        // never change, so there is nothing to re-render.
+        if let finalBuffer {
             for hold in 0..<11 {
                 try Task.checkCancellation()
-                let buffer = try pixelBuffer(for: finalFrame, size: frameSize)
                 try await receiver.append(
-                    buffer,
-                    with: CMTime(value: Int64(57 + hold * 30), timescale: 30)
+                    finalBuffer,
+                    with: CMTime(
+                        value: Int64(frameCount - 1) + frameRate
+                            + Int64(hold) * frameRate,
+                        timescale: frameRate)
                 )
             }
         }
@@ -231,8 +270,7 @@ actor LockScreenArtworkVideoEncoder {
         progress: CGFloat, frameRect: CGRect, gap: CGFloat,
         from: CIImage, fromBlurred: CIImage,
         to: CIImage, toBlurred: CIImage,
-        fromBackground: CIColor, toBackground: CIColor,
-        fromText: CIImage?, toText: CIImage?, scrim: CIImage
+        fromBackground: CIColor, toBackground: CIColor
     ) -> CIImage {
         // Both covers share one displacement, so the gap between
         // them is constant and they can never overlap. easeOutBack
@@ -249,36 +287,53 @@ actor LockScreenArtworkVideoEncoder {
             fromBackground, toBackground, backgroundMix))
             .cropped(to: frameRect)
 
-        let fromOpacity = 1 - 0.85 * Self.smoothstep(0.55, 1, progress)
-        let fromBlur = Self.smoothstep(0.05, 0.8, progress)
-        image = withAlpha(translated(from, x: fromX), fromOpacity)
-            .composited(over: image)
-        image = withAlpha(translated(fromBlurred, x: fromX),
-                          fromOpacity * fromBlur)
-            .composited(over: image)
-
-        let toOpacity = 0.35 + 0.65 * Self.smoothstep(0, 0.7, progress)
-        let toClarity = Self.smoothstep(0.25, 1, progress)
-        image = withAlpha(translated(toBlurred, x: toX), toOpacity)
-            .composited(over: image)
-        image = withAlpha(translated(to, x: toX), toOpacity * toClarity)
-            .composited(over: image)
-
-        // Titles never overlap: the old one is gone before the new
-        // one starts. The scrim follows whichever is visible.
-        let fromTitleAlpha = 1 - Self.smoothstep(0.05, 0.38, progress)
-        let toTitleAlpha = Self.smoothstep(0.58, 0.92, progress)
-        let scrimAlpha = max(fromTitleAlpha, toTitleAlpha)
-        if scrimAlpha > 0.01 {
-            image = withAlpha(scrim, scrimAlpha).composited(over: image)
+        // Layers that are off-screen, fully transparent, or fully
+        // covered by an opaque layer above them are skipped, so
+        // the ends of the animation composite one cover, not four.
+        // The skipped layers contribute nothing visible: an opaque
+        // blurred copy over the sharp one hides it exactly, and
+        // likewise a fully clear sharp copy over its blur.
+        if fromX > -frameRect.width {
+            let fromOpacity = 1 - 0.85 * Self.smoothstep(0.55, 1, progress)
+            let fromBlur = Self.smoothstep(0.05, 0.8, progress)
+            if fromBlur < 0.999 {
+                image = withAlpha(translated(from, x: fromX), fromOpacity)
+                    .composited(over: image)
+            }
+            if fromBlur > 0.001 {
+                image = withAlpha(translated(fromBlurred, x: fromX),
+                                  fromOpacity * fromBlur)
+                    .composited(over: image)
+            }
         }
-        if let fromText, fromTitleAlpha > 0.01 {
-            image = withAlpha(fromText, fromTitleAlpha).composited(over: image)
-        }
-        if let toText, toTitleAlpha > 0.01 {
-            image = withAlpha(toText, toTitleAlpha).composited(over: image)
+
+        if toX < frameRect.width {
+            let toOpacity = 0.35 + 0.65 * Self.smoothstep(0, 0.7, progress)
+            let toClarity = Self.smoothstep(0.25, 1, progress)
+            if !(toOpacity > 0.999 && toClarity > 0.999) {
+                image = withAlpha(translated(toBlurred, x: toX), toOpacity)
+                    .composited(over: image)
+            }
+            if toClarity > 0.001 {
+                image = withAlpha(translated(to, x: toX),
+                                  toOpacity * toClarity)
+                    .composited(over: image)
+            }
         }
         return image.cropped(to: frameRect)
+    }
+
+    /// Renders a cover graph to a bitmap once, so the per-frame
+    /// composites read pixels instead of re-running the decode,
+    /// downscale and blur behind them. sRGB, matching the preview
+    /// PNG the first frame has to agree with. Falls back to the
+    /// graph itself if the render fails — slower, never wrong.
+    private func materialized(_ image: CIImage, rect: CGRect) -> CIImage {
+        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+              let cgImage = context.createCGImage(
+                image, from: rect, format: .RGBA8, colorSpace: colorSpace)
+        else { return image }
+        return CIImage(cgImage: cgImage)
     }
 
     private func scaledToFrame(_ image: CIImage, frameSize: CGSize) -> CIImage {
@@ -293,10 +348,12 @@ actor LockScreenArtworkVideoEncoder {
             .cropped(to: CGRect(origin: .zero, size: frameSize))
     }
 
-    private func blurred(_ image: CIImage, rect: CGRect) -> CIImage {
+    private func blurred(
+        _ image: CIImage, rect: CGRect, radius: CGFloat
+    ) -> CIImage {
         image.clampedToExtent()
             .applyingFilter("CIGaussianBlur",
-                            parameters: [kCIInputRadiusKey: 24])
+                            parameters: [kCIInputRadiusKey: radius])
             .cropped(to: rect)
     }
 
@@ -332,94 +389,6 @@ actor LockScreenArtworkVideoEncoder {
             green: CGFloat(bytes[1]) / 255 * 0.85,
             blue: CGFloat(bytes[2]) / 255 * 0.85,
             alpha: 1)
-    }
-
-    private func bottomScrim(rect: CGRect) -> CIImage {
-        CIImage(color: .clear)
-            .applyingFilter("CILinearGradient", parameters: [
-                "inputPoint0": CIVector(x: 0, y: 0),
-                "inputPoint1": CIVector(x: 0, y: rect.height * 0.42),
-                "inputColor0": CIColor(red: 0, green: 0, blue: 0, alpha: 0.5),
-                "inputColor1": CIColor(red: 0, green: 0, blue: 0, alpha: 0),
-            ])
-            .cropped(to: rect)
-    }
-
-    /// Title + artist rendered once into a transparent strip,
-    /// positioned above the system's control area. CoreText only,
-    /// so this stays off the main actor.
-    private func textImage(
-        title: String, artist: String, frameSize: CGSize
-    ) -> CIImage? {
-        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedArtist = artist.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedTitle.isEmpty || !trimmedArtist.isEmpty else { return nil }
-        let width = Int(frameSize.width)
-        let height = 360
-        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
-              let cgContext = CGContext(
-                data: nil, width: width, height: height,
-                bitsPerComponent: 8, bytesPerRow: 0,
-                space: colorSpace,
-                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
-        else { return nil }
-        cgContext.setShadow(
-            offset: CGSize(width: 0, height: -2), blur: 12,
-            color: CGColor(red: 0, green: 0, blue: 0, alpha: 0.55))
-        if !trimmedTitle.isEmpty {
-            drawCenteredLine(
-                trimmedTitle, in: cgContext, width: frameSize.width,
-                baselineY: 205, fontSize: 56, bold: true, alpha: 1)
-        }
-        if !trimmedArtist.isEmpty {
-            drawCenteredLine(
-                trimmedArtist, in: cgContext, width: frameSize.width,
-                baselineY: 125, fontSize: 42, bold: false, alpha: 0.85)
-        }
-        guard let cgImage = cgContext.makeImage() else { return nil }
-        return CIImage(cgImage: cgImage).transformed(by: CGAffineTransform(
-            translationX: 0, y: frameSize.height * 0.14))
-    }
-
-    private func drawCenteredLine(
-        _ text: String, in cgContext: CGContext, width: CGFloat,
-        baselineY: CGFloat, fontSize: CGFloat, bold: Bool, alpha: CGFloat
-    ) {
-        guard var font = CTFontCreateUIFontForLanguage(.system, fontSize, nil)
-        else { return }
-        if bold, let boldFont = CTFontCreateCopyWithSymbolicTraits(
-            font, fontSize, nil, .traitBold, .traitBold) {
-            font = boldFont
-        }
-        guard let attributed = CFAttributedStringCreateMutable(nil, 0)
-        else { return }
-        CFAttributedStringReplaceString(
-            attributed, CFRange(location: 0, length: 0), text as CFString)
-        let range = CFRange(location: 0, length: (text as NSString).length)
-        CFAttributedStringSetAttribute(
-            attributed, range, kCTFontAttributeName, font)
-        CFAttributedStringSetAttribute(
-            attributed, range, kCTForegroundColorAttributeName,
-            CGColor(red: 1, green: 1, blue: 1, alpha: alpha))
-        var line = CTLineCreateWithAttributedString(attributed)
-        let maxWidth = width - 120
-        if CTLineGetTypographicBounds(line, nil, nil, nil) > Double(maxWidth),
-           let ellipsisText = CFAttributedStringCreateMutable(nil, 0) {
-            CFAttributedStringReplaceString(
-                ellipsisText, CFRange(location: 0, length: 0), "…" as CFString)
-            CFAttributedStringSetAttribute(
-                ellipsisText, CFRange(location: 0, length: 1),
-                kCTFontAttributeName, font)
-            let ellipsis = CTLineCreateWithAttributedString(ellipsisText)
-            if let truncated = CTLineCreateTruncatedLine(
-                line, Double(maxWidth), .end, ellipsis) {
-                line = truncated
-            }
-        }
-        let lineWidth = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
-        cgContext.textPosition = CGPoint(
-            x: (width - lineWidth) / 2, y: baselineY)
-        CTLineDraw(line, cgContext)
     }
 
     private static func smoothstep(
@@ -535,19 +504,41 @@ actor LockScreenArtworkVideoEncoder {
         return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
     }
 
+    private func makePixelBufferPool(size: CGSize) -> CVPixelBufferPool? {
+        let attributes: [String: Any] = [
+            kCVPixelBufferWidthKey as String: Int(size.width),
+            kCVPixelBufferHeightKey as String: Int(size.height),
+            kCVPixelBufferPixelFormatTypeKey as String:
+                kCVPixelFormatType_32BGRA,
+            kCVPixelBufferIOSurfacePropertiesKey as String:
+                [String: Any](),
+        ]
+        var pool: CVPixelBufferPool?
+        let status = CVPixelBufferPoolCreate(
+            kCFAllocatorDefault, nil, attributes as CFDictionary, &pool)
+        return status == kCVReturnSuccess ? pool : nil
+    }
+
     private func pixelBuffer(
-        for image: CIImage, size: CGSize? = nil
+        for image: CIImage, size: CGSize? = nil,
+        pool: CVPixelBufferPool? = nil
     ) throws -> CVReadOnlyPixelBuffer {
         let size = size ?? self.size
         var buffer: CVPixelBuffer?
-        let status = CVPixelBufferCreate(
-            kCFAllocatorDefault,
-            Int(size.width),
-            Int(size.height),
-            kCVPixelFormatType_32BGRA,
-            [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary,
-            &buffer
-        )
+        let status: CVReturn
+        if let pool {
+            status = CVPixelBufferPoolCreatePixelBuffer(
+                kCFAllocatorDefault, pool, &buffer)
+        } else {
+            status = CVPixelBufferCreate(
+                kCFAllocatorDefault,
+                Int(size.width),
+                Int(size.height),
+                kCVPixelFormatType_32BGRA,
+                [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary,
+                &buffer
+            )
+        }
         guard status == kCVReturnSuccess, let buffer else {
             throw URLError(.cannotCreateFile)
         }

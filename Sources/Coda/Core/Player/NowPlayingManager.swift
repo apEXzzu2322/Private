@@ -73,8 +73,6 @@ final class NowPlayingManager {
         let previewData: Data
         let data: Data
         let coverIdentifier: String
-        let title: String
-        let artist: String
     }
     private var stagedStaticArtwork: StagedStaticArtwork?
     private var stagedStaticTimeoutTask: Task<Void, Never>?
@@ -88,8 +86,6 @@ final class NowPlayingManager {
         let preview: UIImage
         let previewData: Data
         let coverIdentifier: String
-        let title: String
-        let artist: String
     }
     private var publishedStaticLockScreen: PublishedStaticLockScreen?
     /// Transition encode in flight for a staged cover, identified
@@ -985,8 +981,7 @@ final class NowPlayingManager {
             id: UUID(), trackID: track.id,
             image: decodedSquare, preview: preview, previewData: previewData,
             data: data,
-            coverIdentifier: LockScreenArtworkStore.identifier(data: data),
-            title: track.name, artist: track.artistNames)
+            coverIdentifier: LockScreenArtworkStore.identifier(data: data))
         staticOutcome = .ready
         if dynamicOutcome == .pending, dynamicExpectedFast {
             // A cached motion video is about to claim the 3:4 slot
@@ -1050,11 +1045,10 @@ final class NowPlayingManager {
             commitStagedStaticArtworkNow(generation: generation)
             return
         }
+        // Covers only: no title/artist is drawn into the video.
         let spec = LockScreenArtworkTransitionSpec(
             fromPreviewData: published.previewData,
-            toPreviewData: staged.previewData,
-            fromTitle: published.title, fromArtist: published.artist,
-            toTitle: staged.title, toArtist: staged.artist)
+            toPreviewData: staged.previewData)
         let fromPreview = published.preview
         transitionEncodeStagedID = staged.id
         transitionEncodeTask = Task(priority: .userInitiated) { [weak self] in
@@ -1152,8 +1146,7 @@ final class NowPlayingManager {
         publishedStaticLockScreen = PublishedStaticLockScreen(
             trackID: staged.trackID, preview: staged.preview,
             previewData: staged.previewData,
-            coverIdentifier: staged.coverIdentifier,
-            title: staged.title, artist: staged.artist)
+            coverIdentifier: staged.coverIdentifier)
         publishInfoForcing()
         previousRequest?.cancel()
         Task {
@@ -1182,7 +1175,7 @@ final class NowPlayingManager {
     /// Swaps the transition artwork for the plain static 3:4 of
     /// the same cover. The transition's final frame is that cover
     /// full-frame, so the swap is visually seamless apart from
-    /// the drawn title fading with any system crossfade.
+    /// any system crossfade.
     @available(iOS 26.0, *)
     private func settleTransitionArtwork(
         staged: StagedStaticArtwork, generation: Int
@@ -1256,8 +1249,7 @@ final class NowPlayingManager {
         publishedStaticLockScreen = PublishedStaticLockScreen(
             trackID: staged.trackID, preview: staged.preview,
             previewData: staged.previewData,
-            coverIdentifier: staged.coverIdentifier,
-            title: staged.title, artist: staged.artist)
+            coverIdentifier: staged.coverIdentifier)
         if let pending = pendingDynamicSquareArtwork {
             info[MPNowPlayingInfoProperty1x1AnimatedArtwork] = pending
             dynamicSquareGeneration = generation
@@ -1348,7 +1340,7 @@ final class NowPlayingManager {
             // instead of holding the old cover through an encode.
             // Same guards as the commit path; a wrong guess only
             // wastes this one short encode, and the cache key
-            // (both covers + titles) can never match a different
+            // (the two covers) can never match a different
             // switch. Skipped when a motion video owns the slot
             // (no static source frame) or covers are identical.
             guard let published = self.publishedStaticLockScreen,
@@ -1359,9 +1351,7 @@ final class NowPlayingManager {
                   !UIAccessibility.isReduceMotionEnabled else { return }
             let spec = LockScreenArtworkTransitionSpec(
                 fromPreviewData: published.previewData,
-                toPreviewData: previewData,
-                fromTitle: published.title, fromArtist: published.artist,
-                toTitle: next.name, toArtist: next.artistNames)
+                toPreviewData: previewData)
             _ = try? await LockScreenArtworkStore.shared
                 .prepareTransition(spec: spec)
         }

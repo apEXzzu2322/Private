@@ -1623,24 +1623,17 @@ public struct IOSMainWindow: View {
 /// first half of the travel (its title with it), while the
 /// incoming page enters from the other side still blurred and
 /// faint and only sharpens/fades in over the second half, so the
-/// two titles are never both legible at once. Both shrink a
-/// little mid-travel, widening the visible gap, and the soft
-/// background shows (gently tinted) between them. Blur is
-/// quantized so a full-screen page is not re-filtered at a new
-/// radius every frame.
+/// two titles are never both legible at once, and the neutral
+/// background shows (gently tinted) between them. On native
+/// pages the blur is a pre-rendered snapshot crossfaded by
+/// opacity; only translation and opacity move per frame.
 private enum TabSwipeMetrics {
     static let gap: CGFloat = 28
-    static let maxBlur: CGFloat = 12
-    /// Blur-overlay alpha cap on native pages (material, not
-    /// radius). Near full strength: with the old ultra-thin
-    /// material capped at 0.55 and opacity only dipping to 0.82,
-    /// both pages stayed sharp and opaque and the swipe read as
-    /// a hard page flip instead of a blur/fade handover.
-    static let maxBlurAlpha: CGFloat = 0.92
-    /// How faint a page gets at the far end of its fade. Not 0:
-    /// a ghost of the page keeps the travel readable.
-    static let minAlpha: CGFloat = 0.12
-    static let minScale: CGFloat = 0.94
+    /// Custom pages only (native pages crossfade to a pre-rendered
+    /// blurred snapshot, see `apply`): a small radius, quantized in
+    /// coarse steps, so the live page is re-filtered at most a few
+    /// times per swipe instead of at a new radius every frame.
+    static let maxBlur: CGFloat = 7
 
     static func quantized(_ value: CGFloat, step: CGFloat) -> CGFloat {
         (value / step).rounded() * step
@@ -1653,38 +1646,63 @@ private enum TabSwipeMetrics {
         return t * t * (3 - 2 * t)
     }
 
-    /// Outgoing page: fully out (blurred/faint) by mid-travel.
+    /// Strictly sequenced fades — the fix for "mid-swipe both
+    /// sides are blurred and the background already shows the new
+    /// page": the outgoing page (title included) is fully gone
+    /// shortly after mid-travel, and the incoming page does not
+    /// start appearing until just before that, so the two are
+    /// never both legible, never both visibly blurred, and what
+    /// shows between them mid-swipe is the neutral backdrop, not
+    /// either page. No ghost alpha and no shrink: a faint scaled
+    /// page over the backdrop is exactly what read as the new
+    /// page's background arriving early.
     static func outgoingAlpha(_ progress: CGFloat) -> CGFloat {
-        1 - (1 - minAlpha) * ramp(progress, from: 0.05, to: 0.55)
+        1 - ramp(progress, from: 0.06, to: 0.56)
     }
 
-    /// Incoming page: stays faint until mid-travel, then in.
     static func incomingAlpha(_ progress: CGFloat) -> CGFloat {
-        minAlpha + (1 - minAlpha) * ramp(progress, from: 0.45, to: 0.95)
+        ramp(progress, from: 0.46, to: 0.97)
     }
 
-    /// Blur amount 0…1 for each side, sequenced like the fades.
+    /// Blur amount 0…1 for each side, sequenced like the fades:
+    /// the outgoing page is fully blurred before it finishes
+    /// fading, the incoming page only starts sharpening once it
+    /// is the only page left on screen.
     static func outgoingBlur(_ progress: CGFloat) -> CGFloat {
-        ramp(progress, from: 0, to: 0.6)
+        ramp(progress, from: 0, to: 0.42)
     }
 
     static func incomingBlur(_ progress: CGFloat) -> CGFloat {
-        1 - ramp(progress, from: 0.4, to: 1)
+        1 - ramp(progress, from: 0.58, to: 1)
     }
 
-    static func outgoingScale(_ progress: CGFloat) -> CGFloat {
-        1 - (1 - minScale) * ramp(progress, from: 0, to: 0.7)
+    // Native pages: per-layer alphas for the sharp snapshot and
+    // its pre-rendered blurred twin. Each page crossfades sharp
+    // <-> blurred while its total alpha follows the sequenced
+    // fade above; only opacity and translation move per frame.
+    static func outgoingSharpAlpha(_ progress: CGFloat) -> CGFloat {
+        1 - ramp(progress, from: 0, to: 0.38)
     }
 
-    static func incomingScale(_ progress: CGFloat) -> CGFloat {
-        minScale + (1 - minScale) * ramp(progress, from: 0.3, to: 1)
+    static func outgoingBlurredAlpha(_ progress: CGFloat) -> CGFloat {
+        ramp(progress, from: 0, to: 0.38)
+            * (1 - ramp(progress, from: 0.34, to: 0.60))
+    }
+
+    static func incomingBlurredAlpha(_ progress: CGFloat) -> CGFloat {
+        ramp(progress, from: 0.44, to: 0.66)
+            * (1 - ramp(progress, from: 0.66, to: 0.96))
+    }
+
+    static func incomingSharpAlpha(_ progress: CGFloat) -> CGFloat {
+        ramp(progress, from: 0.66, to: 0.97)
     }
 
     /// Gap-background tint: peaks mid-swipe, gone at both rests,
     /// so the background colour hands over softly instead of
     /// showing a hard seam between the two pages.
     static func backdropAlpha(_ progress: CGFloat) -> CGFloat {
-        sin(progress * .pi) * 0.10
+        sin(progress * .pi) * 0.05
     }
 }
 
@@ -1786,10 +1804,12 @@ private struct TabSwipePageEffect: ViewModifier {
             : isTarget ? side * pageDistance + model.offset
             : side * pageDistance
         let blur: CGFloat = (reduceMotion || model.direction == 0) ? 0
-            : isCurrent ? (TabSwipeMetrics.outgoingBlur(progress)
-                           * TabSwipeMetrics.maxBlur).rounded()
-            : isTarget ? (TabSwipeMetrics.incomingBlur(progress)
-                          * TabSwipeMetrics.maxBlur).rounded()
+            : isCurrent ? TabSwipeMetrics.quantized(
+                TabSwipeMetrics.outgoingBlur(progress)
+                    * TabSwipeMetrics.maxBlur, step: 1.75)
+            : isTarget ? TabSwipeMetrics.quantized(
+                TabSwipeMetrics.incomingBlur(progress)
+                    * TabSwipeMetrics.maxBlur, step: 1.75)
             : 0
         // Sequenced crossfade (see `TabSwipeMetrics`): the old
         // page — title included — is gone by mid-travel, the new
@@ -1799,12 +1819,7 @@ private struct TabSwipePageEffect: ViewModifier {
             : isCurrent ? Double(TabSwipeMetrics.outgoingAlpha(progress))
             : isTarget ? Double(TabSwipeMetrics.incomingAlpha(progress))
             : 0
-        let scale: CGFloat = (reduceMotion || model.direction == 0) ? 1
-            : isCurrent ? TabSwipeMetrics.outgoingScale(progress)
-            : isTarget ? TabSwipeMetrics.incomingScale(progress)
-            : 1
         content
-            .scaleEffect(scale)
             .offset(x: offset)
             .blur(radius: blur)
             // A tab passing behind the two in motion stays out of
@@ -1841,22 +1856,28 @@ private struct TabSwipePageEffect: ViewModifier {
 ///   wide enough that a shelf swipe ends inside them.
 ///
 /// Now a direction-locking pan stays `.possible` until travel is
-/// clearly horizontal, then recognizes. What recognition does
-/// depends on where the touch started (see `attach`/`classify`):
-/// from a blank area it drives the tab swipe and cancels touches
-/// in the view; from a shelf/card/control it only suppresses the
-/// tap (non-simultaneous tap/long-press recognizers fail, the
-/// shelf's own scrolling cancels content touches) and must NOT
-/// cancel touches — doing so failed the shelf's not-yet-begun
-/// scroll pan and froze every shelf on the home page, the
-/// regression this replaced. Classification is by actual scroll/
-/// control ancestors only: counting ancestor gestures/traits in
-/// SwiftUI's flattened tree made section gaps "interactive" and
-/// left the home page with no blank area at all. Taps, vertical
-/// scrolls, long presses and diagonals never recognize the pan,
-/// so they behave exactly as before. Drag-owning controls
-/// (sliders, switches, segmented controls, text inputs) are
-/// rejected up front so their own drags are never disturbed.
+/// clearly horizontal, then recognizes and drives the tab swipe
+/// — but only for touches that start on a blank area. A touch
+/// starting on a shelf/card/control is not received at all
+/// (`shouldReceive` returns false), so the shelf, the card and
+/// SwiftUI's own gesture recognizers behave exactly as they did
+/// before this recognizer existed. Receiving those touches just
+/// to suppress the tap — even with `cancelsTouchesInView`
+/// dynamically off — still froze the home shelves on device:
+/// once this window pan recognized, every non-simultaneous
+/// recognizer in the touch failed, and the shelf never scrolled.
+/// Tap suppression where it is actually needed (the wide daily/
+/// radio cards, whose swipe can release still inside the card)
+/// is local to those cards (`CardTapDragGuard`); every other
+/// shelf card relies on the shelf's own scrolling cancelling
+/// its press, as in the original app. Classification is by
+/// actual scroll/control ancestors only: counting ancestor
+/// gestures/traits in SwiftUI's flattened tree made section
+/// gaps "interactive" and left the home page with no blank area
+/// at all. Taps, vertical scrolls, long presses and diagonals
+/// never recognize the pan. Drag-owning controls (sliders,
+/// switches, segmented controls, text inputs) are rejected up
+/// front so their own drags are never disturbed.
 ///
 /// On iOS 26 the adjacent page is the real native page: the
 /// selection previews it under a snapshot of the outgoing page
@@ -1929,9 +1950,9 @@ private struct TabSwipeGestureView: UIViewRepresentable {
     private enum TouchKind {
         /// Blank page area: drive the tab swipe.
         case blank
-        /// Card/row/shelf/control with a tap action: keep its own
-        /// horizontal function, only cancel its press so the swipe
-        /// cannot end as a tap.
+        /// Card/row/shelf/control: the pan does not receive the
+        /// touch at all, so its own horizontal function (shelf
+        /// scrolling) and tap behave exactly as without the pan.
         case interactive
         /// Chrome, edges, drag-owning controls, presented content:
         /// never receive the touch.
@@ -1948,7 +1969,6 @@ private struct TabSwipeGestureView: UIViewRepresentable {
         var onFinish: ((Bool) -> Void)?
 
         private var recognizer: TabSwipeHorizontalPan?
-        private var pendingKind: TouchKind = .reject
         /// Bumped on every disable, however brief: a touch received
         /// before it must never lock afterwards, even if the
         /// recognizer was re-enabled while the finger was still
@@ -1956,7 +1976,7 @@ private struct TabSwipeGestureView: UIViewRepresentable {
         private var disableEpoch = 0
         private var pendingEpoch = 0
 
-        private enum Phase { case idle, suppressing, dragging, settling(commit: Bool) }
+        private enum Phase { case idle, dragging, settling(commit: Bool) }
         private var phase: Phase = .idle
         /// Preview direction: +1 next tab, -1 previous, 0 none yet.
         private var direction = 0
@@ -1977,8 +1997,16 @@ private struct TabSwipeGestureView: UIViewRepresentable {
         /// the next preview must recapture rather than reuse them.
         private var overlaysStale = false
         private var cleanupGeneration = 0
-        private var snapshotBlur: UIVisualEffectView?
-        private var adjacentBlur: UIVisualEffectView?
+        /// Pre-rendered blurred twins of the outgoing/incoming
+        /// snapshots (see `blurredImageView(of:)`): static textures
+        /// crossfaded by opacity, never re-blurred per frame.
+        private var outgoingBlurred: UIImageView?
+        private var incomingSnapshot: UIView?
+        private var incomingBlurred: UIImageView?
+        /// Direction the incoming snapshot was captured for; a
+        /// reversal invalidates it and recaptures the other side.
+        private var incomingDirection = 0
+        private var incomingCaptureGeneration = 0
 
         // Settle spring, integrated per display frame so a grab
         // mid-settle takes over the exact visual offset/velocity.
@@ -2008,31 +2036,16 @@ private struct TabSwipeGestureView: UIViewRepresentable {
             pan.delegate = self
             pan.minimumNumberOfTouches = 1
             pan.maximumNumberOfTouches = 1
-            // Recognizing (only once travel is clearly horizontal)
-            // must cancel the press underneath so a swipe starting
-            // on a card/row can never end as its tap — but HOW
-            // depends on where the touch started, decided per
-            // touch in `shouldReceive`:
-            // - Blank area: `cancelsTouchesInView = true`, so the
-            //   page's vertical scroller and any press under the
-            //   finger are cancelled as the pages take over.
-            // - Shelf/card/control: `cancelsTouchesInView =
-            //   false`. Cancelling touches there was the bug that
-            //   killed every shelf on the home page: this pan
-            //   locks at ~10pt, often before the shelf's own
-            //   scroll pan has begun, and the resulting
-            //   `touchesCancelled` failed that scroll pan for the
-            //   whole touch — simultaneous recognition never got
-            //   a chance. With touches left alone the shelf
-            //   scrolls normally, and the card's tap still dies:
-            //   tap/long-press recognizers are not simultaneous
-            //   with this pan (below), so they fail when it
-            //   recognizes, the shelf's scrolling cancels content
-            //   touches itself, and the featured cards carry
-            //   their own drag guard.
-            // Touches are never delayed, so taps and press
-            // feedback are immediate.
-            pan.cancelsTouchesInView = false
+            // Only blank-area touches are ever received (see
+            // `shouldReceive`), so recognizing — only once travel
+            // is clearly horizontal — always cancels the press
+            // and the page's vertical scroller underneath as the
+            // pages take over. Shelf/card touches never reach
+            // this recognizer, so nothing here can freeze a shelf
+            // or fail SwiftUI's own recognizers. Touches are
+            // never delayed, so taps and press feedback are
+            // immediate.
+            pan.cancelsTouchesInView = true
             pan.delaysTouchesBegan = false
             pan.delaysTouchesEnded = false
             recognizer = pan
@@ -2055,7 +2068,6 @@ private struct TabSwipeGestureView: UIViewRepresentable {
             recognizer = nil
             stopSettle()
             cleanupOverlays()
-            pendingKind = .reject
             direction = 0
             hasTarget = false
             currentOffset = 0
@@ -2067,8 +2079,8 @@ private struct TabSwipeGestureView: UIViewRepresentable {
             case .settling(let commit):
                 phase = .idle
                 DispatchQueue.main.async { finish?(commit) }
-            case .suppressing, .idle:
-                phase = .idle
+            case .idle:
+                break
             }
         }
 
@@ -2078,11 +2090,7 @@ private struct TabSwipeGestureView: UIViewRepresentable {
         func scheduleDisable() {
             disableEpoch += 1
             switch phase {
-            case .suppressing, .idle:
-                // `.suppressing` is not reset here: that touch is
-                // still down, and resetting let it lock as a fresh
-                // swipe if the recognizer re-enabled first. Its
-                // ended/cancelled resolves the phase.
+            case .idle:
                 return
             case .dragging, .settling:
                 break
@@ -2112,7 +2120,7 @@ private struct TabSwipeGestureView: UIViewRepresentable {
                 beginSettle(commit: false, velocity: 0)
             case .settling(let commit):
                 finishSettle(commit: commit)
-            case .suppressing, .idle:
+            case .idle:
                 break
             }
         }
@@ -2121,44 +2129,38 @@ private struct TabSwipeGestureView: UIViewRepresentable {
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
                                shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
-            // Only other pans run alongside (shelf/page scroll
-            // pans, edge pans, drag gestures): everything else —
-            // tap, long-press, and SwiftUI's own gesture
-            // recognizers, whose class names say neither "Tap"
-            // nor "LongPress" — must fail once this pan locks
-            // horizontal, or a card press that stops moving and
-            // releases inside the card still ends as its tap.
-            // This failure, not touch cancellation, is what
-            // suppresses the tap on shelves now (see `attach`).
-            // A long press that already recognized (context
-            // menu) conversely keeps this pan from beginning.
-            return other is UIPanGestureRecognizer
+            // Nothing runs alongside a blank-area tab swipe: the
+            // page's vertical scroller, tap/long-press and
+            // SwiftUI's own recognizers all fail once this pan
+            // locks horizontal, so the pages never drag under a
+            // scroll or end as a tap. (Shelf touches are never
+            // received, so no shelf recognizer is ever failed by
+            // this.) A long press that already recognized
+            // (context menu) conversely keeps this pan from
+            // beginning at all.
+            return false
         }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
                                shouldReceive touch: UITouch) -> Bool {
-            // Single finger only: a second touch must not overwrite
-            // the pending classification (or re-seed the pan's start
-            // point and jump the swipe / reset its stillness clock).
+            // Single finger only: a second touch must not re-seed
+            // the pan's start point and jump the swipe / reset
+            // its stillness clock.
             guard gestureRecognizer.numberOfTouches == 0,
                   isEnabled, let hit = touch.view, let window = hit.window,
                   !Self.hasVisiblePresentedContent(in: window) else { return false }
             // Self-heal a phase whose touch ended without the
             // handler running (system interruption paths that
             // never deliver ended/cancelled to a recognizer that
-            // had already recognized): a stuck `.suppressing` /
-            // `.dragging` rejected every later touch here, which
-            // reads as "swiping is completely dead" until relaunch.
-            // A new touch arriving while the recognizer tracks
-            // none proves the old touch is gone.
-            switch phase {
-            case .suppressing:
-                phase = .idle
-            case .dragging:
-                cancelDrag()
-            case .idle, .settling:
-                break
-            }
+            // had already recognized): a stuck `.dragging`
+            // rejected every later touch here, which reads as
+            // "swiping is completely dead" until relaunch. A new
+            // touch arriving while the recognizer tracks none
+            // proves the old touch is gone.
+            if case .dragging = phase { cancelDrag() }
+            // A drag is already driving the pages; no second
+            // touch may join it.
+            if case .dragging = phase { return false }
             let point = touch.location(in: window)
             let bounds = window.bounds
             // Top/bottom chrome (status bar, tab bar, mini
@@ -2173,46 +2175,19 @@ private struct TabSwipeGestureView: UIViewRepresentable {
             guard point.y >= window.safeAreaInsets.top,
                   point.y <= bounds.height - bottomChrome
             else { return false }
+            // Blank areas only, and never the screen edges, which
+            // belong to the system back/forward gestures. A touch
+            // on a shelf/card/control is not received at all: the
+            // shelf scrolls and the card taps exactly as they did
+            // before this recognizer existed (see the type
+            // comment). While settling, a blank touch grabs the
+            // pages mid-spring; anything else leaves them be.
+            guard classify(hit, window: window) == .blank else { return false }
             let leadingEdge = window.safeAreaInsets.left + 20
             let trailingEdge = bounds.width - window.safeAreaInsets.right - 20
-            let kind = classify(hit, window: window)
-            switch phase {
-            case .idle:
-                // Blank swipes also keep off the screen edges,
-                // which belong to the system back/forward gestures.
-                // Interactive touches may start at an edge (a card
-                // flush with the inset): suppressing their tap
-                // there cannot steal an edge gesture, as this
-                // recognizer only locks on clear horizontal travel
-                // and pushed pages disable it entirely.
-                if kind == .blank,
-                   point.x < leadingEdge || point.x > trailingEdge {
-                    return false
-                }
-                guard kind != .reject else { return false }
-                pendingKind = kind
-                pendingEpoch = disableEpoch
-                // Only blank swipes cancel touches in the view;
-                // interactive ones must leave the shelf's scroll
-                // pan its touches (see `attach`).
-                gestureRecognizer.cancelsTouchesInView = kind == .blank
-                return true
-            case .settling:
-                // Grabbing the settling pages: blank areas take
-                // over the settle; interactive areas only get tap
-                // suppression, never the pages.
-                guard kind != .reject else { return false }
-                if kind == .blank,
-                   point.x < leadingEdge || point.x > trailingEdge {
-                    return false
-                }
-                pendingKind = kind
-                pendingEpoch = disableEpoch
-                gestureRecognizer.cancelsTouchesInView = kind == .blank
-                return true
-            case .suppressing, .dragging:
-                return false
-            }
+            guard point.x >= leadingEdge, point.x <= trailingEdge else { return false }
+            pendingEpoch = disableEpoch
+            return true
         }
 
         /// Any sheet/alert/menu/popover currently presented
@@ -2364,16 +2339,23 @@ private struct TabSwipeGestureView: UIViewRepresentable {
                     // horizontal shelf that owns the swipe, or on
                     // the page, where blank stands. Everything
                     // else is a shelf/panel and owns its horizontal
-                    // swipe, however little it holds: a shelf whose
-                    // content fits does not overflow and, with
-                    // automatic bounce behaviour, may not declare
-                    // `alwaysBounceHorizontal` either, which the
-                    // old overflow/bounce test read as "not a
-                    // shelf" and let the tab swipe steal.
+                    // swipe. The one exception is a scroller that
+                    // cannot move horizontally at all (below): a
+                    // shelf whose content fits does not overflow
+                    // and, with automatic bounce behaviour, may
+                    // not declare `alwaysBounceHorizontal` either.
                     let verticalPanel = scroll.alwaysBounceVertical
                         && !scroll.alwaysBounceHorizontal
                         && heightOverflow >= widthOverflow
-                    if !verticalPanel {
+                    // A nested scroller that cannot move
+                    // horizontally at all (no overflow, no
+                    // horizontal bounce) owns no swipe: pass
+                    // through it, or a fitted shelf/panel was a
+                    // dead band where neither the shelf nor the
+                    // page switch moved.
+                    let canScrollHorizontally = scroll.alwaysBounceHorizontal
+                        || widthOverflow > 1
+                    if canScrollHorizontally, !verticalPanel {
                         return .interactive
                     }
                 }
@@ -2446,19 +2428,10 @@ private struct TabSwipeGestureView: UIViewRepresentable {
                 // rotation), even if already re-enabled: never
                 // start driving the pages from it. The deferred
                 // disable resolves any settle.
-                guard isEnabled, pendingEpoch == disableEpoch else {
-                    if case .idle = phase { phase = .suppressing }
-                    return
-                }
-                // The pan only begins on clear horizontal travel,
-                // and recognizing has already cancelled the press
-                // underneath (see `attach`).
-                if pendingKind == .interactive {
-                    if case .idle = phase { phase = .suppressing }
-                    // Mid-settle, the settle keeps running; this
-                    // touch only had its tap suppressed.
-                    return
-                }
+                guard isEnabled, pendingEpoch == disableEpoch else { return }
+                // The pan only begins on clear horizontal travel
+                // from a blank area, and recognizing has already
+                // cancelled the press underneath (see `attach`).
                 startWidth = view.bounds.width
                 if case .settling = phase {
                     // Take over the settle from its visual position,
@@ -2498,8 +2471,6 @@ private struct TabSwipeGestureView: UIViewRepresentable {
                     beginSettle(commit: false, velocity: 0)
                 case .dragging:
                     dragEnded(translation, velocityX: pan.velocityX)
-                case .suppressing:
-                    phase = .idle
                 default:
                     break
                 }
@@ -2512,8 +2483,6 @@ private struct TabSwipeGestureView: UIViewRepresentable {
                     beginSettle(commit: hasTarget && pageDistance > 0
                                     && abs(currentOffset) > pageDistance * 0.5,
                                 velocity: 0)
-                case .suppressing:
-                    phase = .idle
                 default:
                     break
                 }
@@ -2556,10 +2525,7 @@ private struct TabSwipeGestureView: UIViewRepresentable {
         }
 
         private func cancelDrag() {
-            guard case .dragging = phase else {
-                if case .suppressing = phase { phase = .idle }
-                return
-            }
+            guard case .dragging = phase else { return }
             beginSettle(commit: hasTarget && pageDistance > 0
                             && abs(currentOffset) > pageDistance * 0.5,
                         velocity: 0)
@@ -2588,10 +2554,23 @@ private struct TabSwipeGestureView: UIViewRepresentable {
             if usesNativePages, snapshot == nil {
                 captureSnapshot()
             }
+            // A reversal previews the other neighbour: the old
+            // incoming snapshot is the wrong page now.
+            if usesNativePages, incomingDirection != direction {
+                removeIncoming()
+                incomingDirection = direction
+            }
+            // The page showing before the preview switch, so the
+            // incoming capture can tell the swap has actually
+            // landed instead of photographing this page again.
+            let showingBefore = usesNativePages
+                ? NativeTabPush.pages()?.controller.selectedViewController
+                : nil
             hasTarget = onPreview?(direction) ?? false
             if usesNativePages {
                 if hasTarget {
                     insertOverlays()
+                    scheduleIncomingCapture(direction, showingBefore: showingBefore)
                     if let pageContainer {
                         NativeTabPush.dropFades(in: pageContainer, depth: 4)
                         DispatchQueue.main.async {
@@ -2604,14 +2583,105 @@ private struct TabSwipeGestureView: UIViewRepresentable {
             }
         }
 
-        /// One frame of the swipe: outgoing page at `offset`
-        /// blurring/fading/shrinking out over the first half of
-        /// the travel, incoming page one page-distance away
-        /// (width + gap, so the pages never overlap) entering
-        /// blurred/faint and sharpening/fading in over the second
-        /// half, soft background in the gap between them.
-        /// Blur/alpha/scale are quantized; only the cheap
-        /// transforms move every frame.
+        /// The incoming page only exists in the container once
+        /// SwiftUI and the native tab view have applied the
+        /// preview selection, which can lag `beginPreview` by
+        /// several frames (the same lag `NativeTabPush.Prepared`
+        /// polls through). Capturing on a fixed two-turn delay
+        /// could photograph the outgoing page as the incoming
+        /// one, so poll until the selected controller is no
+        /// longer the one showing before the switch — with a
+        /// bounded wait, after which the capture proceeds anyway
+        /// rather than never landing. Until it lands, `apply`
+        /// moves the real page itself (still mostly off-screen,
+        /// alpha sequenced to appear only in the second half),
+        /// and if the swipe settles first the capture is dropped
+        /// and the real page is simply revealed.
+        private func scheduleIncomingCapture(
+            _ direction: Int, showingBefore: UIViewController?
+        ) {
+            guard incomingSnapshot == nil else { return }
+            incomingCaptureGeneration += 1
+            let generation = incomingCaptureGeneration
+            let beforeID = showingBefore.map(ObjectIdentifier.init)
+            func check(waited: Int) {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, generation == incomingCaptureGeneration,
+                          hasTarget, self.direction == direction,
+                          incomingSnapshot == nil, snapshot != nil,
+                          let pageContainer else { return }
+                    switch phase {
+                    case .dragging, .settling: break
+                    case .idle: return
+                    }
+                    let selected = NativeTabPush.pages()?
+                        .controller.selectedViewController
+                    let swapped = beforeID == nil || selected.map {
+                        ObjectIdentifier($0) != beforeID
+                            && $0.viewIfLoaded?.isDescendant(of: pageContainer) == true
+                    } == true
+                    guard swapped || waited >= 30 else {
+                        check(waited: waited + 1)
+                        return
+                    }
+                    // Capture at rest, fully opaque, then restore
+                    // the in-flight frame in the same turn so no
+                    // render ever shows the page snapped home.
+                    pageContainer.transform = .identity
+                    pageContainer.alpha = 1
+                    incomingSnapshot = pageContainer.snapshotView(afterScreenUpdates: false)
+                    incomingSnapshot?.frame = pageContainer.frame
+                    incomingSnapshot?.isUserInteractionEnabled = false
+                    incomingBlurred = (reduceMotion || incomingSnapshot == nil)
+                        ? nil : Self.blurredImageView(of: pageContainer)
+                    insertOverlays()
+                    apply(currentOffset)
+                }
+            }
+            check(waited: 0)
+        }
+
+        /// A pre-rendered blurred twin of a page: the page drawn
+        /// once into a bitmap ~14x smaller, scaled back up by the
+        /// image view's interpolation. That is the whole blur —
+        /// a static texture the compositor crossfades by opacity
+        /// and translation, with no per-frame filter work. (The
+        /// previous full-screen `UIVisualEffectView` overlays
+        /// re-blurred their backdrop every frame, and animating
+        /// their alpha is unsupported: both pages read as frosted
+        /// material sheets mid-swipe and the frame rate fell.)
+        private static func blurredImageView(of view: UIView) -> UIImageView? {
+            guard view.bounds.width > 0, view.bounds.height > 0 else { return nil }
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 1.0 / 14.0
+            format.opaque = true
+            let image = UIGraphicsImageRenderer(size: view.bounds.size,
+                                                format: format).image { _ in
+                UIColor.systemBackground.setFill()
+                UIRectFill(view.bounds)
+                view.drawHierarchy(in: view.bounds, afterScreenUpdates: false)
+            }
+            let imageView = UIImageView(image: image)
+            imageView.frame = view.frame
+            imageView.contentMode = .scaleToFill
+            imageView.isUserInteractionEnabled = false
+            imageView.alpha = 0
+            return imageView
+        }
+
+        /// One frame of the swipe. Only translation and opacity
+        /// move — both compositor properties on static snapshot
+        /// textures, continuous (unquantized) so nothing steps:
+        /// the outgoing page follows the finger 1:1, crossfading
+        /// to its blurred twin and fading out over the first
+        /// half; the incoming page, one page-distance away
+        /// (width + gap, never overlapping), enters as its
+        /// blurred twin only once the outgoing page is nearly
+        /// gone, then crossfades to sharp as it centres. Titles
+        /// ride their pages, so the old title is gone before the
+        /// new one appears. Between the pages the neutral
+        /// backdrop shows with a whisper of tint, peaking
+        /// mid-swipe — never the incoming page early.
         private func apply(_ offset: CGFloat) {
             currentOffset = offset
             guard pageDistance > 0 else { return }
@@ -2619,51 +2689,45 @@ private struct TabSwipeGestureView: UIViewRepresentable {
             if usesNativePages {
                 if hasTarget, let snapshot {
                     let incomingX = offset + CGFloat(direction) * pageDistance
-                    // Sequenced blur/fade (see `TabSwipeMetrics`):
-                    // outgoing gone by mid-travel, incoming only
-                    // sharpening/fading in after it — no page-flip
-                    // sharpness, titles never both legible.
-                    let blurAlpha = reduceMotion ? 0
-                        : TabSwipeMetrics.quantized(
-                            TabSwipeMetrics.outgoingBlur(progress)
-                                * TabSwipeMetrics.maxBlurAlpha, step: 0.02)
-                    let incomingBlurAlpha = reduceMotion ? 0
-                        : TabSwipeMetrics.quantized(
-                            TabSwipeMetrics.incomingBlur(progress)
-                                * TabSwipeMetrics.maxBlurAlpha, step: 0.02)
-                    let outgoingAlpha = TabSwipeMetrics.quantized(
-                        TabSwipeMetrics.outgoingAlpha(progress), step: 0.01)
-                    let incomingAlpha = TabSwipeMetrics.quantized(
-                        TabSwipeMetrics.incomingAlpha(progress), step: 0.01)
-                    let outgoingScale = reduceMotion ? 1
-                        : TabSwipeMetrics.quantized(
-                            TabSwipeMetrics.outgoingScale(progress), step: 0.002)
-                    let incomingScale = reduceMotion ? 1
-                        : TabSwipeMetrics.quantized(
-                            TabSwipeMetrics.incomingScale(progress), step: 0.002)
-                    // Manual a/d/tx: `scaledBy` would also scale
-                    // the translation and eat into the gap.
-                    pageContainer?.transform = CGAffineTransform(
-                        a: incomingScale, b: 0, c: 0, d: incomingScale,
-                        tx: incomingX, ty: 0)
-                    pageContainer?.alpha = incomingAlpha
-                    adjacentBlur?.transform = CGAffineTransform(
-                        a: incomingScale, b: 0, c: 0, d: incomingScale,
-                        tx: incomingX, ty: 0)
-                    adjacentBlur?.alpha = incomingBlurAlpha
+                    let outgoingSharp = reduceMotion
+                        ? TabSwipeMetrics.outgoingAlpha(progress)
+                        : TabSwipeMetrics.outgoingSharpAlpha(progress)
+                    let outgoingBlurredAlpha = reduceMotion ? 0
+                        : TabSwipeMetrics.outgoingBlurredAlpha(progress)
+                    let incomingBlurredAlpha = reduceMotion ? 0
+                        : TabSwipeMetrics.incomingBlurredAlpha(progress)
+                    let incomingSharp = reduceMotion
+                        ? TabSwipeMetrics.incomingAlpha(progress)
+                        : TabSwipeMetrics.incomingSharpAlpha(progress)
                     snapshot.transform = CGAffineTransform(
-                        a: outgoingScale, b: 0, c: 0, d: outgoingScale,
-                        tx: offset, ty: 0)
-                    snapshot.alpha = outgoingAlpha
-                    snapshotBlur?.transform = CGAffineTransform(
-                        a: outgoingScale, b: 0, c: 0, d: outgoingScale,
-                        tx: offset, ty: 0)
-                    snapshotBlur?.alpha = blurAlpha
-                    // Background softens in step: a gentle dim that
-                    // peaks mid-swipe and is gone at both rests, so
-                    // the gap never reads as a hard seam.
-                    backdrop?.alpha = TabSwipeMetrics.quantized(
-                        TabSwipeMetrics.backdropAlpha(progress), step: 0.01)
+                        translationX: offset, y: 0)
+                    snapshot.alpha = outgoingSharp
+                    outgoingBlurred?.transform = CGAffineTransform(
+                        translationX: offset, y: 0)
+                    outgoingBlurred?.alpha = outgoingBlurredAlpha
+                    if let incomingSnapshot {
+                        // The real incoming page stays hidden
+                        // under its snapshots until the settle
+                        // lands; moving the live SwiftUI page per
+                        // frame is what made the old swipe hitch.
+                        pageContainer?.transform = .identity
+                        pageContainer?.alpha = 0
+                        incomingSnapshot.transform = CGAffineTransform(
+                            translationX: incomingX, y: 0)
+                        incomingSnapshot.alpha = incomingSharp
+                        incomingBlurred?.transform = CGAffineTransform(
+                            translationX: incomingX, y: 0)
+                        incomingBlurred?.alpha = incomingBlurredAlpha
+                    } else {
+                        // Incoming snapshot not captured yet (or
+                        // capture failed): move the real page,
+                        // sequenced to appear only in the second
+                        // half, with no blur overlay on it.
+                        pageContainer?.transform = CGAffineTransform(
+                            translationX: incomingX, y: 0)
+                        pageContainer?.alpha = TabSwipeMetrics.incomingAlpha(progress)
+                    }
+                    backdrop?.alpha = TabSwipeMetrics.backdropAlpha(progress)
                 } else if hasTarget {
                     // Snapshot capture failed: the selection already
                     // previews the incoming page, so leave it at
@@ -2697,24 +2761,17 @@ private struct TabSwipeGestureView: UIViewRepresentable {
             snapshot = pageContainer.snapshotView(afterScreenUpdates: false)
             snapshot?.frame = pageContainer.frame
             snapshot?.isUserInteractionEnabled = false
+            outgoingBlurred = reduceMotion ? nil
+                : Self.blurredImageView(of: pageContainer)
             let backdrop = UIView(frame: pageContainer.frame)
             // Label color at a whisper of alpha (see `apply`):
             // darkens the gap in light mode, lightens it in dark.
+            // It sits over the host's system background, so the
+            // gap mid-swipe is neutral — not the incoming page.
             backdrop.backgroundColor = .label
             backdrop.isUserInteractionEnabled = false
             backdrop.alpha = 0
             self.backdrop = backdrop
-            // Thin, not ultra-thin: the frost must actually hide
-            // the page's detail as it leaves/enters (see
-            // `TabSwipeMetrics.maxBlurAlpha`).
-            let blurStyle = UIBlurEffect(style: .systemThinMaterial)
-            snapshotBlur = UIVisualEffectView(effect: blurStyle)
-            adjacentBlur = UIVisualEffectView(effect: blurStyle)
-            for blur in [snapshotBlur, adjacentBlur] {
-                blur?.frame = pageContainer.frame
-                blur?.isUserInteractionEnabled = false
-                blur?.alpha = 0
-            }
         }
 
         private func insertOverlays() {
@@ -2723,26 +2780,39 @@ private struct TabSwipeGestureView: UIViewRepresentable {
             if let backdrop, backdrop.superview == nil {
                 host.insertSubview(backdrop, belowSubview: pageContainer)
             }
-            if adjacentBlur?.superview == nil, let adjacentBlur {
-                host.insertSubview(adjacentBlur, aboveSubview: pageContainer)
+            // Incoming blurred under its sharp twin, outgoing
+            // blurred under its sharp twin, outgoing above
+            // incoming (the pages keep their gap, so the order
+            // only matters for the blurred twins' soft edges).
+            var below = pageContainer
+            let layers: [UIView?] = [incomingBlurred, incomingSnapshot,
+                                     outgoingBlurred, snapshot]
+            for layer in layers {
+                guard let layer else { continue }
+                if layer.superview == nil {
+                    host.insertSubview(layer, aboveSubview: below)
+                }
+                below = layer
             }
-            if snapshot.superview == nil {
-                host.insertSubview(snapshot, aboveSubview: adjacentBlur ?? pageContainer)
-            }
-            if snapshotBlur?.superview == nil, let snapshotBlur {
-                host.insertSubview(snapshotBlur, aboveSubview: snapshot)
-            }
+        }
+
+        private func removeIncoming() {
+            incomingCaptureGeneration += 1
+            incomingSnapshot?.removeFromSuperview()
+            incomingBlurred?.removeFromSuperview()
+            incomingSnapshot = nil
+            incomingBlurred = nil
+            incomingDirection = 0
         }
 
         private func removeOverlays() {
             snapshot?.removeFromSuperview()
-            snapshotBlur?.removeFromSuperview()
-            adjacentBlur?.removeFromSuperview()
+            outgoingBlurred?.removeFromSuperview()
             backdrop?.removeFromSuperview()
             snapshot = nil
-            snapshotBlur = nil
-            adjacentBlur = nil
+            outgoingBlurred = nil
             backdrop = nil
+            removeIncoming()
             pageContainer?.transform = .identity
             pageContainer?.alpha = 1
         }
@@ -2766,6 +2836,10 @@ private struct TabSwipeGestureView: UIViewRepresentable {
             stopSettle()
             lastTick = CACurrentMediaTime()
             let link = CADisplayLink(target: self, selector: #selector(settleTick))
+            // Without this the settle ticks at 60Hz on a 120Hz
+            // screen and the spring visibly steps.
+            link.preferredFrameRateRange = CAFrameRateRange(
+                minimum: 80, maximum: 120, preferred: 120)
             link.add(to: .main, forMode: .common)
             displayLink = link
         }
@@ -2811,6 +2885,13 @@ private struct TabSwipeGestureView: UIViewRepresentable {
 
         private func finishSettle(commit: Bool) {
             stopSettle()
+            // Land the exact final frame before revealing the
+            // real page, however the settle ended (spring,
+            // disable, rotation): the covering snapshot must
+            // already match the page underneath it.
+            if usesNativePages, hasTarget, snapshot != nil {
+                apply(commit ? -CGFloat(direction) * pageDistance : 0)
+            }
             phase = .idle
             direction = 0
             hasTarget = false

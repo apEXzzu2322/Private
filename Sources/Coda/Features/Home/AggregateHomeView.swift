@@ -188,8 +188,9 @@ private struct AggregateFeaturedRow: View, Equatable {
 /// card routinely releases still inside the card, and nothing in
 /// the shelf/button stack reliably cancelled that press — the
 /// swipe ended as a tap and opened the card, near-always. The
-/// window tab-swipe recognizer now cancels the press on horizontal
-/// lock; this is the local belt-and-braces for the featured row:
+/// window tab-swipe recognizer never receives card touches (so
+/// it cannot freeze the shelf), which leaves this guard as the
+/// only tap suppression on the featured row:
 /// a drag on the card suppresses its tap for the whole touch —
 /// including a finger that stops moving on the card for a while
 /// and then releases inside it, which a last-movement window
@@ -289,7 +290,7 @@ private struct AggregateFeatureCard: View, Equatable {
                 }
         )
         .simultaneousGesture(
-            DragGesture(minimumDistance: 10)
+            DragGesture(minimumDistance: 8)
                 .updating($isDragActive) { _, active, _ in active = true }
                 .onChanged { _ in
                     tapDragGuard.noteDrag()

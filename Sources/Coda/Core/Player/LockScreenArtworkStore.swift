@@ -57,6 +57,16 @@ actor LockScreenArtworkStore {
     /// later one — never pays the Vision framing again.
     private var previewCache: [String: Data] = [:]
     private var previewCacheOrder: [String] = []
+    /// Transition encodes in flight, keyed by transition identifier.
+    /// A pre-warm and the skip it was warming for ask for the same
+    /// transition; without this they encoded it twice, in parallel,
+    /// competing for the GPU and hardware encoder at exactly the
+    /// moment the result was needed. Waiters share the one encode
+    /// (see `awaitSharedTransition` for the cancellation rules).
+    /// Keyed by transition identifier; the token tells an
+    /// encode's cleanup apart from a newer encode registered
+    /// under the same key after this one was cancelled away.
+    private var transitionEncodeTasks: [String: (id: UUID, task: Task<URL, Error>)] = [:]
 
     /// A previously computed preview, memory first then disk, without
     /// ever running the framing. Callers check this before deciding
@@ -232,11 +242,13 @@ actor LockScreenArtworkStore {
     nonisolated static func transitionIdentifier(
         spec: LockScreenArtworkTransitionSpec
     ) -> String {
-        var identity = Data("3x4-transition-1080x1440-h264-v1".utf8)
+        // v2: 60fps, no title/artist drawn into the video (v1 files
+        // carry the text and must never be served again), so the
+        // key is the two covers only — the same cover pair is the
+        // same transition whichever songs carry them.
+        var identity = Data("3x4-transition-1080x1440-h264-v2-60fps".utf8)
         identity.append(spec.fromPreviewData)
         identity.append(spec.toPreviewData)
-        identity.append(Data(
-            "\(spec.fromTitle)\u{1}\(spec.fromArtist)\u{1}\(spec.toTitle)\u{1}\(spec.toArtist)".utf8))
         return SHA256.hash(data: identity)
             .map { String(format: "%02x", $0) }.joined()
     }
@@ -264,6 +276,55 @@ actor LockScreenArtworkStore {
             try? touch(output)
             return output
         }
+        // No suspension between the cache check and registering the
+        // encode, and both run on this actor, so two callers can
+        // never both start one: the second joins the first. The
+        // encode runs at user-initiated priority even when a
+        // utility-priority pre-warm started it, so a skip that
+        // joins mid-encode is not stuck behind background work.
+        if let inFlight = transitionEncodeTasks[key] {
+            return try await Self.awaitSharedTransition(inFlight.task)
+        }
+        // A different transition starting means every other
+        // in-flight one is superseded (a stale pre-warm, or a
+        // commit a rapid skip has moved past): cancel them
+        // instead of letting them pile up on the hardware
+        // encoder ahead of the one now needed. Their waiters
+        // see the cancellation and fall back; the entries go
+        // now so a later caller for that key starts fresh
+        // instead of joining a cancelled encode.
+        let superseded = transitionEncodeTasks
+        transitionEncodeTasks = [:]
+        for other in superseded.values { other.task.cancel() }
+        let id = UUID()
+        let task = Task(priority: .userInitiated) {
+            try await self.encodeTransition(
+                spec: spec, key: key, id: id,
+                output: output, directory: directory)
+        }
+        transitionEncodeTasks[key] = (id: id, task: task)
+        return try await Self.awaitSharedTransition(task)
+    }
+
+    /// The shared encode itself. A waiter that goes away (skip
+    /// superseded, encode timeout) stops waiting via
+    /// `awaitSharedTransition` without cancelling it, so the
+    /// encode finishes into the cache, where a later switch to
+    /// the same cover pair finds it; only a newer transition
+    /// starting cancels it as superseded (see
+    /// `prepareTransition`). The in-flight entry is dropped as
+    /// the encode ends, after the finished file is in place, so
+    /// the next caller either hits the cache or starts a fresh
+    /// attempt.
+    private func encodeTransition(
+        spec: LockScreenArtworkTransitionSpec,
+        key: String, id: UUID, output: URL, directory: URL
+    ) async throws -> URL {
+        defer {
+            if transitionEncodeTasks[key]?.id == id {
+                transitionEncodeTasks[key] = nil
+            }
+        }
         let partial = directory.appendingPathComponent(UUID().uuidString)
             .appendingPathExtension("partial")
         activePartialURLs.insert(partial)
@@ -272,19 +333,38 @@ actor LockScreenArtworkStore {
             removeIfPresent(partial)
         }
         try await transitionEncoder.encodeTransition(spec, to: partial)
-        try Task.checkCancellation()
         let size = try partial.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
         guard size > 0, size <= Self.maximumVideoBytes else {
             throw URLError(.dataLengthExceedsMaximum)
         }
-        // A concurrent prepare of the same transition (pre-warm
-        // racing the skip itself) may have landed first.
         if !FileManager.default.fileExists(atPath: output.path) {
             try FileManager.default.moveItem(at: partial, to: output)
         }
         try? touch(output)
         try? trim(directory: directory, protecting: output)
         return output
+    }
+
+    /// Awaits a shared encode without owning it: cancelling the
+    /// waiter throws `CancellationError` promptly (so the commit
+    /// path's encode timeout still falls back to the static
+    /// publish on time) but never cancels the encode other
+    /// waiters — or the cache — still need. A plain
+    /// `await task.value` would do the opposite on both counts:
+    /// it ignores the waiter's cancellation, and the task group
+    /// around it would wait for the encode anyway.
+    private nonisolated static func awaitSharedTransition(
+        _ task: Task<URL, Error>
+    ) async throws -> URL {
+        let waiter = SharedTransitionWaiter()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                waiter.install(continuation)
+                Task { waiter.resume(with: await task.result) }
+            }
+        } onCancel: {
+            waiter.resume(with: .failure(CancellationError()))
+        }
     }
 
     /// The transition video just published: protect its file from
@@ -395,6 +475,41 @@ actor LockScreenArtworkStore {
             Self.logger.error("Failed to remove artwork file: \(error.localizedDescription, privacy: .public)")
             return false
         }
+    }
+}
+
+/// One waiter's continuation for a shared transition encode,
+/// resumed exactly once by whichever arrives first: the encode's
+/// result or the waiter's cancellation. The lock makes the two
+/// racing resumes (and a cancellation that lands before the
+/// continuation is even installed) safe.
+private final class SharedTransitionWaiter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<URL, Error>?
+    private var result: Result<URL, Error>?
+
+    func install(_ continuation: CheckedContinuation<URL, Error>) {
+        lock.lock()
+        if let result {
+            lock.unlock()
+            continuation.resume(with: result)
+        } else {
+            self.continuation = continuation
+            lock.unlock()
+        }
+    }
+
+    func resume(with result: Result<URL, Error>) {
+        lock.lock()
+        guard self.result == nil else {
+            lock.unlock()
+            return
+        }
+        self.result = result
+        let continuation = self.continuation
+        self.continuation = nil
+        lock.unlock()
+        continuation?.resume(with: result)
     }
 }
 #endif
