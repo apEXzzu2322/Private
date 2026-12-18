@@ -1758,7 +1758,7 @@ struct NowPlayingView: View {
                 neighborBaseScale: player.isPlaying ? 1 : 0.95,
                 liveImage: artworkImage,
                 liveIdentityKey: player.currentTrack?.identityKey
-            ) { displayed in
+            ) { displayed, _ in
                 artworkSurface(size: size, cornerRadius: cornerRadius, image: displayed)
             }
         }
@@ -3190,9 +3190,13 @@ private struct PortraitSwipeableArtwork: View {
                 stillSuppressed: suppressStill,
                 liveImage: image,
                 liveIdentityKey: identityKey
-            ) { displayed in
+            ) { displayed, followsFrozen in
+                // A live mount handed back by a settled swipe lands
+                // with a gentler bounce; a fresh page entry keeps
+                // the default pop.
                 NowPlayingPortraitArtwork(image: displayed, isArtworkPage: true,
-                                          isPlaying: isPlaying)
+                                          isPlaying: isPlaying,
+                                          mountBouncePeak: followsFrozen ? 1.02 : nil)
             }
             .animation(.easeInOut(duration: 0.35), value: motionReady || suppressStill)
             .animation(reduceMotion ? nil : PortraitPageMotion.smooth(duration: 0.48),

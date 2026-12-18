@@ -812,7 +812,18 @@ struct ArtworkSwipeCardsLayer<Current: View>: View {
     /// value with the live card's own spring lands it at the live
     /// card's scale exactly as the frozen trio hands over.
     @State private var drawnNeighborScale: CGFloat?
-    @ViewBuilder let current: (PlatformImage?) -> Current
+    /// True once a frozen settle has replaced the live card in
+    /// this layer, so the next live mount is the swipe handing
+    /// the card back (a commit landing, a mid-settle grab, a
+    /// spring-back) rather than a fresh page entry. Passed to
+    /// `current` so the portrait card can soften only that
+    /// mount's bounce. Never reset while this layer lives: the
+    /// layer unmounts with the artwork page, and the live card
+    /// itself tells its later playback-flip bounces apart.
+    @State private var liveMountFollowsFrozen = false
+    /// The live image, and whether this live mount follows a
+    /// frozen settle (see `liveMountFollowsFrozen`).
+    @ViewBuilder let current: (PlatformImage?, Bool) -> Current
 
     var body: some View {
         let displayedImage = liveImage
@@ -843,11 +854,15 @@ struct ArtworkSwipeCardsLayer<Current: View>: View {
                                          shadowOpacity: shadowOpacity,
                                          shadowRadius: shadowRadius, shadowY: shadowY)
             } else {
-                current(displayedImage)
+                current(displayedImage, liveMountFollowsFrozen)
             }
         }
         .onAppear {
             drawnNeighborScale = neighborBaseScale
+            // Adopting a settle another surface started (rotation,
+            // layout switch): the live mount after it is still the
+            // swipe handing the card back.
+            if model.frozen != nil { liveMountFollowsFrozen = true }
             // A remount mid-settle (lyrics page, rotation) draws at
             // the model offset with no animation running, so that
             // is the presentation position a grab must rebase from.
@@ -855,6 +870,9 @@ struct ArtworkSwipeCardsLayer<Current: View>: View {
         }
         .onChange(of: neighborBaseScale) { scale in
             withAnimation(AppAnimation.bouncy) { drawnNeighborScale = scale }
+        }
+        .onChange(of: model.frozen == nil) { isNil in
+            if !isNil { liveMountFollowsFrozen = true }
         }
     }
 }

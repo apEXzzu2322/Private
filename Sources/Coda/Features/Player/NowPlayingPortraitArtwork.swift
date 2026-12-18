@@ -11,8 +11,23 @@ struct NowPlayingPortraitArtwork: View {
     let image: PlatformImage?
     let isArtworkPage: Bool
     let isPlaying: Bool
+    /// Peak for the bounce played on mount, when this live card is
+    /// handed back after a committed swipe settles: that landing
+    /// feedback is gentler (1.02) than the default pop. Nil keeps
+    /// the default. Only the mount bounce uses it — later bounces
+    /// on the same mount (resume play, Reduce Motion off) always
+    /// use the default peak, so the softer landing never leaks
+    /// into unrelated playback feedback.
+    var mountBouncePeak: CGFloat? = nil
+
+    private static let defaultBouncePeak: CGFloat = 1.055
 
     @State private var bounceScale: CGFloat = 1
+    /// The first bounce task run belongs to the mount; every later
+    /// run is an `isPlaying` / Reduce Motion flip on the same
+    /// mount. Consumed even when the mount run does not bounce
+    /// (mounted paused), so a later resume still pops at default.
+    @State private var bounceTaskHasRun = false
 
     var body: some View {
         // The rectangle sets the (square) bounds; the cover fills it from an
@@ -67,11 +82,15 @@ struct NowPlayingPortraitArtwork: View {
     }
 
     private func animateBounce() async {
+        let peak = bounceTaskHasRun
+            ? Self.defaultBouncePeak
+            : (mountBouncePeak ?? Self.defaultBouncePeak)
+        bounceTaskHasRun = true
         resetBounce()
         guard shouldBounce else { return }
         await Task.yield()
         guard !Task.isCancelled else { return }
-        withAnimation(.easeOut(duration: 0.17)) { bounceScale = 1.055 }
+        withAnimation(.easeOut(duration: 0.17)) { bounceScale = peak }
         do { try await Task.sleep(for: .milliseconds(170)) }
         catch { return }
         guard !Task.isCancelled else { return }
