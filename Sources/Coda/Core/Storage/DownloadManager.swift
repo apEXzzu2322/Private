@@ -348,22 +348,26 @@ final class DownloadManager: ObservableObject {
             catalog.collections.removeAll { $0.id == owner }
             catalog.collections.append(.init(id: owner, name: name, tracks: tracks, savedAt: Date()))
         }
-        var existingIndexByTrack: [Int: Int] = [:]
-        existingIndexByTrack.reserveCapacity(catalog.jobs.count)
-        for (idx, job) in catalog.jobs.enumerated() where job.quality == quality {
-            if existingIndexByTrack[job.track.id] == nil { existingIndexByTrack[job.track.id] = idx }
+        // IDs, not indices: the await below lets other work remove jobs and
+        // shift every index, so each use re-looks-up by ID.
+        var existingIDByTrack: [Int: UUID] = [:]
+        existingIDByTrack.reserveCapacity(catalog.jobs.count)
+        for job in catalog.jobs where job.quality == quality {
+            if existingIDByTrack[job.track.id] == nil { existingIDByTrack[job.track.id] = job.id }
         }
         var seen: Set<Int> = []
         var resumableIDs: Set<UUID> = []
         for track in tracks where seen.insert(track.id).inserted {
-            if let i = existingIndexByTrack[track.id] {
+            if let jobID = existingIDByTrack[track.id], var i = index(jobID) {
                 catalog.jobs[i].owners.insert(owner)
                 if let pin, catalog.jobs[i].pin != pin, catalog.jobs[i].status != .complete {
                     // Another source was picked: the old address and its bytes no longer apply.
                     catalog.jobs[i].pin = pin
                     if catalog.jobs[i].status.canResume {
                         catalog.jobs[i].resetTransferState()
-                        try? await persistence.saveResumeData(nil, jobID: catalog.jobs[i].id)
+                        try? await persistence.saveResumeData(nil, jobID: jobID)
+                        guard let fresh = index(jobID) else { continue }
+                        i = fresh
                     }
                 }
                 let job = catalog.jobs[i]
@@ -617,7 +621,9 @@ final class DownloadManager: ObservableObject {
                 }
                 try? await persistence.saveResumeData(nil, jobID: jobID)
                 progress.values[jobID] = nil
-                catalog.jobs.remove(at: i)
+                // The awaits above may have removed/shifted jobs; the old
+                // index must never be reused for removal.
+                catalog.jobs.removeAll { $0.id == jobID }
             }
         }
         var succeeded = true

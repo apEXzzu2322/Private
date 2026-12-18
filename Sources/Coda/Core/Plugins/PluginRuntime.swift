@@ -257,8 +257,13 @@ final class PluginRuntime: @unchecked Sendable {
                 queue.async { [self] in
                     let id = nextCall
                     nextCall += 1
-                    box.id = id
                     calls[id] = { result in continuation.resume(with: result.mapError { $0 as Error }) }
+                    // Cancelled before the call even started: settle now
+                    // instead of invoking the plugin and hanging to timeout.
+                    if box.register(id) {
+                        finish(id, .failure(.host("cancelled", "cancelled")))
+                        return
+                    }
                     do { try start(id) } catch {
                         finish(id, .failure(error as? PluginError ?? .host("script", error.localizedDescription)))
                         return
@@ -267,13 +272,29 @@ final class PluginRuntime: @unchecked Sendable {
                 }
             }
         } onCancel: {
-            queue.async { [weak self] in
-                if let id = box.id { self?.finish(id, .failure(.host("cancelled", "cancelled"))) }
+            // onCancel runs on an arbitrary thread while `register` runs on
+            // the plugin queue; the lock inside the box orders the two.
+            if let id = box.cancel() {
+                queue.async { [weak self] in self?.finish(id, .failure(.host("cancelled", "cancelled"))) }
             }
         }
     }
 
-    private final class CallBox: @unchecked Sendable { var id: Int? }
+    /// Cancellation handshake between the cancelling thread and the plugin
+    /// queue. Exactly one side learns it must settle the call: `cancel`
+    /// returns the id when the call already started, otherwise `register`
+    /// reports the earlier cancellation when the call starts.
+    private final class CallBox: Sendable {
+        private let state = OSAllocatedUnfairLock<(id: Int?, cancelled: Bool)>(initialState: (nil, false))
+        /// Returns true when cancellation arrived first.
+        func register(_ id: Int) -> Bool {
+            state.withLock { $0.id = id; return $0.cancelled }
+        }
+        /// Returns the id to settle, or nil when not yet registered.
+        func cancel() -> Int? {
+            state.withLock { $0.cancelled = true; return $0.id }
+        }
+    }
 
     private func finish(_ id: Int, _ result: Result<JSONValue, PluginError>) {
         calls.removeValue(forKey: id)?(result)

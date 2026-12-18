@@ -29,7 +29,13 @@ final class IOSUpdater: NSObject, ObservableObject {
     @Published var showSheet = false
 
     private var downloadTask: URLSessionDownloadTask?
+    private var downloadSession: URLSession?
     private var progressContinuation: CheckedContinuation<URL, Error>?
+    /// Single-flight gates: a second check/download must not overwrite the
+    /// first one's phase or continuation (a leaked/double-resumed
+    /// CheckedContinuation traps).
+    private var isChecking = false
+    private var isDownloading = false
     /// Destination filename for the current download. Set on the main actor in
     /// `download(_:)` before the task starts, then read once from the download
     /// delegate queue — the download is single-flight, so this hand-off is safe.
@@ -38,9 +44,12 @@ final class IOSUpdater: NSObject, ObservableObject {
     func check(interactive: Bool) {
         // Keep a network update sheet from stealing input during transition UI tests.
         if !interactive && ProcessInfo.processInfo.environment["CODA_PLAYER_TRANSITION_DIAGNOSTICS"] == "1" { return }
+        guard !isChecking, !isDownloading else { if interactive { showSheet = true }; return }
+        isChecking = true
         phase = .checking
         if interactive { showSheet = true }
         Task {
+            defer { isChecking = false }
             do {
                 let latest = try await ReleaseChecker.latest()
                 if ReleaseChecker.isNewer(latest.version, than: ReleaseChecker.currentVersion) {
@@ -95,13 +104,16 @@ final class IOSUpdater: NSObject, ObservableObject {
     /// Files app under On My iPhone ▸ Coda), then open the share sheet so the
     /// user can Save to Files or hand it straight to a signing app.
     func download(_ release: ReleaseChecker.Release) {
+        guard !isDownloading else { return }
         guard let ipaURL = release.ipaURL else {
             openReleasePage(release)
             return
         }
+        isDownloading = true
         pendingDownloadFilename = "Coda-\(release.version).ipa"
         phase = .downloading(0)
         Task {
+            defer { isDownloading = false }
             do {
                 let localURL = try await downloadIPA(from: ipaURL)
                 phase = .readyToInstall(localURL)
@@ -120,12 +132,28 @@ final class IOSUpdater: NSObject, ObservableObject {
 
     private func downloadIPA(from url: URL) async throws -> URL {
         let session = URLSession(configuration: .default, delegate: self, delegateQueue: nil)
+        downloadSession = session
+        // A delegate session retains its delegate until invalidated; without
+        // this every download leaks a session (and keeps this object alive).
+        defer {
+            session.finishTasksAndInvalidate()
+            if downloadSession === session { downloadSession = nil }
+            downloadTask = nil
+        }
         return try await withCheckedThrowingContinuation { continuation in
             progressContinuation = continuation
             let task = session.downloadTask(with: url)
             downloadTask = task
             task.resume()
         }
+    }
+
+    /// Resume the download continuation exactly once, whichever delegate
+    /// callback (finish / error) arrives first.
+    private func settleDownload(_ result: Result<URL, Error>) {
+        guard let continuation = progressContinuation else { return }
+        progressContinuation = nil
+        continuation.resume(with: result)
     }
 
     /// Present the system share sheet for the downloaded IPA. This offers both
@@ -175,21 +203,21 @@ extension IOSUpdater: URLSessionDownloadDelegate {
             ?? FileManager.default.temporaryDirectory
         let dest = dir.appendingPathComponent(pendingDownloadFilename)
         try? FileManager.default.removeItem(at: dest)
-        let moved = (try? { try FileManager.default.moveItem(at: location, to: dest); return true }()) ?? false
-        let result = moved ? dest : location
+        // The temp file at `location` is deleted when this callback returns,
+        // so never hand it out: move, else copy, else fail.
+        let placed = (try? { try FileManager.default.moveItem(at: location, to: dest); return true }())
+            ?? (try? { try FileManager.default.copyItem(at: location, to: dest); return true }())
+            ?? false
         Task { @MainActor in
-            self.progressContinuation?.resume(returning: result)
-            self.progressContinuation = nil
+            if placed { self.settleDownload(.success(dest)) }
+            else { self.settleDownload(.failure(URLError(.cannotCreateFile))) }
         }
     }
 
     nonisolated func urlSession(_ session: URLSession, task: URLSessionTask,
                                 didCompleteWithError error: Error?) {
         guard let error else { return }
-        Task { @MainActor in
-            self.progressContinuation?.resume(throwing: error)
-            self.progressContinuation = nil
-        }
+        Task { @MainActor in self.settleDownload(.failure(error)) }
     }
 }
 
