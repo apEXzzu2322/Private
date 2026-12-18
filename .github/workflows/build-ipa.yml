@@ -53,6 +53,10 @@ jobs:
           test -d "$APP"
           mkdir -p dist "$RUNNER_TEMP/payload/Payload"
           cp -R "$APP" "$RUNNER_TEMP/payload/Payload/"
+          # 分轨引擎 MLX 的 Metal 内核必须随包；缺 metallib 时 MLX 首调硬失败，
+          # 宁可构建失败也不发引擎假可用的包。
+          echo "metallib in app:"; find "$APP" -name '*.metallib' -print
+          test -n "$(find "$APP" -name '*.metallib' -print -quit)"
           (cd "$RUNNER_TEMP/payload" && zip -qry "$GITHUB_WORKSPACE/dist/Coda-iOS-${{ inputs.version }}.ipa" Payload)
           ls -lh dist/
 

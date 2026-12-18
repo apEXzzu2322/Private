@@ -1,8 +1,7 @@
 import CodaCore
 
 #if os(macOS)
-// AutoMix stem separation (StemKit/MLX) is archived under
-// Archive/StemSeparation and no separator is installed: every hand-over
-// plays its whole-mix form.
+// 分轨引擎注入（StemKit/MLX）；metallib 缺失时明确降级，不影响播放。
+AIStemEngineSetup.install()
 CodaApp.main()
 #endif

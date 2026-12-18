@@ -5,17 +5,10 @@
 // `Archive/StemSeparation` 的 `StemSeparation.install` 同一思路），CodaCore
 // 保持 MLX-free。
 //
-// 为什么本版不直接恢复 StemKit + mlx-swift：
-// - mlx-swift 0.30.6 的最低平台是 iOS 17，本 app 部署目标 iOS 16（iPadOS
-//   16 真机仍在用）；把依赖加进 Package.swift 会让整个 iOS 构建因平台
-//   版本不符失败，等于为分轨拖垮全部功能，违反严格隔离。
-// - MLX 的 Metal 内核靠 Xcode 编译 mlx.metallib 并随包签名；当前无 Xcode
-//   环境无法确证未签名 IPA 里 metallib 的打包/重签名结果。
-// 因此本版做完整接线（模型按需下载 + SHA 校验、本地文件前提、分块分离
-// 管线、独立双轨引擎、导出、全部异常状态），分离器未注入时明确显示
-// 「当前构建未包含分离引擎」，绝不假装可用。日后恢复 StemKit 时只需在
-// 启动处 `AIStemSeparatorRegistry.install(...)` 注入一个适配器，其余
-// 管线零改动。
+// 引擎已恢复：部署目标升 iOS 17，StemKit + mlx-swift 0.30.6 由
+// AIStemEngineSetup 在启动时注入（CodaCore 里唯一 import StemKit 的
+// 文件）。metallib 缺失 / 非 arm64 时仍明确降级显示「当前构建未包含
+// 分离引擎」，绝不假装可用，也不影响其他功能。
 import Foundation
 
 /// 人声模型清单。镜像归档 `StemModelDownloader` / StemKit `ModelStore`
