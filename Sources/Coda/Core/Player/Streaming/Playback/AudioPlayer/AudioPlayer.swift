@@ -823,30 +823,32 @@ open class AudioPlayer {
         rateNode.bypass = abs(rateNode.rate - 1.0) <= 0.001
         if rateNode.engine == nil { audioEngine.attach(rateNode) }
 
-        // Explicit format everywhere: `nil` negotiates from the nodes'
-        // current (possibly hardware/default) formats, which can disagree
-        // with the manual-rendering input format and trap on connect.
-        audioEngine.connect(audioEngine.inputNode, to: rateNode, format: outputAudioFormat)
-        audioEngine.connect(rateNode, to: audioEngine.mainMixerNode, format: outputAudioFormat)
+        // Connect with `nil` so the engine negotiates each node's canonical
+        // (non-interleaved) format. `outputAudioFormat` is interleaved PCM
+        // for the manual-rendering input/render pipeline; passing it here
+        // makes AVAudioEngine reject the connection with an NSException
+        // (format not accepted by TimePitch/EQ/mainMixer) on first play.
+        audioEngine.connect(audioEngine.inputNode, to: rateNode, format: nil)
+        audioEngine.connect(rateNode, to: audioEngine.mainMixerNode, format: nil)
     }
 
     private func reattachCustomNodes() {
-        audioEngine.connect(audioEngine.inputNode, to: rateNode, format: outputAudioFormat)
+        audioEngine.connect(audioEngine.inputNode, to: rateNode, format: nil)
 
         if !customAttachedNodes.isEmpty {
             if let first = customAttachedNodes.first {
-                audioEngine.connect(rateNode, to: first, format: outputAudioFormat)
+                audioEngine.connect(rateNode, to: first, format: nil)
             }
             for index in 0 ..< customAttachedNodes.count - 1 {
                 let current = customAttachedNodes[index]
                 let next = customAttachedNodes[index + 1]
-                audioEngine.connect(current, to: next, format: outputAudioFormat)
+                audioEngine.connect(current, to: next, format: nil)
             }
             if let last = customAttachedNodes.last {
-                audioEngine.connect(last, to: audioEngine.mainMixerNode, format: outputAudioFormat)
+                audioEngine.connect(last, to: audioEngine.mainMixerNode, format: nil)
             }
         } else {
-            audioEngine.connect(rateNode, to: audioEngine.mainMixerNode, format: outputAudioFormat)
+            audioEngine.connect(rateNode, to: audioEngine.mainMixerNode, format: nil)
         }
     }
 
