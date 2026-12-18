@@ -261,7 +261,26 @@ struct NowPlayingView: View {
             if reduced { buttonSkipTransition.cancel() }
         }
         .onChange(of: motionCover.isReady(for: player.currentTrack)) { ready in
-            if ready { buttonSkipTransition.noteMotionReady() }
+            if ready {
+                buttonSkipTransition.noteMotionReady()
+                // The artwork load landed while this cover was
+                // prerolling, so `noteSettledBackdrop` held the
+                // previous song's backdrop and never re-ran after
+                // the reveal; record the settled inputs now, or
+                // the next known-motion skip would hold a backdrop
+                // from two songs ago.
+                if let artworkImage {
+                    noteSettledBackdrop(image: artworkImage, colors: colors)
+                }
+            }
+        }
+        .onChange(of: motionCover.phase) { phase in
+            // Same stale-hold after a timeout/failure release
+            // (no ready edge ever fires): settling back to the
+            // still cover makes this song the held backdrop.
+            if phase == .idle, let artworkImage {
+                noteSettledBackdrop(image: artworkImage, colors: colors)
+            }
         }
         .onChange(of: portraitShowsArtwork) { shows in
             if !shows, buttonSkipTransition.isMotionPulse {
@@ -1135,6 +1154,19 @@ struct NowPlayingView: View {
                     ? frozen!.direction < 0 && frozen!.incoming != nil
                         && motionCover.knownMotion(for: player.currentTrack)
                     : motionCover.knownMotion(for: swipeNextTrack))
+            // A swipe already landed this song's sharp still card:
+            // the dynamic -> static release must not hide it at
+            // landing and re-frost it (the frost crosses underneath
+            // the card instead). Button/auto-advance landings have
+            // no shown card and keep the full frost exchange, and
+            // a found video's takeover still frosts the card out.
+            let swipeLandedStill = stillCoverShownTrackKey
+                == player.currentTrack?.identityKey
+                && !motionCover.knownMotion(for: player.currentTrack)
+                && (motionCover.phase == .holdingOutgoing
+                    || motionCover.phase == .releasing)
+            let stillOverride = swipeLandedStill
+                ? nil : motionCover.stillCardOverride
             // The card keeps its full layout size while paused and
             // shrinks by transform inside `PortraitSwipeableArtwork`
             // (0.74 scale, same smooth 0.48): animating the frame /
@@ -1158,9 +1190,9 @@ struct NowPlayingView: View {
                                          previousMotionKnown: previousMotionKnown,
                                          nextMotionKnown: nextMotionKnown,
                                          stillOverrideProgress: expanded
-                                             ? motionCover.stillCardOverride?.progress : nil,
-                                         stillOverrideFadesOut: motionCover
-                                             .stillCardOverride?.fadesOut ?? false)
+                                             ? stillOverride?.progress : nil,
+                                         stillOverrideFadesOut: stillOverride?
+                                             .fadesOut ?? false)
                 if expanded {
                     // Button-skip frost over the cover layer; the
                     // paused 0.74 shrink multiplies inside it.

@@ -144,12 +144,14 @@ struct StudioTuningAdvancedPresentation<CardContent: View>: ViewModifier {
     private func card(in proxy: GeometryProxy) -> some View {
         // 左右只留 12pt 小边距；大屏封顶宽度居中，拉杆不被拉得过散。
         let width = min(max(proxy.size.width - 24, 0), 620)
-        // 高度占页面大半，顶部留一截毛玻璃背景可点按关闭；横屏/小屏
-        // 按比例缩，内容内部滚动，不裁切。
-        let height = min(max(proxy.size.height * 0.88, 0), 780)
         // 底部浮起小边距；若页面底部还有播放栏等 chrome 占着安全区，
         // 再往上让开，避免大卡被 chrome 压住。
         let bottomMargin = 12 + max(0, proxy.safeAreaInsets.bottom - 34)
+        // 高度占页面大半，顶部留一截毛玻璃背景可点按关闭；横屏/小屏
+        // 按比例缩，内容内部滚动，不裁切。底部让开 chrome 后高度
+        // 还要再钳一层，否则横屏小高时卡顶会溢出页面、抓手被裁。
+        let height = min(max(proxy.size.height * 0.88, 0), 780,
+                         max(proxy.size.height - bottomMargin - 24, 0))
         let shape = RoundedRectangle(cornerRadius: 32, style: .continuous)
         return VStack(spacing: 0) {
             cardHeader

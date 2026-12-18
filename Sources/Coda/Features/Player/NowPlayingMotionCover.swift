@@ -196,7 +196,10 @@ final class MotionCoverModel: ObservableObject {
         case .holdingOutgoing: return (0, false)
         case .releasing: return (revealProgress, false)
         case .holding: return stillReleased ? (0, false) : nil
-        case .crossing: return stillReleased ? (revealProgress, true) : nil
+        // Keep it hidden through the crossing: fading it out
+        // from the reveal would first pop it fully opaque (the
+        // hold above had it at 0) over the clearing frost.
+        case .crossing: return stillReleased ? (0, false) : nil
         case .idle, .takeoverWaiting: return nil
         }
     }
