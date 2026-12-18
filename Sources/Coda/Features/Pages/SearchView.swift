@@ -355,6 +355,10 @@ struct SearchView: View {
     /// returns nothing, and without a rerun the chips stay empty for
     /// the whole session even after registration redraws the row.
     @State private var keywordReloadToken = 0
+    /// A registry change arrived while this page was parked: reload on
+    /// entry instead of invoking the (possibly just-updated) plugin
+    /// from a hidden page on every re-registration.
+    @State private var keywordReloadPending = false
     @FocusState private var searchFocused: Bool
     @Binding private var focusRequested: Bool
     /// Bumped by the tab bar each time the search tab is entered from another
@@ -420,14 +424,22 @@ struct SearchView: View {
         .appTabRootNavigationTitle(String(localized: "搜索"))
         .onChange(of: mode.searchProviders) { session.platformsChanged(to: $0) }
         .onReceive(NotificationCenter.default.publisher(for: PlatformRegistry.didChange)) { _ in
+            // Plugin updates unregister/re-register every source; the
+            // parked search page must not fire a plugin call per post.
+            #if os(iOS)
+            if isMainTabVisible { keywordReloadToken += 1 } else { keywordReloadPending = true }
+            #else
             keywordReloadToken += 1
+            #endif
         }
         .onPageVisibilityChange { visible in
             // Entering the tab with an empty field and no chips retries
             // the load (launch-time failure, offline, plugin just
             // registered); with chips shown this never fires a reload.
-            if visible, searchKeywords.isEmpty,
-               searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if visible, keywordReloadPending
+                || (searchKeywords.isEmpty
+                    && searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
+                keywordReloadPending = false
                 keywordReloadToken += 1
             }
         }

@@ -64,6 +64,7 @@ struct LibraryAccountHeader: View {
     /// The labeled rows' natural widths, read off `shortcutRulers`.
     @State private var fullRowWidth: CGFloat = .infinity
     @State private var mainRowWidth: CGFloat = .infinity
+    @State private var adoptTask: Task<Void, Never>?
 
     /// The avatar's side, which is also the right column's height: the platform
     /// line sits on the avatar's top edge and the shortcuts on its bottom edge.
@@ -101,7 +102,10 @@ struct LibraryAccountHeader: View {
         var queue = rotated[...]
         let order = mode.order.map { cycle.contains($0) ? queue.removeFirst() : $0 }
         withAnimation(Self.cycleSpring) { mode.setOrder(order) }
-        Task { await adoptBaseUntilSettled() }
+        // Coalesce bursts: one waiter adopting the final front platform,
+        // not one 60-second retry loop per swipe.
+        adoptTask?.cancel()
+        adoptTask = Task { await adoptBaseUntilSettled() }
     }
 
     /// `adoptBase` stands down while another switch is in flight, and a base
@@ -112,6 +116,7 @@ struct LibraryAccountHeader: View {
     /// only when no switch is running and adoption plainly cannot move.
     private func adoptBaseUntilSettled() async {
         for _ in 0..<120 {
+            if Task.isCancelled { return }
             if AggregateMode.shared.providers.first == AccountStore.shared.provider { return }
             if MusicAccountManager.shared.isSwitching {
                 try? await Task.sleep(nanoseconds: 500_000_000)

@@ -243,6 +243,10 @@ extension ScriptPlatform {
     var sessionProfile: PlatformProfile? { profile }
 
     private func pushSession(_ member: String, _ arguments: JSONValue...) {
+        // Only the latest session matters; chaining every switch behind
+        // all previous invokes let rapid account/plugin switches pile
+        // up behind one hung call and block every later plugin call.
+        sessionUpdate?.cancel()
         let previous = sessionUpdate
         let runtime = runtime, id = source.id
         let has = has("auth@1", member)

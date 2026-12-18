@@ -535,14 +535,21 @@ final class AggregateRoamingService: ObservableObject {
         queueObservation = Publishers.CombineLatest4(
             player.$currentIndex, player.$queue, player.$shuffledQueue, player.$playNextList
         )
-        .sink { [weak self, weak player] _, _, _, _ in
+        .sink { [weak self, weak player] currentIndex, queue, shuffledQueue, playNextList in
+            // @Published fires in willSet: use the passed new values,
+            // re-reading the player here sees the pre-change queue and
+            // the refill trigger is missed (or fired for a dead session).
             guard let self, let player, self.isActiveSession, !self.isLoading,
                   Date() >= self.refillCooldownUntil,
-                  player.currentIndex >= 0 else { return }
-            let remaining = max(0, player.activeQueue.count - player.currentIndex - 1)
-                + player.playNextList.count
+                  currentIndex >= 0 else { return }
+            let activeCount = player.shuffleEnabled ? shuffledQueue.count : queue.count
+            let remaining = max(0, activeCount - currentIndex - 1) + playNextList.count
             guard remaining <= Self.refillThreshold else { return }
-            Task { @MainActor in await self.appendMore(to: player, automatic: true) }
+            let generation = self.sessionGeneration
+            Task { @MainActor in
+                guard self.isActiveSession, generation == self.sessionGeneration else { return }
+                await self.appendMore(to: player, automatic: true)
+            }
         }
     }
 
@@ -704,27 +711,6 @@ final class AggregateRoamingService: ObservableObject {
             group.cancelAll()
             return first ?? []
         }
-    }
-
-    ) async -> [Track] {
-        // Platforms answer side by side; a slow one never holds back the
-        // rest, and bucket order stays the user's platform order.
-        var buckets = [[Track]](repeating: [], count: providers.count)
-        await withTaskGroup(of: (Int, [Track]).self) { group in
-            for (index, provider) in providers.enumerated() {
-                let mode = roamingMode(for: provider)
-                group.addTask { @MainActor in (index, await self.fetchTracks(for: provider, mode: mode)) }
-            }
-            for await (index, tracks) in group where !tracks.isEmpty {
-                buckets[index] = tracks.shuffled()
-            }
-        }
-        return Self.interleaveAndDeduplicate(
-            buckets: buckets,
-            excludingIdentityKeys: excludingIdentityKeys,
-            excludingSignatures: excludingSignatures,
-            limit: 60
-        )
     }
 
     private func fetchTracks(for provider: MusicProvider, mode: PlatformRoamingMode) async -> [Track] {
