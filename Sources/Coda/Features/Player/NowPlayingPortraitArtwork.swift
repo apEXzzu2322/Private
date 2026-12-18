@@ -41,8 +41,12 @@ struct NowPlayingPortraitArtwork: View {
                 }
             }
         .scaleEffect(bounceScale)
+        // Static radius/offset, opacity-only change: animating the
+        // shadow radius re-blurred this large card every frame of
+        // the pause/play resize. The caller's smooth 0.48 (keyed
+        // on isPlaying) now drives the opacity in sync with the
+        // 0.74 scale; the header mini cover's shadow stays 0.
         .shadow(color: .black.opacity(shadowOpacity), radius: shadowRadius, y: shadowOffset)
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.3), value: isPlaying)
         .task(id: shouldBounce) { await animateBounce() }
         .onChange(of: reduceMotion) { reduced in
             if reduced { resetBounce() }
@@ -51,8 +55,10 @@ struct NowPlayingPortraitArtwork: View {
 
     private var shouldBounce: Bool { isArtworkPage && isPlaying && !reduceMotion }
     private var shadowOpacity: Double { isArtworkPage ? (isPlaying ? 0.34 : 0.18) : 0 }
-    private var shadowRadius: CGFloat { isArtworkPage ? (isPlaying ? 26 : 14) : 0 }
-    private var shadowOffset: CGFloat { isArtworkPage ? (isPlaying ? 15 : 8) : 0 }
+    // Radius/offset no longer switch with isPlaying (see above);
+    // they scale down with the paused card instead.
+    private var shadowRadius: CGFloat { isArtworkPage ? 26 : 0 }
+    private var shadowOffset: CGFloat { isArtworkPage ? 15 : 0 }
 
     private func resetBounce() {
         var transaction = Transaction(animation: nil)

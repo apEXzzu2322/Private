@@ -899,17 +899,28 @@ struct NowPlayingView: View {
             let suppressStill = motionCoverEnabled
                 && stillCoverShownTrackKey != player.currentTrack?.identityKey
                 && motionCover.suppressesStillCover(for: player.currentTrack)
+            // The card keeps its full layout size while paused and
+            // shrinks by transform inside `PortraitSwipeableArtwork`
+            // (0.74 scale, same smooth 0.48): animating the frame /
+            // card width instead relaid out and resampled the large
+            // cover and re-blurred its shadow every frame, which is
+            // what made pause/play stutter. `displayedFrame` still
+            // sizes the container so the expanded <-> header travel
+            // starts from the paused size exactly as before; the
+            // fixed-size card simply overflows it, centered, and
+            // the container snap on pause/play is invisible because
+            // its center never moves. No isPlaying animation here:
+            // it would animate this frame again. The scale/shadow
+            // animation lives inside `PortraitSwipeableArtwork`.
             PortraitSwipeableArtwork(model: artworkSwipeOffset, image: artworkImage,
                                      identityKey: player.currentTrack?.identityKey,
                                      isArtworkPage: expanded, isPlaying: player.isPlaying,
-                                     cardWidth: displayedFrame.width,
+                                     cardWidth: frame.width,
                                      motionReady: expanded && motionReady,
                                      suppressStill: expanded && suppressStill)
                 .frame(width: displayedFrame.width, height: displayedFrame.height)
                 .position(x: displayedFrame.midX, y: displayedFrame.midY)
                 .animation(PortraitPageMotion.artwork(reduced: reducePlayerMotion), value: expanded)
-                .animation(reducePlayerMotion ? nil : PortraitPageMotion.smooth(duration: 0.48),
-                           value: player.isPlaying)
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
         }
@@ -2966,6 +2977,7 @@ private struct DesktopPlayerHandle: View {
 /// progress (see `ArtworkSwipeCards.motionCoverReady`).
 private struct PortraitSwipeableArtwork: View {
     @ObservedObject var model: ArtworkSwipeOffsetModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let image: PlatformImage?
     let identityKey: String?
     let isArtworkPage: Bool
@@ -2976,13 +2988,23 @@ private struct PortraitSwipeableArtwork: View {
 
     var body: some View {
         if isArtworkPage {
+            // Paused shrink is transform-only: current and neighbour
+            // cards scale to 0.74 around their own centers (offsets
+            // and page spacing untouched, so swipe geometry is the
+            // same as the old layout shrink), and the shadow keeps
+            // a static radius/offset — only its opacity eases, so
+            // no per-frame shadow re-blur. The radius/offset scale
+            // with the card, landing softer than the old paused
+            // 14/8 while the opacity still lightens to 0.18.
             ArtworkSwipeCardsLayer(
                 model: model,
                 cardSize: cardWidth,
                 cornerRadius: 12,
                 shadowOpacity: isPlaying ? 0.34 : 0.18,
-                shadowRadius: isPlaying ? 26 : 14,
-                shadowY: isPlaying ? 15 : 8,
+                shadowRadius: 26,
+                shadowY: 15,
+                neighborBaseScale: isPlaying ? 1 : 0.74,
+                currentBaseScale: isPlaying ? 1 : 0.74,
                 motionCoverReady: motionReady,
                 stillSuppressed: suppressStill,
                 liveImage: image,
@@ -2992,6 +3014,8 @@ private struct PortraitSwipeableArtwork: View {
                                           isPlaying: isPlaying)
             }
             .animation(.easeInOut(duration: 0.35), value: motionReady || suppressStill)
+            .animation(reduceMotion ? nil : PortraitPageMotion.smooth(duration: 0.48),
+                       value: isPlaying)
         } else {
             NowPlayingPortraitArtwork(image: image, isArtworkPage: false,
                                       isPlaying: isPlaying)

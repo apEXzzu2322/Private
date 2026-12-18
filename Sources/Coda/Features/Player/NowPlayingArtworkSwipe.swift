@@ -670,6 +670,12 @@ struct ArtworkSwipeCards<Current: View>: View, Animatable {
     let shadowY: CGFloat
     /// Scale of an adjacent card once centered (paused shrink).
     var neighborBaseScale: CGFloat = 1
+    /// Resting scale of the current card (paused shrink), applied
+    /// as a transform around its own center so the pause/play
+    /// resize never relayouts the card or moves the trio offsets.
+    /// Covers the frozen outgoing card too, since it renders in
+    /// the current slot. Default 1 keeps other layouts unchanged.
+    var currentBaseScale: CGFloat = 1
     /// A motion cover owns the page at rest: the still current card
     /// fades in only as a swipe pulls it away from center.
     var motionCoverReady: Bool = false
@@ -717,7 +723,7 @@ struct ArtworkSwipeCards<Current: View>: View, Animatable {
                     .offset(x: offset - pageWidth)
             }
             current()
-                .scaleEffect(1 - 0.02 * progress)
+                .scaleEffect(currentBaseScale * (1 - 0.02 * progress))
                 .blur(radius: currentBlur)
                 .opacity(motionCoverReady || stillSuppressed
                     ? Double(progress)
@@ -793,6 +799,8 @@ struct ArtworkSwipeCardsLayer<Current: View>: View {
     let shadowRadius: CGFloat
     let shadowY: CGFloat
     var neighborBaseScale: CGFloat = 1
+    /// See `ArtworkSwipeCards.currentBaseScale`.
+    var currentBaseScale: CGFloat = 1
     var motionCoverReady: Bool = false
     var stillSuppressed: Bool = false
     let liveImage: PlatformImage?
@@ -823,6 +831,7 @@ struct ArtworkSwipeCardsLayer<Current: View>: View {
             shadowRadius: shadowRadius,
             shadowY: shadowY,
             neighborBaseScale: drawnNeighborScale ?? neighborBaseScale,
+            currentBaseScale: currentBaseScale,
             motionCoverReady: motionCoverReady,
             stillSuppressed: stillSuppressed,
             presentationBox: model,
