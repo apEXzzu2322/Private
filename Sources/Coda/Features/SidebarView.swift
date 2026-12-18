@@ -882,7 +882,8 @@ struct AccountSwitcherGlassPill: View {
     private var platformLabel: String {
         #if os(iOS)
         if UIDevice.current.userInterfaceIdiom == .pad,
-           !aggregateMode.browsingProviders.isEmpty {
+           !aggregateMode.browsingProviders.isEmpty,
+           aggregateMode.browsingProviders.count <= 3 {
             return aggregateMode.browsingProviders.map(\.shortName).joined(separator: " · ")
         }
         #endif
@@ -908,12 +909,17 @@ struct AccountSwitcherGlassPill: View {
                         .frame(width: height - 14, height: height - 14)
                         .accessibilityHidden(true)
                 }
+                // No maxWidth frame here: it stretched the pill to a
+                // fixed 260pt of mostly empty glass, which in iPad
+                // portrait reached the centered page title (音乐库)
+                // and covered it. The label is capped to three short
+                // names above, so hugging the content stays compact
+                // in both orientations.
                 Text(platformLabel)
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
-                    .truncationMode(.tail)
-                    .frame(maxWidth: showsPlatformMarks ? 260 : nil, alignment: .leading)
+                    .fixedSize(horizontal: true, vertical: false)
                 if accountManager.isSwitching {
                     ProgressView().controlSize(.mini).frame(width: 12, height: 12)
                 } else {
