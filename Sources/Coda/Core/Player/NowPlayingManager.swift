@@ -78,9 +78,9 @@ final class NowPlayingManager {
     private var stagedStaticTimeoutTask: Task<Void, Never>?
     /// The static 3:4 artwork currently backing the Lock Screen
     /// (or, mid-transition, its destination): the source frame a
-    /// track-change transition slides out. Cleared whenever a
+    /// track-change transition frosts over. Cleared whenever a
     /// motion video or no artwork owns the slot, so a transition
-    /// never slides out a cover that is not on screen.
+    /// never starts from a cover that is not on screen.
     private struct PublishedStaticLockScreen {
         let trackID: Int
         let preview: UIImage
@@ -88,6 +88,14 @@ final class NowPlayingManager {
         let coverIdentifier: String
     }
     private var publishedStaticLockScreen: PublishedStaticLockScreen?
+    /// Direction of the latest track change, captured in
+    /// `updateMetadata` while the queue state that produced it is
+    /// still readable, for the transition encode that may commit
+    /// much later (slow cover, motion lookup). Same-track
+    /// refreshes keep it; a change whose direction cannot be told
+    /// apart records `neutral`.
+    private var pendingTransitionDirection:
+        LockScreenArtworkTransitionDirection = .neutral
     /// Transition encode in flight for a staged cover, identified
     /// by the staged artwork's id so a superseded encode can tell
     /// it no longer owns the commit.
@@ -300,6 +308,16 @@ final class NowPlayingManager {
             && representedTrack?.album.picUrl == track.album.picUrl
             && info[MPMediaItemPropertyArtwork] != nil
         let previousInfo = info
+        #if os(iOS)
+        if let previous = representedTrack {
+            if previous.id != track.id {
+                pendingTransitionDirection = transitionDirection(
+                    from: previous, to: track)
+            }
+        } else {
+            pendingTransitionDirection = .neutral
+        }
+        #endif
         metadataTrackID = track.id
         representedTrack = track
         #if os(iOS)
@@ -602,6 +620,7 @@ final class NowPlayingManager {
         stagedStaticTimeoutTask = nil
         cancelTransitionWork()
         publishedStaticLockScreen = nil
+        pendingTransitionDirection = .neutral
         staticOutcome = .notApplicable
         dynamicOutcome = .notApplicable
         if #available(iOS 26.0, *) {
@@ -851,7 +870,7 @@ final class NowPlayingManager {
         lockScreenArtworkRequest = nil
         staticTallGeneration = nil
         // No static tall artwork on screen any more: no transition
-        // may slide out from it, and a pending settle must not
+        // may start from it, and a pending settle must not
         // republish it after this removal.
         cancelTransitionWork()
         publishedStaticLockScreen = nil
@@ -1006,6 +1025,68 @@ final class NowPlayingManager {
         commitStagedStaticArtwork(generation: generation)
     }
 
+    #if os(iOS)
+    /// Direction of a track change, read from the queue state at
+    /// the moment `updateMetadata` runs (the player has already
+    /// moved: `currentTrack`/`currentIndex` describe the new
+    /// song). Conservative by design — anything ambiguous is
+    /// `neutral` (the directionless frost fade) rather than a
+    /// guessed cue that could read backwards:
+    /// - FM only ever advances, so an FM change is `next`.
+    /// - A play-next/inserted song leaves `currentIndex` pointing
+    ///   at the previous song; that step is also `next`.
+    /// - Otherwise the queue-index change decides, with
+    ///   repeat-all wrap at either end counting as the step that
+    ///   wraps (a two-song repeat-all queue wraps both ways, so
+    ///   it is ambiguous and stays neutral).
+    /// - A previous song occurring more than once in the queue
+    ///   only counts when exactly one side is adjacent.
+    /// - A previous song no longer in the queue (jumped away
+    ///   from a play-next song, a replaced queue) is neutral.
+    private func transitionDirection(
+        from previous: Track, to track: Track
+    ) -> LockScreenArtworkTransitionDirection {
+        guard let player, player.currentTrack?.id == track.id else {
+            return .neutral
+        }
+        if player.isFMMode { return .next }
+        let queue = player.activeQueue
+        let index = player.currentIndex
+        guard queue.indices.contains(index) else { return .neutral }
+        guard queue[index].id == track.id else {
+            return queue[index].id == previous.id ? .next : .neutral
+        }
+        let wraps = player.repeatMode == .all && queue.count > 2
+        let previousIndices = queue.indices.filter {
+            queue[$0].id == previous.id
+        }
+        if previousIndices.count == 1,
+           let previousIndex = previousIndices.first {
+            if previousIndex == index { return .neutral }
+            if player.repeatMode == .all, queue.count == 2 {
+                return .neutral
+            }
+            if wraps, index == 0, previousIndex == queue.count - 1 {
+                return .next
+            }
+            if wraps, index == queue.count - 1, previousIndex == 0 {
+                return .previous
+            }
+            return index > previousIndex ? .next : .previous
+        }
+        let nextCandidate = (index > 0
+                && queue[index - 1].id == previous.id)
+            || (wraps && index == 0
+                && queue[queue.count - 1].id == previous.id)
+        let previousCandidate = (index + 1 < queue.count
+                && queue[index + 1].id == previous.id)
+            || (wraps && index == queue.count - 1
+                && queue[0].id == previous.id)
+        guard nextCandidate != previousCandidate else { return .neutral }
+        return nextCandidate ? .next : .previous
+    }
+    #endif
+
     /// Commits a prepared still cover. On a track change with the
     /// previous song's static fullscreen artwork still held, the
     /// cover first goes through the transition encode: the held
@@ -1048,7 +1129,8 @@ final class NowPlayingManager {
         // Covers only: no title/artist is drawn into the video.
         let spec = LockScreenArtworkTransitionSpec(
             fromPreviewData: published.previewData,
-            toPreviewData: staged.previewData)
+            toPreviewData: staged.previewData,
+            direction: pendingTransitionDirection)
         let fromPreview = published.preview
         transitionEncodeStagedID = staged.id
         transitionEncodeTask = Task(priority: .userInitiated) { [weak self] in
@@ -1141,7 +1223,7 @@ final class NowPlayingManager {
             info.removeValue(forKey: MPNowPlayingInfoProperty1x1AnimatedArtwork)
         }
         // The destination is the source frame for a further skip
-        // during the animation: the next transition slides out
+        // during the animation: the next transition frosts over
         // from this cover, not the one before it.
         publishedStaticLockScreen = PublishedStaticLockScreen(
             trackID: staged.trackID, preview: staged.preview,
@@ -1340,9 +1422,14 @@ final class NowPlayingManager {
             // instead of holding the old cover through an encode.
             // Same guards as the commit path; a wrong guess only
             // wastes this one short encode, and the cache key
-            // (the two covers) can never match a different
-            // switch. Skipped when a motion video owns the slot
-            // (no static source frame) or covers are identical.
+            // (the two covers plus direction) can never match a
+            // different switch. The pre-warm is always the
+            // next-direction variant: a previous skip between the
+            // same covers misses this cache entry and encodes its
+            // own direction at commit (or falls back to the static
+            // publish on the encode timeout), never playing this
+            // one backwards. Skipped when a motion video owns the
+            // slot (no static source frame) or covers are identical.
             guard let published = self.publishedStaticLockScreen,
                   published.trackID == current.id,
                   published.trackID != next.id,
@@ -1351,7 +1438,8 @@ final class NowPlayingManager {
                   !UIAccessibility.isReduceMotionEnabled else { return }
             let spec = LockScreenArtworkTransitionSpec(
                 fromPreviewData: published.previewData,
-                toPreviewData: previewData)
+                toPreviewData: previewData,
+                direction: .next)
             _ = try? await LockScreenArtworkStore.shared
                 .prepareTransition(spec: spec)
         }

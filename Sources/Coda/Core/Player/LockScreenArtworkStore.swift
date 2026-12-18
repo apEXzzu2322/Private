@@ -242,11 +242,16 @@ actor LockScreenArtworkStore {
     nonisolated static func transitionIdentifier(
         spec: LockScreenArtworkTransitionSpec
     ) -> String {
+        // v3: frost transition with a direction cue, replacing
+        // the v2 slide; the direction is part of the key, so a
+        // pre-warmed next-direction video is never served for a
+        // previous skip between the same covers (that encodes its
+        // own, or falls back to the static publish on timeout).
         // v2: 60fps, no title/artist drawn into the video (v1 files
-        // carry the text and must never be served again), so the
-        // key is the two covers only — the same cover pair is the
-        // same transition whichever songs carry them.
-        var identity = Data("3x4-transition-1080x1440-h264-v2-60fps".utf8)
+        // carry the text and must never be served again).
+        var identity = Data(
+            ("3x4-transition-1080x1440-h264-v3-60fps-frost-"
+                + spec.direction.cacheKeyComponent).utf8)
         identity.append(spec.fromPreviewData)
         identity.append(spec.toPreviewData)
         return SHA256.hash(data: identity)

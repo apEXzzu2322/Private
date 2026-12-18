@@ -18,20 +18,47 @@ import Vision
 /// Static covers only: cropped to 3:4 around a face/saliency
 /// anchor (Vision, below) and encoded as a two-frame, one-second
 /// H.264 loop (two identical frames, no invented motion).
-///
+
+/// Which way the track change went, for the transition's subtle
+/// scale/shift cues. `neutral` is the directionless frost fade,
+/// used whenever the direction cannot be told apart (a jump to an
+/// unrelated song, a repeated song on both sides, …) rather than
+/// guessing a direction that might read backwards.
+enum LockScreenArtworkTransitionDirection {
+    case next
+    case previous
+    case neutral
+
+    /// Part of the transition cache key: the same cover pair in a
+    /// different direction is a different video, so a pre-warmed
+    /// next-direction encode can never be served for a previous
+    /// skip (or vice versa).
+    var cacheKeyComponent: String {
+        switch self {
+        case .next: return "next"
+        case .previous: return "previous"
+        case .neutral: return "neutral"
+        }
+    }
+}
+
 /// One track-change transition to encode: the previous song's 3:4
 /// preview (the video's first frame, so the published preview image
-/// matches it) sliding out left with blur while the next song's
-/// preview slides in from the right sharpening, background colour
-/// crossfading between the covers' average colours. No title or
-/// artist is drawn into the video — the cover carries no text; the
-/// song name lives only on the system's own playback card. The last
-/// frame is the new cover full-frame; it is held (sparse identical
-/// frames) until the manager swaps in the plain static artwork, so
-/// the loop point is ~12s out and normally never reached.
+/// matches it) frosts over — heavy blur, darkened, desaturated —
+/// peaking mid-transition, while the new song's preview fades in
+/// behind the frost blurred and gradually clears as the frost
+/// lifts. Next/previous add a slight scale-and-shift settle (see
+/// `transitionFrame`); neutral is the plain frost fade. No title
+/// or artist is drawn into the video — the cover carries no text;
+/// the song name lives only on the system's own playback card. The
+/// last frame is the new cover full-frame; it is held (sparse
+/// identical frames) until the manager swaps in the plain static
+/// artwork, so the loop point is ~12s out and normally never
+/// reached.
 struct LockScreenArtworkTransitionSpec {
     let fromPreviewData: Data
     let toPreviewData: Data
+    let direction: LockScreenArtworkTransitionDirection
 }
 
 /// Everything here runs on iOS 26 only (the feature's availability gate),
@@ -124,14 +151,14 @@ actor LockScreenArtworkVideoEncoder {
 
     /// Track-change transition video. 1080×1440 at 60fps for 0.9s
     /// (55 frames): the Lock Screen is a 120Hz surface on current
-    /// phones, and 30fps full-frame sliding read as judder, so the
-    /// frame rate — not the resolution, which motion+blur hides and
+    /// phones, and 30fps full-frame crossfades read as judder, so
+    /// the frame rate — not the resolution, which blur hides and
     /// the settle swap restores — is where the budget goes. Both
     /// covers and their blurred copies are materialised to bitmaps
     /// once (the blurred ones at half resolution; they are blurred
     /// anyway), so per-frame work is only transforms and alpha
     /// composites of bitmap-backed images instead of re-running the
-    /// decode, the downscale and a radius-24 Gaussian blur for
+    /// decode, the downscale and a radius-32 Gaussian blur for
     /// every frame. That is what keeps a pre-warmed encode cheap
     /// and an on-demand one fast enough to publish promptly.
     func encodeTransition(
@@ -154,15 +181,24 @@ actor LockScreenArtworkVideoEncoder {
         // Half-resolution blurred copies, scaled back up once in
         // the graph (a transform node, no per-frame resampling of
         // anything but the composite itself). Radius halves with
-        // the resolution for the same visual blur.
+        // the resolution for the same visual blur; 16 at half
+        // resolution is a heavy frost (32 full-frame), which is
+        // what keeps two clashing covers from mixing into mud at
+        // the midpoint. The outgoing frost is also darkened and
+        // desaturated once here, so no per-frame colour work.
         let fromBlurred = materialized(
             blurred(scaledToFrame(fromRaw, frameSize: halfSize),
-                    rect: halfRect, radius: 12),
+                    rect: halfRect, radius: 16)
+                .applyingFilter("CIColorControls", parameters: [
+                    "inputSaturation": 0.82,
+                    "inputBrightness": -0.09,
+                    "inputContrast": 1.0,
+                ]),
             rect: halfRect
         ).transformed(by: CGAffineTransform(scaleX: 2, y: 2))
         let toBlurred = materialized(
             blurred(scaledToFrame(toRaw, frameSize: halfSize),
-                    rect: halfRect, radius: 12),
+                    rect: halfRect, radius: 16),
             rect: halfRect
         ).transformed(by: CGAffineTransform(scaleX: 2, y: 2))
         let fromBackground = averageColor(of: from, rect: frameRect)
@@ -179,11 +215,11 @@ actor LockScreenArtworkVideoEncoder {
                 AVVideoWidthKey: Int(frameSize.width),
                 AVVideoHeightKey: Int(frameSize.height),
                 AVVideoCompressionPropertiesKey: [
-                    // Full-frame sliding + blur crossfade is the
-                    // hardest content there is to encode; at the
-                    // old 6 Mbps the encoder starved and the
-                    // motion broke up. 16 Mbps for 0.9s is ~1.8 MB
-                    // and decodes trivially in hardware.
+                    // A full-frame frost crossfade is still hard
+                    // content to encode (every pixel changes every
+                    // frame); at the old 6 Mbps the encoder starved
+                    // and the motion broke up. 16 Mbps for 0.9s is
+                    // ~1.8 MB and decodes trivially in hardware.
                     AVVideoAverageBitRateKey: 16_000_000,
                     AVVideoExpectedSourceFrameRateKey: 60,
                     // No mid-animation keyframe (a bitrate spike
@@ -222,13 +258,13 @@ actor LockScreenArtworkVideoEncoder {
         // timescale arguments below need no narrowing conversion.
         let frameRate: CMTimeScale = 60
         let frameCount = 55
-        let gap: CGFloat = 48
         var finalBuffer: CVReadOnlyPixelBuffer?
         for frame in 0..<frameCount {
             try Task.checkCancellation()
             let progress = CGFloat(frame) / CGFloat(frameCount - 1)
             let image = transitionFrame(
-                progress: progress, frameRect: frameRect, gap: gap,
+                progress: progress, frameRect: frameRect,
+                direction: spec.direction,
                 from: from, fromBlurred: fromBlurred,
                 to: to, toBlurred: toBlurred,
                 fromBackground: fromBackground, toBackground: toBackground)
@@ -268,59 +304,112 @@ actor LockScreenArtworkVideoEncoder {
         }
     }
 
+    /// One frost-transition frame. Layer order, bottom to top:
+    /// average-colour background, the new cover blurred fading in,
+    /// the new cover sharp clearing over its blur, the old cover's
+    /// darkened frost, the old cover sharp frosting away, and a
+    /// black veil whose opacity peaks at the midpoint. The frost
+    /// is fully opaque around the middle (the new cover is behind
+    /// it, already faded in blurred), then lifts while the new
+    /// cover sharpens — so the two covers only ever mix blurred
+    /// and darkened, never sharp-on-sharp.
+    ///
+    /// Direction cues are deliberately slight: next settles the
+    /// new cover from scale 1.05 shifted right back to full-frame,
+    /// previous from scale 0.96 shifted left (the frost fills the
+    /// margins it leaves); the old cover drifts the opposite way
+    /// as it frosts. Neutral does neither. The first frame is the
+    /// old cover exactly full-frame (matching the held artwork
+    /// and the published preview) and the last is the new cover
+    /// exactly full-frame (matching the static settle swap).
     private func transitionFrame(
-        progress: CGFloat, frameRect: CGRect, gap: CGFloat,
+        progress: CGFloat, frameRect: CGRect,
+        direction: LockScreenArtworkTransitionDirection,
         from: CIImage, fromBlurred: CIImage,
         to: CIImage, toBlurred: CIImage,
         fromBackground: CIColor, toBackground: CIColor
     ) -> CIImage {
-        // Both covers share one displacement, so the gap between
-        // them is constant and they can never overlap. easeOutBack
-        // overshoots slightly past the final position and rebounds
-        // (the encoded stand-in for release-and-snap; there is no
-        // finger to follow on the Lock Screen).
-        let travel = frameRect.width + gap
-        let displacement = Self.easeOutBack(progress) * travel
-        let fromX = -displacement
-        let toX = travel - displacement
+        // +1 next (new cover settles in from the right), -1
+        // previous (from the left), 0 neutral.
+        let sign: CGFloat
+        let newStartScale: CGFloat
+        switch direction {
+        case .next: sign = 1; newStartScale = 1.05
+        case .previous: sign = -1; newStartScale = 0.96
+        case .neutral: sign = 0; newStartScale = 1
+        }
 
-        let backgroundMix = Self.smoothstep(0, 1, progress)
+        let blurIn = Self.smoothstep(0, 0.4, progress)
+        let frost = Self.smoothstep(0, 0.35, progress)
+            * (1 - Self.smoothstep(0.45, 0.92, progress))
+        let newFade = Self.smoothstep(0.05, 0.55, progress)
+        let clarity = Self.smoothstep(0.4, 1, progress)
+        let settle = Self.smoothstep(0.05, 1, progress)
+        let veil = 0.14 * Self.smoothstep(0, 0.5, progress)
+            * (1 - Self.smoothstep(0.5, 1, progress))
+
+        // The old cover grows just enough as it frosts that its
+        // opposite drift never reveals an edge: at full frost the
+        // 1.04 scale leaves ~22px of margin for a 20px drift, and
+        // the margin grows faster than the drift throughout.
+        let oldScale = 1 + 0.04 * blurIn
+        let oldShift = -sign * 20 * Self.smoothstep(0, 0.6, progress)
+        // Likewise the next-direction start scale leaves ~27px of
+        // margin for its 24px shift, shrinking in proportion.
+        // Previous starts below full-frame on purpose, frost and
+        // background filling the margins. The end state is clamped
+        // to exactly full-frame for the settle swap.
+        let newScale = settle >= 0.999
+            ? 1 : newStartScale + (1 - newStartScale) * settle
+        let newShift = settle >= 0.999 ? 0 : sign * 24 * (1 - settle)
+
         var image = CIImage(color: Self.lerp(
-            fromBackground, toBackground, backgroundMix))
+            fromBackground, toBackground,
+            Self.smoothstep(0, 1, progress)))
             .cropped(to: frameRect)
 
-        // Layers that are off-screen, fully transparent, or fully
-        // covered by an opaque layer above them are skipped, so
-        // the ends of the animation composite one cover, not four.
-        // The skipped layers contribute nothing visible: an opaque
-        // blurred copy over the sharp one hides it exactly, and
-        // likewise a fully clear sharp copy over its blur.
-        if fromX > -frameRect.width {
-            let fromOpacity = 1 - 0.85 * Self.smoothstep(0.55, 1, progress)
-            let fromBlur = Self.smoothstep(0.05, 0.8, progress)
-            if fromBlur < 0.999 {
-                image = withAlpha(translated(from, x: fromX), fromOpacity)
+        // Layers that are fully transparent, fully covered by an
+        // opaque layer above them, or hidden behind the opaque
+        // frost are skipped, so the ends of the animation
+        // composite one cover, not five. The frost at full
+        // opacity covers the whole frame (see the margin maths
+        // above), so the new cover behind it contributes nothing
+        // visible in those frames.
+        if frost < 0.999 {
+            if newFade > 0.001, clarity < 0.999 {
+                image = withAlpha(
+                    placed(toBlurred, scale: newScale, shiftX: newShift,
+                           frameRect: frameRect),
+                    newFade)
                     .composited(over: image)
             }
-            if fromBlur > 0.001 {
-                image = withAlpha(translated(fromBlurred, x: fromX),
-                                  fromOpacity * fromBlur)
+            if clarity > 0.001 {
+                image = withAlpha(
+                    placed(to, scale: newScale, shiftX: newShift,
+                           frameRect: frameRect),
+                    clarity)
                     .composited(over: image)
             }
         }
-
-        if toX < frameRect.width {
-            let toOpacity = 0.35 + 0.65 * Self.smoothstep(0, 0.7, progress)
-            let toClarity = Self.smoothstep(0.25, 1, progress)
-            if !(toOpacity > 0.999 && toClarity > 0.999) {
-                image = withAlpha(translated(toBlurred, x: toX), toOpacity)
-                    .composited(over: image)
-            }
-            if toClarity > 0.001 {
-                image = withAlpha(translated(to, x: toX),
-                                  toOpacity * toClarity)
-                    .composited(over: image)
-            }
+        if frost > 0.001 {
+            image = withAlpha(
+                placed(fromBlurred, scale: oldScale, shiftX: oldShift,
+                       frameRect: frameRect),
+                frost)
+                .composited(over: image)
+        }
+        if blurIn < 0.999 {
+            image = withAlpha(
+                placed(from, scale: oldScale, shiftX: oldShift,
+                       frameRect: frameRect),
+                1 - blurIn)
+                .composited(over: image)
+        }
+        if veil > 0.001 {
+            image = CIImage(color: CIColor(
+                red: 0, green: 0, blue: 0, alpha: veil))
+                .cropped(to: frameRect)
+                .composited(over: image)
         }
         return image.cropped(to: frameRect)
     }
@@ -359,8 +448,21 @@ actor LockScreenArtworkVideoEncoder {
             .cropped(to: rect)
     }
 
-    private func translated(_ image: CIImage, x: CGFloat) -> CIImage {
-        image.transformed(by: CGAffineTransform(translationX: x, y: 0))
+    /// Scales about the frame centre and shifts horizontally.
+    /// The matrix is written out directly (x' = scale·x + tx)
+    /// rather than composed, so the centre maths cannot be
+    /// flipped by transform-concatenation order.
+    private func placed(
+        _ image: CIImage, scale: CGFloat, shiftX: CGFloat,
+        frameRect: CGRect
+    ) -> CIImage {
+        guard scale != 1 || shiftX != 0 else { return image }
+        let centerX = frameRect.midX
+        let centerY = frameRect.midY
+        return image.transformed(by: CGAffineTransform(
+            a: scale, b: 0, c: 0, d: scale,
+            tx: centerX + shiftX - scale * centerX,
+            ty: centerY - scale * centerY))
     }
 
     private func withAlpha(_ image: CIImage, _ alpha: CGFloat) -> CIImage {
@@ -384,8 +486,9 @@ actor LockScreenArtworkVideoEncoder {
                     format: .RGBA8, colorSpace: colorSpace)
             }
         }
-        // Slightly darkened so the gap between the covers reads as
-        // a deliberate seam, not a flash of raw average colour.
+        // Slightly darkened so any margin the covers leave (the
+        // previous-direction start scale) reads as part of the
+        // frost, not a flash of raw average colour.
         return CIColor(
             red: CGFloat(bytes[0]) / 255 * 0.85,
             green: CGFloat(bytes[1]) / 255 * 0.85,
@@ -398,12 +501,6 @@ actor LockScreenArtworkVideoEncoder {
     ) -> CGFloat {
         let t = min(max((value - edge0) / (edge1 - edge0), 0), 1)
         return t * t * (3 - 2 * t)
-    }
-
-    private static func easeOutBack(_ value: CGFloat) -> CGFloat {
-        let s: CGFloat = 0.7
-        let t = value - 1
-        return 1 + (s + 1) * t * t * t + s * t * t
     }
 
     private static func lerp(
