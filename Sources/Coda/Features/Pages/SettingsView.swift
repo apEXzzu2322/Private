@@ -332,8 +332,6 @@ private struct PlaybackSettingsPage: View {
                     }
                 }
                 .disabled(!settings.enableAudioCache)
-            } footer: {
-                Text("播放时按队列顺序提前缓存接下来的歌曲；关闭音频缓存或低电量模式下不触发。")
             }
             // 第二组：期望音质滑杆版直接拉出本页（Wi-Fi/蜂窝双滑杆
             // + 优先全景声），不再进底部胶囊。
