@@ -53,7 +53,11 @@ struct SettingsView: View {
                 SettingsPageLink(page: .audioAndCache, title: "音质与缓存", systemImage: "hifispeaker") {
                     Text(settings.usesCellularQuality ? settings.cellularPlaybackQuality.title : settings.wifiPlaybackQuality.title)
                 }
+                #if os(macOS)
+                // iOS 歌曲过渡已提到通用页底部胶囊，设置根入口移除；
+                // Mac 通用页是外观页，歌曲过渡仍从这里进，功能不丢失。
                 AutoMixSettingsLink()
+                #endif
             }
 
             Section {
@@ -208,6 +212,8 @@ private struct GeneralSettingsPage: View {
     /// 音效胶囊高度随 Studio 开关收放（关时只剩开关一行，不留空玻璃）；
     /// 入口状态行另有独立观察者，这里只读 enabled 决定高度。
     @ObservedObject private var studioController = StudioTuningController.shared
+    /// 歌曲过渡胶囊高度随 AutoMix 开关/混音方式弹性收放。
+    @ObservedObject private var autoMixPreferences = AutoMixPreferences.shared
 
     var body: some View {
         #if os(macOS)
@@ -268,14 +274,30 @@ private struct GeneralSettingsPage: View {
             item: $presentedCapsule,
             title: { $0.title },
             heightFraction: { kind in
-                guard kind == .sound else { return kind.heightFraction }
-                if !studioController.enabled { return 0.32 }
-                return soundAdvancedExpanded ? 0.88 : kind.heightFraction
+                switch kind {
+                case .sound:
+                    if !studioController.enabled { return 0.32 }
+                    return soundAdvancedExpanded ? 0.88 : kind.heightFraction
+                case .autoMix:
+                    // 关时只剩两个开关不留空玻璃；智能全开最高，
+                    // 固定模式居中。高度变化走胶囊同一条弹性曲线。
+                    if !settings.automixEnabled { return 0.34 }
+                    return autoMixPreferences.mode == .smart ? 0.88 : 0.66
+                default:
+                    return kind.heightFraction
+                }
             },
             minHeight: { kind in
-                guard kind == .sound else { return kind.minHeight }
-                if !studioController.enabled { return 220 }
-                return soundAdvancedExpanded ? 480 : kind.minHeight
+                switch kind {
+                case .sound:
+                    if !studioController.enabled { return 220 }
+                    return soundAdvancedExpanded ? 480 : kind.minHeight
+                case .autoMix:
+                    if !settings.automixEnabled { return 260 }
+                    return autoMixPreferences.mode == .smart ? 560 : 460
+                default:
+                    return kind.minHeight
+                }
             },
             accessibilityID: { $0.accessibilityID }
         ) { kind in
