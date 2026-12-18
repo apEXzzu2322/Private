@@ -442,7 +442,15 @@ final class MotionCoverModel: ObservableObject {
         let saved = store.cached(for: track)
         let knowledge = store.knowledge(for: track)
         let key = Self.key(for: track)
-        albumKey = key
+        // `albumKey` is assigned only after the outgoing layer is
+        // retained and `show(nil)` has cleared readiness below:
+        // assigning it here, while the previous song's video was
+        // still marked ready, made `isReady(for:)` briefly true
+        // for the incoming static song, and the button pulse
+        // lifted its frost on that spurious ready edge — the
+        // outgoing dynamic cover came back sharp under the new
+        // title, then frosted over a second time for the real
+        // release.
         if knowledge == .cached {
             recordStillSuppression(true, forKey: key)
             // Bound the hold from the start, not only once the
@@ -463,6 +471,7 @@ final class MotionCoverModel: ObservableObject {
         // as long as the album played. A crossing already headed
         // for this same video is left to finish.
         if let saved, saved == cover?.url {
+            albumKey = key
             return objectWillChange.send()
         }
         if knowledge != .cached { cancelStillRelease() }
@@ -472,6 +481,7 @@ final class MotionCoverModel: ObservableObject {
         // of mounting the same URL as both layers at once.
         if knowledge == .cached, let saved, let retained = outgoingCover,
            saved == retained.url {
+            albumKey = key
             presentationGeneration += 1
             cancelPresentationTasks()
             cancelStillRelease()
@@ -499,6 +509,11 @@ final class MotionCoverModel: ObservableObject {
         // already on screen (the retained outgoing) stays the
         // outgoing one; the never-revealed incoming is dropped.
         let visibleOutgoing = retainVisibleOutgoing()
+        // Clear the incoming cover/readiness before the phase
+        // change publishes, so no observer can see the new
+        // album paired with the old video's ready flag.
+        show(nil)
+        albumKey = key
         if knowledge == .cached {
             beginHolding(outgoing: visibleOutgoing)
         } else if let visibleOutgoing {
@@ -506,7 +521,6 @@ final class MotionCoverModel: ObservableObject {
         } else {
             clearPresentation()
         }
-        show(nil)
         if saved == nil {
             // Skipping through songs should not search for each of them.
             do { try await Task.sleep(for: .milliseconds(600)) } catch { return }
@@ -944,28 +958,54 @@ struct NowPlayingMotionCoverStack: View {
     let playing: Bool
     let presented: Bool
 
+    /// One drawn video layer. Outgoing and incoming live in a
+    /// single `ForEach` keyed by URL, never in separate
+    /// conditional branches: when `load` promoted the playing
+    /// cover to the retained outgoing layer (`cover` -> nil,
+    /// `outgoingCover` -> same URL), the branch swap recreated
+    /// the `LoopingVideoView`, and its new player layer showed
+    /// only the flat base colour for the frames until its
+    /// first frame prerolled — the whole dynamic layer
+    /// blinked out to a solid purple page at the start of
+    /// every dynamic -> static button skip. Keyed by URL in
+    /// one container, the same element (and player) simply
+    /// changes role.
+    private struct Layer: Identifiable {
+        let cover: MotionCover
+        let isIncoming: Bool
+        var id: URL { cover.url }
+    }
+
+    private var layers: [Layer] {
+        var layers: [Layer] = []
+        if let outgoing = model.outgoingCover,
+           outgoing.url != model.cover?.url {
+            layers.append(Layer(cover: outgoing, isIncoming: false))
+        }
+        if let cover = model.cover {
+            layers.append(Layer(cover: cover, isIncoming: true))
+        }
+        return layers
+    }
+
     var body: some View {
         ZStack {
-            if let outgoing = model.outgoingCover,
-               outgoing.url != model.cover?.url {
-                NowPlayingMotionCover(
-                    cover: outgoing,
-                    playing: playing && presented,
-                    onReady: {})
-                    .opacity(model.outgoingOpacity)
-                    .id(outgoing.url)
-            }
-            if let cover = model.cover {
+            ForEach(layers) { layer in
+                let cover = layer.cover
                 NowPlayingMotionCover(
                     cover: cover,
-                    // Preroll runs even while `playing` is false
-                    // (first frame, then hold); playback proper
-                    // starts with the reveal or when settled.
+                    // Outgoing keeps playing under the frost.
+                    // Incoming preroll runs even while `playing`
+                    // is false (first frame, then hold); playback
+                    // proper starts with the reveal or when
+                    // settled.
                     playing: playing && presented
-                        && (model.phase == .crossing || model.phase == .takeover
+                        && (!layer.isIncoming
+                            || model.phase == .crossing || model.phase == .takeover
                             || model.phase == .idle
                             || cover.url == model.outgoingCover?.url),
-                    onReady: { model.markReady(cover) })
+                    onReady: layer.isIncoming
+                        ? { model.markReady(cover) } : {})
                     // Prepared skip, track not yet changed: the
                     // retained outgoing layer is this same video,
                     // drawn once here. Its opacity is the outgoing
@@ -973,12 +1013,13 @@ struct NowPlayingMotionCoverStack: View {
                     // incoming preroll opacity — using the latter
                     // blanked the whole dynamic layer for the
                     // frames between prepare and `load`.
-                    .opacity(cover.url == model.outgoingCover?.url
-                        ? max(model.incomingOpacity, model.outgoingOpacity)
-                        : model.incomingOpacity)
-                    .scaleEffect(model.incomingScale)
-                    .offset(x: model.incomingX)
-                    .id(cover.url)
+                    .opacity(layer.isIncoming
+                        ? (cover.url == model.outgoingCover?.url
+                            ? max(model.incomingOpacity, model.outgoingOpacity)
+                            : model.incomingOpacity)
+                        : model.outgoingOpacity)
+                    .scaleEffect(layer.isIncoming ? model.incomingScale : 1)
+                    .offset(x: layer.isIncoming ? model.incomingX : 0)
             }
         }
         .allowsHitTesting(false)

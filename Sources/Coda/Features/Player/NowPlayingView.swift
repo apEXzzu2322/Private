@@ -223,7 +223,16 @@ struct NowPlayingView: View {
                     motionRevealStarted: motionCover.phase == .crossing
                         || motionCover.phase == .takeover
                         || motionCover.phase == .releasing,
+                    // Settled means no motion layer is still on
+                    // screen or waiting: phase idle alone also
+                    // describes the prepared skip that failed to
+                    // retain the outgoing video, and shortcutting
+                    // the frost lift on it revealed the sharp
+                    // outgoing cover before its release.
                     motionSettled: motionCover.phase == .idle
+                        && motionCover.outgoingCover == nil
+                        && (motionCover.cover == nil
+                            || motionCover.isReady(for: track))
                         && !motionCover.suppressesStillCover(for: track))
             }
             // Keep the swipe model's current snapshot in step here
@@ -291,6 +300,9 @@ struct NowPlayingView: View {
             // never on a parallel timer.
             if phase == .crossing || phase == .takeover || phase == .releasing {
                 buttonSkipTransition.noteMotionRevealStarted()
+            }
+            if phase == .idle {
+                buttonSkipTransition.noteMotionSettled()
             }
             syncMotionSwipeHandoff()
             // Same stale-hold after a timeout/failure release
@@ -894,6 +906,9 @@ struct NowPlayingView: View {
                     || motionCover.phase == .takeover
                     || motionCover.phase == .releasing,
                 motionSettled: motionCover.phase == .idle
+                    && motionCover.outgoingCover == nil
+                    && (motionCover.cover == nil
+                        || motionCover.isReady(for: landed))
                     && !motionCover.suppressesStillCover(for: landed))
             if let artworkImage {
                 buttonSkipTransition.noteLiveArtwork(

@@ -101,6 +101,13 @@ final class ButtonSkipTransitionModel: ObservableObject {
     /// before the song landed here; reveal on arrival instead
     /// of holding a second, unsynchronized timer at frost peak.
     private var motionRevealStarted = false
+    /// The motion model reached idle (its frost fully lifted,
+    /// outgoing layer removed). The button pulse must not end
+    /// before this: ending swaps the visible frost from this
+    /// pulse to the motion model's own layer, which pops a
+    /// second frost pulse over the page if its strength is
+    /// still up (unknown landing still waiting to release).
+    private var motionSettled = false
     private var isFadingOut = false
     private var tasks: [Task<Void, Never>] = []
 
@@ -191,6 +198,7 @@ final class ButtonSkipTransitionModel: ObservableObject {
         incomingIsLiveResolution = false
         motionRevealScheduled = false
         motionRevealStarted = false
+        motionSettled = false
         isFadingOut = false
         phase = .frosting
 
@@ -245,6 +253,7 @@ final class ButtonSkipTransitionModel: ObservableObject {
             return
         }
         guard phase == .frosting || phase == .holding || phase == .reversing else { return }
+        if motionSettled { self.motionSettled = true }
         arrived = true
         expectedIdentityKey = snapshot.identityKey
         var merged = snapshot
@@ -321,7 +330,7 @@ final class ButtonSkipTransitionModel: ObservableObject {
         if incoming != nil, incoming?.image == nil {
             incoming?.image = image
         }
-        if phase == .finishing {
+        if phase == .finishing, !isMotionPulse || motionSettled {
             fadeOut(generation)
         } else if arrived, !isMotionPulse, incomingReady {
             reveal(generation)
@@ -329,9 +338,22 @@ final class ButtonSkipTransitionModel: ObservableObject {
     }
 
     /// The new motion cover's first frame is ready; lift the frost.
+    /// Only an incoming known-motion cover may lift it this way:
+    /// on a dynamic -> static skip a ready edge can only be the
+    /// outgoing video (or a stale pairing of it with the new
+    /// album), and lifting on it cleared the frost onto the
+    /// sharp outgoing cover before its release even started.
     func noteMotionReady() {
-        guard isActive, isMotionPulse, arrived else { return }
+        guard isActive, isMotionPulse, arrived, incomingKnownMotion else { return }
         reveal(generation)
+    }
+
+    /// The motion model settled (phase idle, its frost gone):
+    /// a reveal that finished ahead of it may now hand over.
+    func noteMotionSettled() {
+        guard isActive, isMotionPulse else { return }
+        motionSettled = true
+        if phase == .finishing { fadeOut(generation) }
     }
 
     /// The motion model started crossing/releasing/taking over:
@@ -402,6 +424,20 @@ final class ButtonSkipTransitionModel: ObservableObject {
             return
         }
         phase = .finishing
+        // A motion pulse hands over only once the motion model
+        // has settled: ending earlier swaps the visible frost
+        // from this pulse to the motion model's own layer, and
+        // if that strength is still up (unknown landing waiting
+        // out its lookup) a second frost pulse pops over the
+        // page. Bounded, so a motion state that never settles
+        // cannot hold the overlay forever.
+        if isMotionPulse, !motionSettled {
+            schedule(gen, after: 3.5) { [weak self] in
+                guard let self, self.phase == .finishing else { return }
+                self.fadeOut(gen)
+            }
+            return
+        }
         // Hand over at once when the live card already matches the
         // overlay (live artwork in, overlay already at live
         // resolution, no artwork to match, or a motion pulse over
@@ -463,6 +499,7 @@ final class ButtonSkipTransitionModel: ObservableObject {
         incomingIsLiveResolution = false
         motionRevealScheduled = false
         motionRevealStarted = false
+        motionSettled = false
         isFadingOut = false
     }
 
@@ -499,7 +536,7 @@ final class ButtonSkipTransitionModel: ObservableObject {
             self.incoming?.image = image
             self.incomingIsLiveResolution = true
             self.extractIncomingColorsIfNeeded(generation: gen)
-            if self.phase == .finishing {
+            if self.phase == .finishing, !self.isMotionPulse || self.motionSettled {
                 self.fadeOut(gen)
             } else if self.arrived, !self.isMotionPulse {
                 self.reveal(gen)
