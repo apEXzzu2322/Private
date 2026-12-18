@@ -37,25 +37,18 @@ let cltTestingLinkerSettings: [LinkerSetting] = cltHasTesting
 let package = Package(
     name: "Coda",
     defaultLocalization: "zh-Hans",
-    platforms: [.macOS("15.0"), .iOS("17.0")],
+    platforms: [.macOS("15.0"), .iOS("16.0")],
     products: [
         .executable(name: "Coda", targets: ["CodaLauncher"]),
         .library(name: "CodaCore", targets: ["CodaCore"]),
-        .library(name: "StemKit", targets: ["StemKit"]),
     ],
     dependencies: [
         .package(url: "https://github.com/sparkle-project/Sparkle", from: "2.9.5"),
-        // 分轨引擎。exact 锁定：metallib 必须与 mlx-swift vendored 的 MLX
-        // 版本严格对应（见 Archive/StemSeparation/Scripts/fetch-mlx-metallib.sh），
-        // 且 0.30.6 含新芯片 GPU 算错结果的修复。最低平台 iOS 17 / macOS 14，
-        // 这也是本包 iOS 部署目标升到 17 的原因。
-        .package(url: "https://github.com/ml-explore/mlx-swift", exact: "0.30.6"),
     ],
     targets: [
         .target(
             name: "CodaCore",
             dependencies: [
-                "StemKit",
                 .product(name: "Sparkle", package: "Sparkle", condition: .when(platforms: [.macOS])),
             ],
             path: "Sources/Coda",
@@ -66,22 +59,6 @@ let package = Package(
                 // MeloX's BeatNetBDA.mlpackage (CC BY 4.0, ThirdPartyNotices/BeatNet.md).
                 .copy("Core/Player/AutoMix/BeatNet"),
             ],
-            swiftSettings: [
-                .swiftLanguageMode(.v5),
-            ]
-        ),
-        // Mel-Band RoFormer 人声分离（MLX/Metal）。只有
-        // Core/Stems/AIStemEngineSetup.swift 一个文件 import 它，
-        // 其余 CodaCore 不碰 MLX，分轨失败不影响播放等基本功能。
-        .target(
-            name: "StemKit",
-            dependencies: [
-                .product(name: "MLX", package: "mlx-swift"),
-                .product(name: "MLXNN", package: "mlx-swift"),
-                .product(name: "MLXFFT", package: "mlx-swift"),
-                .product(name: "MLXFast", package: "mlx-swift"),
-            ],
-            path: "Sources/StemKit",
             swiftSettings: [
                 .swiftLanguageMode(.v5),
             ]

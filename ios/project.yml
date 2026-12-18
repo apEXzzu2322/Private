@@ -3,7 +3,7 @@
 name: CodaIOS
 options:
   deploymentTarget:
-    iOS: "17.0"
+    iOS: "16.0"
   createIntermediateGroups: true
 configFiles:
   Debug: "../Sources/iOS&iPadOS/Config/Debug.xcconfig"

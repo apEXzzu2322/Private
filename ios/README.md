@@ -1,6 +1,6 @@
 # Coda iOS / iPadOS
 
-支持 iOS/iPadOS 17+（分轨引擎 mlx-swift 最低 iOS 17）；使用 Xcode 打开 `CodaIOS.xcworkspace`，选择 `CodaIOS` Scheme。
+支持 iOS/iPadOS 16+；使用 Xcode 打开 `CodaIOS.xcworkspace`，选择 `CodaIOS` Scheme。
 
 iPhone 和 iPad 共用 `Sources/iOS&iPadOS/CodaIOSApp.swift` 作为 App 入口，同目录的 `Config/` 存放两端的构建设置、权限和 `Info.plist`。应用直接依赖根 Swift 包提供的 `CodaCore`，主要功能位于 `Sources/Coda`，移动端资源位于 `ios/CodaIOS/Assets.xcassets`。跨平台产品身份由根目录的 `Config/AppIdentity.xcconfig` 定义。`project.yml` 定义 XcodeGen 工程，生成的工程也纳入版本管理。修改工程定义后运行 `make project`。
 

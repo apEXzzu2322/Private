@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// 「通用」页胶囊精简：主题保持原 Picker 行，播放/音效/AI 分轨/封面四个入口行，
-// 点开后全部进底部胶囊大卡（背景是原界面的毛玻璃、不变暗，深浅色随系统
-// material 自适应）。呈现层从原「高级调节大卡」泛化而来，macOS 外观页的
-// 高级调节也走同一呈现层，原表单与功能不动。AI 分轨已接完整管线
-// （开关 + 人声/伴奏滑杆 + 导出混音/分轨，见 Core/Stems）；分离引擎
-// 未注入的构建里明确显示不可用，不假装可用。
+// 「通用」页精简：主题/封面菜单弹窗（上下箭头），播放三开关单独拉出，
+// 音效/歌曲过渡进底部胶囊大卡（右箭头；背景是原界面的毛玻璃、不变暗，
+// 深浅色随系统 material 自适应）。呈现层从原「高级调节大卡」泛化而来，
+// macOS 外观页的高级调节也走同一呈现层，原表单与功能不动。
 import SwiftUI
 
 // MARK: - 通用页胶囊入口
@@ -12,13 +10,11 @@ import SwiftUI
 enum GeneralCapsuleKind: Hashable {
     case sound
     case autoMix
-    case aiStems
 
     var title: LocalizedStringKey {
         switch self {
         case .sound: return "音效"
         case .autoMix: return "歌曲过渡"
-        case .aiStems: return "分轨"
         }
     }
 
@@ -26,7 +22,6 @@ enum GeneralCapsuleKind: Hashable {
         switch self {
         case .sound: return "slider.horizontal.3"
         case .autoMix: return "point.topleft.down.to.point.bottomright.curvepath"
-        case .aiStems: return "waveform"
         }
     }
 
@@ -38,7 +33,6 @@ enum GeneralCapsuleKind: Hashable {
         // 胶囊随展开/收缩弹性长高/变矮，不留大片空玻璃。
         case .sound: return 0.46
         case .autoMix: return 0.78
-        case .aiStems: return 0.78
         }
     }
 
@@ -46,7 +40,6 @@ enum GeneralCapsuleKind: Hashable {
         switch self {
         case .sound: return 320
         case .autoMix: return 520
-        case .aiStems: return 520
         }
     }
 
@@ -54,7 +47,6 @@ enum GeneralCapsuleKind: Hashable {
         switch self {
         case .sound: return "generalCapsuleSound"
         case .autoMix: return "generalCapsuleAutoMix"
-        case .aiStems: return "generalCapsuleAIStems"
         }
     }
 
@@ -62,7 +54,6 @@ enum GeneralCapsuleKind: Hashable {
         switch self {
         case .sound: return "generalEntrySound"
         case .autoMix: return "generalEntryAutoMix"
-        case .aiStems: return "generalEntryAIStems"
         }
     }
 }
@@ -427,309 +418,10 @@ struct GeneralCapsuleContent: View {
         switch kind {
         case .sound: StudioTuningCapsuleContent(advancedExpanded: $soundAdvancedExpanded)
         case .autoMix: GeneralAutoMixCapsuleContent()
-        case .aiStems: GeneralAIStemsCapsuleContent()
         }
     }
 }
 
-/// AI 分轨胶囊：开关 + 人声/伴奏滑杆 + 导出混音/导出人声伴奏。
-/// 全部状态与管线在 AIStemController（进页暂停主播放、退出恢复，
-/// 独立引擎不碰主 deck/Studio/AutoMix）；这里只做呈现与降级：
-/// 基本功能优先，进度用系统 ProgressView，不加自定义动画。
-private struct GeneralAIStemsCapsuleContent: View {
-    @StateObject private var controller = AIStemController()
-    @ObservedObject private var modelStore = AIStemModelStore.shared
-    @ObservedObject private var player = PlayerService.shared
-    @Environment(\.scenePhase) private var scenePhase
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: Theme.Spacing.component) {
-            Toggle("启用分轨", isOn: $controller.enabled)
-                .frame(maxWidth: .infinity, minHeight: 36)
-                .accessibilityIdentifier("aiStemsEnabled")
-            if let title = controller.boundTrackTitle {
-                Text(title)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-            Divider()
-            statusSection
-            Divider()
-            modelSection
-            Divider()
-            stemSlider(title: "人声音量", value: $controller.vocalVolume,
-                       identifier: "aiStemsVocalVolume")
-            stemSlider(title: "伴奏音量", value: $controller.accompanimentVolume,
-                       identifier: "aiStemsAccompanimentVolume")
-            if controller.phase == .ready {
-                playbackControls
-            }
-            exportButtons
-            if let message = controller.statusMessage {
-                Text(message)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .capsuleContentPadding()
-        .onAppear { controller.enter() }
-        .onDisappear { controller.exit() }
-        .onChange(of: player.currentTrack?.identityKey) { _ in
-            controller.handleTrackChange()
-        }
-        .onChange(of: scenePhase) { phase in
-            switch phase {
-            case .background: controller.handleBackground()
-            case .active: controller.handleForeground()
-            default: break
-            }
-        }
-        .onChange(of: modelStore.state) { state in
-            if state.isInstalled { controller.modelDidBecomeReady() }
-        }
-    }
-
-    // MARK: - 状态区（每个异常都有明确文案与下一步）
-
-    @ViewBuilder
-    private var statusSection: some View {
-        switch controller.phase {
-        case .idle:
-            Text(controller.enabled
-                 ? "等待模型就绪后开始分离"
-                 : "打开开关后，对当前歌曲做人声/伴奏分离")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-        case .checking:
-            HStack(spacing: Theme.Spacing.control) {
-                ProgressView()
-                Text("正在检查本地文件…")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            }
-        case .noTrack:
-            Text("先播放一首歌曲，再打开 AI 分轨")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-        case .notLocal:
-            VStack(alignment: .leading, spacing: Theme.Spacing.small) {
-                Text("这首歌还没有本地文件；流式播放不能直接分轨，请先下载")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                Button("下载这首歌") { controller.downloadTrack() }
-                    .buttonStyle(.bordered)
-                    .tint(Theme.accent)
-                    .accessibilityIdentifier("aiStemsDownloadTrack")
-            }
-        case .downloadingTrack(let label):
-            VStack(alignment: .leading, spacing: Theme.Spacing.small) {
-                HStack(spacing: Theme.Spacing.control) {
-                    ProgressView()
-                    Text("正在下载歌曲：\(label)")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
-                if controller.trackDownloadWaitingNetwork {
-                    Button("使用当前网络下载") {
-                        controller.allowMeteredTrackDownload()
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(Theme.accent)
-                    .accessibilityIdentifier("aiStemsAllowMetered")
-                }
-            }
-        case .separating(let fraction):
-            VStack(alignment: .leading, spacing: Theme.Spacing.small) {
-                ProgressView(value: fraction)
-                    .tint(Theme.accent)
-                HStack {
-                    Text("正在分离… \(Int(fraction * 100))%")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Button("取消") { controller.cancelSeparation() }
-                        .accessibilityIdentifier("aiStemsCancelSeparation")
-                }
-            }
-        case .ready:
-            Text("分轨就绪，可播放、调音量或导出")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-        case .failed(let message):
-            VStack(alignment: .leading, spacing: Theme.Spacing.small) {
-                Text(message)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                if controller.canRetry {
-                    Button("重试") { controller.retry() }
-                        .buttonStyle(.bordered)
-                        .tint(Theme.accent)
-                        .accessibilityIdentifier("aiStemsRetry")
-                }
-            }
-        }
-        if !controller.engineAvailable {
-            Text("当前构建未包含 AI 分离引擎：模型可先下载好，引擎接入后即可分离；已分好的歌曲仍可播放与导出")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-                .accessibilityIdentifier("aiStemsEngineUnavailable")
-        }
-    }
-
-    // MARK: - 模型区（按需下载，不进 IPA）
-
-    @ViewBuilder
-    private var modelSection: some View {
-        VStack(alignment: .leading, spacing: Theme.Spacing.small) {
-            HStack {
-                Text("人声模型（\(AIStemModelSpec.sizeLabel)，按需下载）")
-                    .font(.subheadline)
-                Spacer()
-                modelAction
-            }
-            switch modelStore.state {
-            case .notInstalled:
-                Text("尚未下载")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            case .downloading(let progress):
-                ProgressView(value: progress)
-                    .tint(Theme.accent)
-                Text("正在下载… \(Int(progress * 100))%")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            case .verifying:
-                HStack(spacing: Theme.Spacing.control) {
-                    ProgressView()
-                    Text("正在校验模型…")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
-            case .installed:
-                Text("已下载并校验")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            case .failed(let message):
-                Text(message)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            }
-        }
-    }
-
-    @ViewBuilder
-    private var modelAction: some View {
-        switch modelStore.state {
-        case .notInstalled, .failed:
-            Button("下载") { modelStore.download() }
-                .buttonStyle(.bordered)
-                .tint(Theme.accent)
-                .accessibilityIdentifier("aiStemsModelDownload")
-        case .downloading, .verifying:
-            Button("取消") { modelStore.cancelDownload() }
-                .accessibilityIdentifier("aiStemsModelCancel")
-        case .installed:
-            Button("删除") { modelStore.deleteModel() }
-                .accessibilityIdentifier("aiStemsModelDelete")
-        }
-    }
-
-    // MARK: - 滑杆 / 播放 / 导出
-
-    /// 实时滑杆：拖动即改引擎增益（与 Studio 的松手提交不同，
-    /// 分轨音量要边听边调）。未就绪时可预调，ready 时应用。
-    private func stemSlider(title: LocalizedStringKey, value: Binding<Double>,
-                            identifier: String) -> some View {
-        VStack(alignment: .leading, spacing: Theme.Spacing.small) {
-            HStack {
-                Text(title)
-                Spacer()
-                Text("\(Int(value.wrappedValue))%")
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
-            }
-            Slider(value: value, in: 0...100, step: 1)
-                .tint(Theme.accent)
-                .accessibilityIdentifier(identifier)
-                .accessibilityValue("\(Int(value.wrappedValue))%")
-        }
-        .disabled(!controller.enabled)
-    }
-
-    private var playbackControls: some View {
-        VStack(alignment: .leading, spacing: Theme.Spacing.small) {
-            ProgressView(value: controller.stemDuration > 0
-                         ? controller.stemPosition / controller.stemDuration : 0)
-                .tint(Theme.accent)
-            HStack(spacing: Theme.Spacing.component) {
-                Button {
-                    controller.toggleStemPlayback()
-                } label: {
-                    Image(systemName: controller.isStemPlaying
-                          ? "pause.circle.fill" : "play.circle.fill")
-                        .font(.system(size: 34))
-                        .foregroundStyle(Theme.accent)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("aiStemsPlayPause")
-                .accessibilityLabel(Text(controller.isStemPlaying ? "暂停分轨" : "播放分轨"))
-                Button {
-                    controller.restartStemPlayback()
-                } label: {
-                    Image(systemName: "arrow.counterclockwise")
-                        .frame(width: 36, height: 36)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("aiStemsRestart")
-                .accessibilityLabel("从头播放分轨")
-                Spacer()
-                Text("\(Self.timeLabel(controller.stemPosition)) / \(Self.timeLabel(controller.stemDuration))")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
-            }
-        }
-    }
-
-    private var exportButtons: some View {
-        HStack(spacing: Theme.Spacing.control) {
-            Button {
-                controller.exportMix()
-            } label: {
-                Text("导出混音")
-                    .frame(maxWidth: .infinity, minHeight: 36)
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(Theme.accent)
-            .disabled(controller.phase != .ready || controller.isExporting)
-            .accessibilityIdentifier("aiStemsExportMix")
-            Button {
-                controller.exportStems()
-            } label: {
-                Text("导出人声/伴奏")
-                    .frame(maxWidth: .infinity, minHeight: 36)
-            }
-            .buttonStyle(.bordered)
-            .tint(Theme.accent)
-            .disabled(controller.phase != .ready || controller.isExporting)
-            .accessibilityIdentifier("aiStemsExportStems")
-        }
-        .overlay {
-            if controller.isExporting {
-                ProgressView()
-            }
-        }
-    }
-
-    private static func timeLabel(_ seconds: TimeInterval) -> String {
-        guard seconds.isFinite, seconds >= 0 else { return "0:00" }
-        let total = Int(seconds)
-        return String(format: "%d:%02d", total / 60, total % 60)
-    }
-}
 /// 歌曲过渡胶囊：原设置模块全部控件搬入（无缝播放/AutoMix 互斥在
 /// SettingsManager 里，偏好在 AutoMixPreferences，逻辑零改动）。
 /// AutoMix 打开时胶囊弹性变高、展开内容淡入上浮；模式切换同理。

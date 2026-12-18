@@ -204,7 +204,7 @@ private struct GeneralSettingsPage: View {
     /// macOS「高级调节」大卡是否打开。状态放在页面一级，大卡浮层才能
     /// 盖满整页从底部升起，而不是锚定在行内原地展开。
     @State private var advancedTuningPresented = false
-    /// iOS 通用页当前打开的胶囊（播放/音效/AI 分轨/封面），
+    /// iOS 通用页当前打开的胶囊（音效/歌曲过渡），
     /// 同一时间只开一个，连点入口只重复赋值同一值。
     @State private var presentedCapsule: GeneralCapsuleKind?
     /// 音效胶囊高级调节是否展开，决定音效胶囊高度。
@@ -238,13 +238,12 @@ private struct GeneralSettingsPage: View {
             StudioTuningAdvancedCard()
         })
         #else
-        // 主题只有一个 Picker，保持原来效果直接放在通用页，不进胶囊；
-        // 其余功能进底部胶囊大卡（音效单胶囊、高级调节胶囊内展开）。
-        // 封面两开关只在 iPhone 上有效，入口条件与原封面 Section
-        // 一致，iPad 上不出现无效入口。
+        // 主题/封面菜单弹窗、播放三开关单独拉出、音效/歌曲过渡
+        // 进底部胶囊大卡。封面两开关只在 iPhone 上有效，入口条件
+        // 与原封面 Section 一致，iPad 上不出现无效入口。
         SettingsPageForm {
             // 主题 + 封面一组（菜单弹窗、上下箭头），播放一组，
-            // 音效 + 分轨一组（底部胶囊、右箭头）。
+            // 音效 + 歌曲过渡一组（底部胶囊、右箭头）。
             Section {
                 themePicker
                 if UIDevice.current.userInterfaceIdiom == .phone {
@@ -260,11 +259,10 @@ private struct GeneralSettingsPage: View {
                     Toggle("摇一摇横竖屏", isOn: $settings.shakeToRotate)
                 }
             }
-            // 音效 + 歌曲过渡 + 分轨一组，底部胶囊、右箭头。
+            // 音效 + 歌曲过渡一组，底部胶囊、右箭头。
             Section {
                 GeneralCapsuleEntryRow(kind: .sound, presented: $presentedCapsule)
                 GeneralCapsuleEntryRow(kind: .autoMix, presented: $presentedCapsule)
-                GeneralCapsuleEntryRow(kind: .aiStems, presented: $presentedCapsule)
             }
         }
         .settingsPageTitle("通用")
