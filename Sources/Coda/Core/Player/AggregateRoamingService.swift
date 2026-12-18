@@ -139,8 +139,9 @@ final class AggregateRoamingService: ObservableObject {
     }
 
     private init() {
+        let modes = UserDefaults.standard.dictionary(forKey: Self.modesKey) as? [String: String] ?? [:]
         configuredProviders = UserDefaults.standard.stringArray(forKey: Self.providersKey) ?? []
-        configuredModes = UserDefaults.standard.dictionary(forKey: Self.modesKey) as? [String: String] ?? [:]
+        configuredModes = modes
         configuredWeights = UserDefaults.standard.dictionary(forKey: Self.weightsKey) as? [String: Int] ?? [:]
         if let lanes = UserDefaults.standard.dictionary(forKey: Self.lanesKey) as? [String: [String]],
            !lanes.isEmpty {
@@ -149,7 +150,7 @@ final class AggregateRoamingService: ObservableObject {
             // Migrate the legacy single mode: `.auto` meant FM + daily +
             // discovery combined, so it becomes all three lanes.
             var migrated: [String: [String]] = [:]
-            for (provider, raw) in configuredModes {
+            for (provider, raw) in modes {
                 let mode = PlatformRoamingMode(rawValue: raw) ?? .auto
                 migrated[provider] = (mode == .auto
                     ? PlatformRoamingMode.laneModes : [mode]).map(\.rawValue)
