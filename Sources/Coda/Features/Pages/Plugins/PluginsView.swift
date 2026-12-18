@@ -202,6 +202,10 @@ struct SourceManagementView: View {
                         }
                     }
 
+                    // 音源分段（自动/官方/自定义）在源管理顶部，
+                    // 原在音质与缓存页，绑定不变。
+                    PlaybackSourceModeSection()
+
                     officialSourcesSection
 
                     CustomSourcesSection(presentation: customPresentation)
@@ -359,7 +363,9 @@ struct SourceManagementView: View {
             NavigationLink {
                 PluginIndexesView(flow: flow)
             } label: {
+                // 与从文件/网址安装同色：标题图标都红色。
                 Label("插件源", systemImage: "tray.full")
+                    .foregroundStyle(Theme.accent)
             }
             if flow.isWorking { ProgressView("正在读取插件…") }
         }
