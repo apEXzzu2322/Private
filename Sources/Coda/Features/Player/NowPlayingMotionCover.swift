@@ -524,12 +524,34 @@ final class MotionCoverModel: ObservableObject {
             cancelStillRelease()
             var jump = Transaction()
             jump.disablesAnimations = true
+            // A swipe back to the song just left is the one path
+            // whose incoming video is already retained, and it
+            // used to cross immediately, ignoring the swipe
+            // landing gate every other known-dynamic landing
+            // obeys: the reveal ran under the settling card
+            // (stack fading with swipe progress), the frosted
+            // placeholder landed as a static square, and the
+            // landing handoff then ran the exchange a second
+            // time — two settles instead of one smooth reveal.
+            // Hold at the frost peak like a fresh holding cover
+            // and let `noteSwipeLanded` start the crossing.
+            // `isReady` is already true, so `markReady` will
+            // never re-fire to arm the deferred reveal; arm it
+            // here. Button skips (no landing pending) cross at
+            // once exactly as before.
             withTransaction(jump) {
                 cover = retained
                 outgoingCover = nil
                 isReady = true
-                phase = .crossing
+                phase = swipeLandingPending ? .holding : .crossing
                 revealProgress = 0
+            }
+            if swipeLandingPending {
+                swipeRevealPending = true
+                withAnimation(.easeInOut(duration: 0.30)) {
+                    frostStrength = 1
+                }
+                return
             }
             withAnimation(.easeInOut(duration: 0.55)) {
                 revealProgress = 1
