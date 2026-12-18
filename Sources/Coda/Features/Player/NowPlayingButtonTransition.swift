@@ -277,7 +277,10 @@ final class ButtonSkipTransitionModel: ObservableObject {
             // still-cover release. Otherwise the still cover is
             // already showing under the frost; lift soon and let
             // a late-found video take over through frost.
-            let delay = motionReady ? 0.3 : (suppressesStill ? 3.2 : 0.85)
+            // Static landing: lift as the frost peaks, in step
+            // with the motion model's release (0.42), instead of
+            // holding a second, longer timer at peak.
+            let delay = motionReady ? 0.3 : (suppressesStill ? 3.2 : 0.45)
             schedule(gen, after: delay) { [weak self] in self?.reveal(gen) }
         } else if incomingReady {
             reveal(gen)
@@ -333,7 +336,10 @@ final class ButtonSkipTransitionModel: ObservableObject {
               phase == .frosting || phase == .holding || phase == .reversing else { return }
         phase = .revealing
         let remaining = Double(max(0, 1 - presentationProgress))
-        let duration = max(0.30, (isMotionPulse ? 0.55 : 0.62) * remaining)
+        // A motion pulse clears over the same 0.55 the motion
+        // model's release/crossing uses, so the single frost
+        // layer and the cover exchange stay in step.
+        let duration = isMotionPulse ? 0.55 : max(0.30, 0.62 * remaining)
         // Ease-in-out both ways: the frost clears gradually and
         // settles without a fast start snapping the card sharp.
         withAnimation(.easeInOut(duration: duration)) {
@@ -858,12 +864,14 @@ private struct ButtonSkipMotionPulse: View, Animatable {
         let strength = buttonSkipSmoothstep(progress / hold)
             * (1 - buttonSkipSmoothstep((progress - hold) / (1 - hold)))
         ZStack {
-            // Regular material at peak is opaque enough that the
-            // layer exchange underneath (still card suppressed,
-            // video layers swapping) cannot be seen through it.
-            Rectangle().fill(.regularMaterial)
-                .opacity(Double(strength))
-            Color.black.opacity(Double(0.32 * strength))
+            // Thin material at peak blurs the exchange underneath
+            // (still card suppressed, video layers swapping)
+            // without the regular material + heavy veil reading
+            // as a black screen; the outgoing cover stays
+            // faintly visible behind the frost.
+            Rectangle().fill(.thinMaterial)
+                .opacity(Double(0.85 * strength))
+            Color.black.opacity(Double(0.16 * strength))
         }
         .opacity(overlayOpacity)
         .ignoresSafeArea()

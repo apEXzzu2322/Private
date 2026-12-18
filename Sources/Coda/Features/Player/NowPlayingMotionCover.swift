@@ -308,7 +308,7 @@ final class MotionCoverModel: ObservableObject {
         if knowledge == .cached {
             beginHolding(outgoing: visibleOutgoing)
         } else if let visibleOutgoing {
-            beginHoldingOutgoing(visibleOutgoing)
+            beginHoldingOutgoing(visibleOutgoing, knownStatic: knowledge == .knownNone)
         } else {
             clearPresentation()
         }
@@ -407,11 +407,16 @@ final class MotionCoverModel: ObservableObject {
         }
     }
 
-    /// Dynamic -> static: frost the outgoing video over, hold a
-    /// beat (the button pulse's own minimum), then clear onto
-    /// the still cover. A swipe landing keeps its heading card;
-    /// the frost layer simply crosses the landing underneath it.
-    private func beginHoldingOutgoing(_ outgoing: MotionCover) {
+    /// Dynamic -> static: frost the outgoing video over, then
+    /// clear onto the still cover as soon as the frost peaks
+    /// when the landing is known static (the still card is
+    /// already allowed on screen; holding at peak only read as
+    /// a black screen). An unknown landing keeps a bounded
+    /// wait for the lookup, which releases earlier the moment
+    /// it settles with no video. A swipe landing keeps its
+    /// heading card; the frost crosses underneath it.
+    private func beginHoldingOutgoing(_ outgoing: MotionCover,
+                                      knownStatic: Bool) {
         presentationGeneration += 1
         cancelPresentationTasks()
         var jump = Transaction()
@@ -422,7 +427,7 @@ final class MotionCoverModel: ObservableObject {
             revealProgress = 0
         }
         withAnimation(.easeInOut(duration: 0.30)) { frostStrength = 1 }
-        schedulePresentation(after: 0.9) { [weak self] in
+        schedulePresentation(after: knownStatic ? 0.42 : 0.9) { [weak self] in
             guard let self, self.phase == .holdingOutgoing else { return }
             self.beginReleasing()
         }
@@ -749,9 +754,14 @@ struct MotionCoverFrostLayer: View {
         Group {
             if visible, model.frostStrength > 0.001 {
                 ZStack {
-                    Rectangle().fill(.regularMaterial)
-                        .opacity(model.frostStrength)
-                    Color.black.opacity(0.34 * model.frostStrength)
+                    // Thin material, lightly darkened: regular
+                    // material plus a heavy black veil read as a
+                    // black screen at peak, especially stacked
+                    // with the button pulse. The outgoing cover
+                    // stays faintly visible behind the frost.
+                    Rectangle().fill(.thinMaterial)
+                        .opacity(0.85 * model.frostStrength)
+                    Color.black.opacity(0.16 * model.frostStrength)
                 }
                 .ignoresSafeArea()
             }

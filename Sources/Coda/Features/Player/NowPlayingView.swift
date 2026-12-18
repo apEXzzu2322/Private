@@ -449,9 +449,16 @@ struct NowPlayingView: View {
                 // background, below the controls. Outside the
                 // swipe fade, so it crosses a swipe landing and
                 // only lifts as the incoming cover clears.
+                // One frost layer only: while a button-skip pulse
+                // is active it is the frost (continuous from the
+                // tap, no swap dip); the motion model's own layer
+                // serves swipe/auto-advance. Stacking both doubled
+                // the material and darkening into a black screen.
                 MotionCoverFrostLayer(
                     model: motionCover,
-                    visible: portraitShowsArtwork && usesPortraitLayout(size: size))
+                    visible: portraitShowsArtwork && usesPortraitLayout(size: size)
+                        && !(buttonSkipTransition.isActive
+                             && buttonSkipTransition.isMotionPulse))
                 // Motion-cover button skip: material frost pulse
                 // over the video, below the controls.
                 ButtonSkipMotionPulseLayer(model: buttonSkipTransition)
