@@ -130,7 +130,7 @@ struct AggregateRadioConfigSheet: View {
             List {
                 Section {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("把所有已启用音乐平台的私人 FM、每日推荐与猜你喜欢自动去重混合，一键开启全平台随机电台。")
+                        Text("每个平台可同时勾选多个来源并设置出现频率，跨平台自动去重混合；播放中改配置只替换未播的队列尾部，队列快播完时自动续播。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         HStack(spacing: 10) {
@@ -195,15 +195,31 @@ struct AggregateRadioConfigSheet: View {
                                 .tint(Theme.accent)
 
                                 if roaming.isProviderSelected(provider) {
-                                    Picker("推荐来源", selection: Binding(
-                                        get: { roaming.roamingMode(for: provider) },
-                                        set: { roaming.setRoamingMode($0, for: provider) }
-                                    )) {
-                                        ForEach(PlatformRoamingMode.allCases) { item in
-                                            Text(item.displayName).tag(item)
+                                    ForEach(PlatformRoamingMode.laneModes) { item in
+                                        HStack(spacing: 8) {
+                                            Toggle(isOn: Binding(
+                                                get: { roaming.isModeSelected(item, for: provider) },
+                                                set: { roaming.setMode(item, selected: $0, for: provider) }
+                                            )) {
+                                                Text(item.displayName)
+                                                    .font(.caption)
+                                            }
+                                            .tint(Theme.accent)
+                                            if roaming.isModeSelected(item, for: provider) {
+                                                Stepper(
+                                                    "频率 \(roaming.laneWeight(item, for: provider))",
+                                                    value: Binding(
+                                                        get: { roaming.laneWeight(item, for: provider) },
+                                                        set: { roaming.setLaneWeight($0, mode: item, for: provider) }
+                                                    ),
+                                                    in: 1...3
+                                                )
+                                                .font(.caption)
+                                                .fixedSize()
+                                            }
                                         }
+                                        .padding(.leading, 12)
                                     }
-                                    .font(.caption)
                                 }
                             }
                             .padding(.vertical, 2)

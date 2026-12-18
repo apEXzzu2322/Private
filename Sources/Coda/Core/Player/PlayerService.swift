@@ -922,6 +922,63 @@ final class PlayerService: ObservableObject {
         }
     }
 
+    /// Appends tracks at the very end of the queue (aggregate radio
+    /// refill / late lanes). Unlike `addToPlayNext`, these never jump
+    /// ahead of the existing order; manual play-next entries keep
+    /// their priority. Both orders gain the same tracks so toggling
+    /// shuffle later keeps membership identical.
+    func appendToQueueTail(_ tracks: [Track]) {
+        guard !tracks.isEmpty else { return }
+        tracks.forEach { PlatformCatalogStore.shared.restore($0) }
+        queue.append(contentsOf: tracks)
+        if shuffleEnabled { shuffledQueue.append(contentsOf: tracks) }
+        persistState()
+    }
+
+    /// Removes unplayed queue tracks whose identity keys are given
+    /// (aggregate radio tail replacement). The current track, played
+    /// tracks and anything not listed — manual additions included —
+    /// stay exactly where they are. Returns what was removed.
+    @discardableResult
+    func removeUnplayedTracks(identityKeys: Set<String>) -> [Track] {
+        guard !identityKeys.isEmpty, currentIndex >= 0 else { return [] }
+        var removed: [Track] = []
+        if shuffleEnabled {
+            var kept: [Track] = []
+            for (index, track) in shuffledQueue.enumerated() {
+                if index > currentIndex, identityKeys.contains(track.identityKey) {
+                    removed.append(track)
+                } else {
+                    kept.append(track)
+                }
+            }
+            shuffledQueue = kept
+            // Drop one canonical occurrence per removed track.
+            for track in removed {
+                if let idx = queue.firstIndex(where: { $0.identityKey == track.identityKey }) {
+                    queue.remove(at: idx)
+                }
+            }
+        } else {
+            var kept: [Track] = []
+            for (index, track) in queue.enumerated() {
+                if index > currentIndex, identityKeys.contains(track.identityKey) {
+                    removed.append(track)
+                } else {
+                    kept.append(track)
+                }
+            }
+            queue = kept
+            for track in removed {
+                if let idx = shuffledQueue.firstIndex(where: { $0.identityKey == track.identityKey }) {
+                    shuffledQueue.remove(at: idx)
+                }
+            }
+        }
+        if !removed.isEmpty { persistState() }
+        return removed
+    }
+
     func togglePlayPause() {
         // Decide from the latest intent, not the engine-confirmed
         // state: during the optimistic window `isPlaying` still shows
@@ -3786,6 +3843,7 @@ final class PlayerService: ObservableObject {
             do {
                 try session.validate()
                 applyPlaybackSession(session)
+                AggregateRoamingService.shared.restoreSessionIfMatches(player: self)
                 audioQualityBadgeState = state.audioQualityBadge
                 NowPlayingManager.shared.updateMetadata(for: session.currentTrack, duration: duration)
                 let savedQueue = session.queue
