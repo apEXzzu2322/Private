@@ -75,7 +75,11 @@ struct LibraryAccountHeader: View {
 
     /// The one spring a platform cycle moves with: avatars, name, marks and
     /// the by-platform shelves (`AggregateLibrarySections`) share it, so the
-    /// whole page settles together instead of in pieces.
+    /// whole page settles together instead of in pieces. It is keyed on the
+    /// provider order alone, never the whole entries: becoming the base
+    /// platform refreshes that account's profile, and Qishui's signed avatar
+    /// URL (and sometimes nickname) changes with every refresh, which used
+    /// to restart the spring mid-cycle and ghost the front avatar.
     static let cycleSpring = Animation.spring(response: 0.42, dampingFraction: 0.86)
 
     /// Cycles the signed-in, enabled platforms through the user's order,
@@ -125,10 +129,10 @@ struct LibraryAccountHeader: View {
                                onCycle: cyclePlatforms)
             VStack(alignment: .leading, spacing: 0) {
                 platformLine
-                    .animation(Self.cycleSpring, value: entries)
+                    .animation(Self.cycleSpring, value: entries.map(\.provider))
                 Spacer(minLength: 2)
                 nameLine
-                    .animation(Self.cycleSpring, value: entries)
+                    .animation(Self.cycleSpring, value: entries.map(\.provider))
                 Spacer(minLength: 2)
                 shortcuts
             }
@@ -439,7 +443,7 @@ private struct LibraryAvatarStack: View {
         // scrolls; only a mostly-horizontal swipe cycles the platforms.
         .simultaneousGesture(swipe, including: entries.count > 1 ? .all : .none)
         .animation(.spring(response: 0.38, dampingFraction: 0.82), value: fansOut)
-        .animation(reduceMotion ? nil : LibraryAccountHeader.cycleSpring, value: entries)
+        .animation(reduceMotion ? nil : LibraryAccountHeader.cycleSpring, value: entries.map(\.provider))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(entries.isEmpty ? String(localized: "未登录") : entries.map(\.nickname).joined(separator: "、"))
         .accessibilityHint(entries.count > 1 ? "左右滑动切换平台顺序" : "")
@@ -473,9 +477,8 @@ private struct LibraryAvatarStack: View {
             }
     }
 
-    @ViewBuilder
     private func avatar(_ entry: Entry) -> some View {
-        CachedAsyncImage(url: entry.avatarURL.flatMap(URL.init(string:))) { placeholder }
+        LibraryAvatarImage(url: entry.avatarURL.flatMap(URL.init(string:)), side: side)
     }
 
     private var placeholder: some View {
@@ -485,5 +488,116 @@ private struct LibraryAvatarStack: View {
                 .font(.system(size: side * 0.4))
                 .foregroundStyle(.secondary)
         }
+    }
+}
+
+/// One account avatar in the stack. Unlike `CachedAsyncImage`, a URL change
+/// for the same signed ByteDance resource (Qishui re-issues its avatar URL
+/// with a fresh signature on every profile refresh, which a base switch
+/// triggers) keeps the pixels already on screen instead of dropping to the
+/// placeholder and crossfading back over a slow CDN — that flash, landing
+/// mid-cycle, was the front avatar's flicker/ghosting. The resource is its
+/// path; the signature lives in the query. Any other URL change
+/// (another account, a genuinely new avatar) loads as before, placeholder
+/// first, so a stale face is never shown for someone else.
+private struct LibraryAvatarImage: View {
+    let url: URL?
+    let side: CGFloat
+    /// The signed resource `url` names, when it is one (see below).
+    private let resourceKey: String?
+
+    private struct Shown {
+        let url: URL
+        let image: PlatformImage
+        let resourceKey: String?
+    }
+
+    @State private var shown: Shown?
+    /// The URL the running load belongs to, so a preview or result from a
+    /// superseded load cannot replace a newer avatar.
+    @State private var requestedURL: URL?
+
+    init(url: URL?, side: CGFloat) {
+        self.url = url
+        self.side = side
+        let key = url.flatMap(Self.signedResourceKey)
+        resourceKey = key
+        // Seed from the in-memory cache, as `CachedAsyncImage` does, so a
+        // re-created stack shows the avatar at once instead of flashing.
+        _shown = State(initialValue: url.flatMap { seeded in
+            ImageCache.shared.cachedImage(for: seeded).map {
+                Shown(url: seeded, image: $0, resourceKey: key)
+            }
+        })
+    }
+
+    var body: some View {
+        ZStack {
+            if let image = displayedImage {
+                Image(platformImage: image)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+            } else {
+                ZStack {
+                    Rectangle().fill(.quaternary)
+                    Image(systemName: "person.fill")
+                        .font(.system(size: side * 0.4))
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .task(id: url) { await load() }
+    }
+
+    private var displayedImage: PlatformImage? {
+        guard let url else { return nil }
+        if let shown, shown.url == url || (resourceKey != nil && shown.resourceKey == resourceKey) {
+            return shown.image
+        }
+        return ImageCache.shared.cachedImage(for: url)
+    }
+
+    private func load() async {
+        guard let url else { requestedURL = nil; return }
+        requestedURL = url
+        if let shown {
+            if shown.url == url { return }
+            if resourceKey != nil, shown.resourceKey == resourceKey {
+                // Same pixels under a fresh signature: adopt the new URL
+                // and keep showing them, with no reload at all.
+                self.shown = Shown(url: url, image: shown.image, resourceKey: resourceKey)
+                return
+            }
+        }
+        if let memory = ImageCache.shared.cachedImage(for: url) {
+            shown = Shown(url: url, image: memory, resourceKey: resourceKey)
+            return
+        }
+        let loaded = await ImageCache.shared.image(for: url) { preview in
+            // A cached variant may stand in while the real one loads, but
+            // never over an avatar already on screen for this URL, and
+            // never from a load a newer URL has superseded.
+            guard requestedURL == url, displayedImage == nil else { return }
+            shown = Shown(url: url, image: preview, resourceKey: resourceKey)
+        }
+        guard !Task.isCancelled, requestedURL == url, let loaded else { return }
+        shown = Shown(url: url, image: loaded, resourceKey: resourceKey)
+    }
+
+    /// The resource a signed ByteDance URL names: its path, ignoring the
+    /// CDN shard host and the query/fragment that carry the signature, with
+    /// size segments (`100x100`, `720x720`) collapsed — the same avatar is
+    /// issued at either. Restricted to those hosts: elsewhere a query can
+    /// identify the image itself, and treating it as a signature would
+    /// pin a stale face.
+    private static func signedResourceKey(_ url: URL) -> String? {
+        guard let host = url.host?.lowercased(), String.isByteDanceImageHost(host),
+              let path = URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedPath,
+              path.count > 1 else { return nil }
+        return path.split(separator: "/", omittingEmptySubsequences: false).map { segment in
+            let size = segment.split(separator: "x", omittingEmptySubsequences: false)
+            let isSize = size.count == 2 && size.allSatisfy { !$0.isEmpty && $0.allSatisfy(\.isNumber) }
+            return isSize ? "*" : String(segment)
+        }.joined(separator: "/")
     }
 }
