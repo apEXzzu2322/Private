@@ -357,7 +357,7 @@ final class ButtonSkipTransitionModel: ObservableObject {
     }
 
     /// The motion model started crossing/releasing/taking over:
-    /// lift this frost in the same moment, over the same 0.55,
+    /// lift this frost in the same moment, over the same clock,
     /// so the outgoing layer, incoming layer, still card and
     /// frost all exchange together. Remembered if the song has
     /// not landed here yet.
@@ -391,10 +391,15 @@ final class ButtonSkipTransitionModel: ObservableObject {
               phase == .frosting || phase == .holding || phase == .reversing else { return }
         phase = .revealing
         let remaining = Double(max(0, 1 - presentationProgress))
-        // A motion pulse clears over the same 0.55 the motion
-        // model's release/crossing uses, so the single frost
-        // layer and the cover exchange stay in step.
-        let duration = isMotionPulse ? 0.55 : max(0.30, 0.62 * remaining)
+        // A motion pulse clears on the motion model's own
+        // clock — the longer crossing when a dynamic cover is
+        // clearing in, the release otherwise — so the single
+        // frost layer and the cover exchange stay in step.
+        let duration = isMotionPulse
+            ? (incomingKnownMotion
+               ? MotionCoverModel.crossingDuration
+               : MotionCoverModel.releaseDuration)
+            : max(0.30, 0.62 * remaining)
         // Ease-in-out both ways: the frost clears gradually and
         // settles without a fast start snapping the card sharp.
         withAnimation(.easeInOut(duration: duration)) {
@@ -659,11 +664,11 @@ private struct ButtonSkipArtworkCards: View, Animatable {
         ZStack {
             card(outgoing, shadowOpacity: shadowOpacity)
                 .scaleEffect((outgoingStartScale + (1 - outgoingStartScale) * frost)
-                    * (1 + 0.03 * frost))
+                    * (1 + (motionPulse ? 0.05 : 0.03) * frost))
                 .offset(x: outgoingStartX * (1 - frost))
-                .blur(radius: Self.quantizedBlur(frost * 12))
+                .blur(radius: Self.quantizedBlur(frost * (motionPulse ? 14 : 12)))
                 .saturation(Double(1 - 0.35 * frost))
-                .overlay { veil(0.32 * frost) }
+                .overlay { veil((motionPulse ? 0.38 : 0.32) * frost) }
                 // Fade the outgoing card out over the reveal's
                 // second half: held opaque through the first half
                 // so the clear live cover cannot shine through the
@@ -911,6 +916,7 @@ struct ButtonSkipMotionPulseLayer: View {
             if model.isActive, model.isMotionPulse {
                 ButtonSkipMotionPulse(progress: model.progress,
                                       overlayOpacity: model.overlayOpacity,
+                                      incomingDynamic: model.incomingKnownMotion,
                                       presentationBox: model)
             }
         }
@@ -922,6 +928,9 @@ struct ButtonSkipMotionPulseLayer: View {
 private struct ButtonSkipMotionPulse: View, Animatable {
     var progress: CGFloat
     let overlayOpacity: Double
+    /// Static -> known dynamic peaks a touch more solid so the
+    /// square visibly dissolves through the frost.
+    let incomingDynamic: Bool
     let presentationBox: ButtonSkipTransitionModel
 
     var animatableData: CGFloat {
@@ -941,8 +950,8 @@ private struct ButtonSkipMotionPulse: View, Animatable {
             // as a black screen; the outgoing cover stays
             // faintly visible behind the frost.
             Rectangle().fill(.thinMaterial)
-                .opacity(Double(0.85 * strength))
-            Color.black.opacity(Double(0.16 * strength))
+                .opacity(Double((incomingDynamic ? 0.96 : 0.85) * strength))
+            Color.black.opacity(Double((incomingDynamic ? 0.22 : 0.16) * strength))
         }
         .opacity(overlayOpacity)
         .ignoresSafeArea()

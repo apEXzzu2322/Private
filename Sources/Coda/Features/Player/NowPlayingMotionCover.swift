@@ -62,6 +62,14 @@ struct MotionCover: Equatable {
 /// swipe skips share one reveal and neither can jump at handover.
 @MainActor
 final class MotionCoverModel: ObservableObject {
+    /// Static square -> dynamic cover exchange. Slightly longer
+    /// than the 0.55 release onto a still cover so the square
+    /// visibly dissolves through the frost instead of reading
+    /// as a direct swap, without holding the page up.
+    static let crossingDuration = 0.68
+    static let takeoverDuration = 0.75
+    static let releaseDuration = 0.55
+
     enum Phase: Equatable {
         /// Settled: the cover (if any) simply owns the page.
         case idle
@@ -115,6 +123,10 @@ final class MotionCoverModel: ObservableObject {
     /// When the current reveal/release started, to estimate how
     /// far it had got if another skip interrupts it.
     private var presentationStartedAt: Date?
+    /// Duration of the reveal/release in flight, so an
+    /// interrupting skip estimates its progress on the same
+    /// clock the layers are actually animating on.
+    private var presentationDuration = releaseDuration
     /// Retained outgoing layer's opacity while it is being
     /// re-raised under frost after an interrupted reveal,
     /// instead of jumping straight back to opaque.
@@ -204,15 +216,15 @@ final class MotionCoverModel: ObservableObject {
     /// the song did not change, only its cover came alive.
     var incomingScale: CGFloat {
         let reveal = CGFloat(Self.smoothstep(revealProgress))
-        if phase == .takeover { return 1.03 - 0.03 * reveal }
-        let start: CGFloat = revealIsNext ? 1.06 : 0.94
+        if phase == .takeover { return 1.05 - 0.05 * reveal }
+        let start: CGFloat = revealIsNext ? 1.08 : 0.92
         return start + (1 - start) * reveal
     }
 
     var incomingX: CGFloat {
         guard phase == .crossing else { return 0 }
         let reveal = CGFloat(Self.smoothstep(revealProgress))
-        return (revealIsNext ? 12 : -12) * (1 - reveal)
+        return (revealIsNext ? 16 : -16) * (1 - reveal)
     }
 
     /// How the still card participates: `(progress, fadesOut)`.
@@ -289,7 +301,8 @@ final class MotionCoverModel: ObservableObject {
 
     private var estimatedReveal: Double {
         guard let presentationStartedAt else { return revealProgress }
-        return min(max(Date().timeIntervalSince(presentationStartedAt) / 0.55, 0), 1)
+        return min(max(Date().timeIntervalSince(presentationStartedAt)
+                       / presentationDuration, 0), 1)
     }
 
     /// Synchronous takeover before a button/swipe skip actually
@@ -553,12 +566,14 @@ final class MotionCoverModel: ObservableObject {
             // just left needed two settles instead of one.
             // Keep the reveal complete so the layer stays
             // opaque and unshifted, and only the frost lifts,
-            // once, over the same 0.55 as the button pulse.
+            // once, over the same crossing duration as the
+            // button pulse.
             // The swipe path keeps reveal 0: its placeholder
             // square is what landed, and the crossing at
             // landing exchanges it for the video.
             if !swipeLandingPending {
                 presentationStartedAt = Date()
+                presentationDuration = Self.crossingDuration
                 outgoingOpacityOverride = nil
             }
             withTransaction(jump) {
@@ -575,11 +590,11 @@ final class MotionCoverModel: ObservableObject {
                 }
                 return
             }
-            withAnimation(.easeInOut(duration: 0.55)) {
+            withAnimation(.easeInOut(duration: Self.crossingDuration)) {
                 revealProgress = 1
                 frostStrength = 0
             }
-            schedulePresentation(after: 0.63) { [weak self] in
+            schedulePresentation(after: Self.crossingDuration + 0.08) { [weak self] in
                 guard let self, self.phase == .crossing else { return }
                 self.phase = .idle
             }
@@ -764,15 +779,16 @@ final class MotionCoverModel: ObservableObject {
         cancelPresentationTasks()
         outgoingOpacityOverride = nil
         presentationStartedAt = Date()
+        presentationDuration = Self.crossingDuration
         phase = .crossing
-        // Same 0.55 as the release and the button pulse, so every
-        // layer of the exchange (incoming, outgoing, placeholder,
-        // frost) starts and settles together.
-        withAnimation(.easeInOut(duration: 0.55)) {
+        // One clock for every layer of the exchange (incoming,
+        // outgoing, placeholder, frost, button pulse), so they
+        // start and settle together.
+        withAnimation(.easeInOut(duration: Self.crossingDuration)) {
             revealProgress = 1
             frostStrength = 0
         }
-        schedulePresentation(after: 0.63) { [weak self] in
+        schedulePresentation(after: Self.crossingDuration + 0.08) { [weak self] in
             guard let self, self.phase == .crossing else { return }
             self.outgoingCover = nil
             self.phase = .idle
@@ -796,14 +812,17 @@ final class MotionCoverModel: ObservableObject {
         withTransaction(jump) { revealProgress = 0 }
         outgoingOpacityOverride = nil
         presentationStartedAt = Date()
+        presentationDuration = Self.takeoverDuration
         phase = .takeover
-        withAnimation(.easeInOut(duration: 0.65)) { revealProgress = 1 }
-        withAnimation(.easeInOut(duration: 0.28)) { frostStrength = 1 }
-        schedulePresentation(after: 0.28) { [weak self] in
-            guard let self, self.phase == .takeover else { return }
-            withAnimation(.easeInOut(duration: 0.42)) { self.frostStrength = 0 }
+        withAnimation(.easeInOut(duration: Self.takeoverDuration)) {
+            revealProgress = 1
         }
-        schedulePresentation(after: 0.73) { [weak self] in
+        withAnimation(.easeInOut(duration: 0.32)) { frostStrength = 1 }
+        schedulePresentation(after: 0.32) { [weak self] in
+            guard let self, self.phase == .takeover else { return }
+            withAnimation(.easeInOut(duration: 0.48)) { self.frostStrength = 0 }
+        }
+        schedulePresentation(after: Self.takeoverDuration + 0.08) { [weak self] in
             guard let self, self.phase == .takeover else { return }
             self.outgoingCover = nil
             self.phase = .idle
@@ -824,12 +843,13 @@ final class MotionCoverModel: ObservableObject {
         cancelPresentationTasks()
         outgoingOpacityOverride = nil
         presentationStartedAt = Date()
+        presentationDuration = Self.releaseDuration
         phase = .releasing
-        withAnimation(.easeInOut(duration: 0.55)) {
+        withAnimation(.easeInOut(duration: Self.releaseDuration)) {
             revealProgress = 1
             frostStrength = 0
         }
-        schedulePresentation(after: 0.63) { [weak self] in
+        schedulePresentation(after: Self.releaseDuration + 0.08) { [weak self] in
             guard let self, self.phase == .releasing else { return }
             self.outgoingCover = nil
             self.phase = .idle
@@ -1119,6 +1139,18 @@ struct MotionCoverFrostLayer: View {
     @ObservedObject var model: MotionCoverModel
     let visible: Bool
 
+    /// Incoming-dynamic phases peak more solid than a release
+    /// onto a still cover.
+    private var incomingDynamic: Bool {
+        switch model.phase {
+        case .holding, .crossing, .takeover: return true
+        case .idle, .takeoverWaiting, .holdingOutgoing, .releasing:
+            return false
+        }
+    }
+    private var materialOpacity: Double { incomingDynamic ? 0.96 : 0.85 }
+    private var veilOpacity: Double { incomingDynamic ? 0.22 : 0.16 }
+
     var body: some View {
         Group {
             if visible, model.frostStrength > 0.001 {
@@ -1126,11 +1158,14 @@ struct MotionCoverFrostLayer: View {
                     // Thin material, lightly darkened: regular
                     // material plus a heavy black veil read as a
                     // black screen at peak, especially stacked
-                    // with the button pulse. The outgoing cover
-                    // stays faintly visible behind the frost.
+                    // with the button pulse. A static -> dynamic
+                    // exchange peaks a touch more solid so the
+                    // square visibly dissolves through it; the
+                    // outgoing cover stays faintly visible
+                    // behind the frost either way.
                     Rectangle().fill(.thinMaterial)
-                        .opacity(0.85 * model.frostStrength)
-                    Color.black.opacity(0.16 * model.frostStrength)
+                        .opacity(materialOpacity * model.frostStrength)
+                    Color.black.opacity(veilOpacity * model.frostStrength)
                 }
                 .ignoresSafeArea()
             }

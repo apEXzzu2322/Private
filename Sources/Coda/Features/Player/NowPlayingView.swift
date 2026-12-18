@@ -628,9 +628,11 @@ struct NowPlayingView: View {
         switch phase {
         case .crossing, .takeover:
             // Dynamic clearing in: stack up, placeholder down,
-            // over the reveal's own 0.55 (`revealProgress` is
+            // on the reveal's own clock (`revealProgress` is
             // already at its destination value here).
-            let remaining = 0.55
+            let remaining = phase == .takeover
+                ? MotionCoverModel.takeoverDuration
+                : MotionCoverModel.crossingDuration
             withAnimation(.easeInOut(duration: remaining)) {
                 artworkSwipeOffset.motionStackHandoffOpacity = 1
                 artworkSwipeOffset.landedMotionPlaceholderOpacity = 0

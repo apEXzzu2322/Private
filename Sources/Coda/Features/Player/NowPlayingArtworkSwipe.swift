@@ -798,7 +798,8 @@ struct ArtworkSwipeCards<Current: View>: View, Animatable {
                     .offset(x: offset - pageWidth)
             }
             current()
-                .scaleEffect(currentBaseScale * (1 - 0.02 * progress))
+                .scaleEffect(currentBaseScale * (1 - 0.02 * progress)
+                             * overrideScale)
                 .blur(radius: currentBlur + overrideBlur)
                 .saturation(overrideSaturation)
                 .opacity(overrideOpacity ?? (motionCoverReady || stillSuppressed
@@ -872,6 +873,14 @@ struct ArtworkSwipeCards<Current: View>: View, Animatable {
         let reveal = stillOverrideProgress
         let smooth = reveal * reveal * (3 - 2 * reveal)
         return stillOverrideFadesOut ? 1 - smooth : smooth
+    }
+
+    /// The still square grows a touch as it dissolves into
+    /// the dynamic cover, so the exchange reads as the square
+    /// opening into the video rather than a plain fade.
+    private var overrideScale: CGFloat {
+        guard let stillOverrideProgress, stillOverrideFadesOut else { return 1 }
+        return 1 + 0.035 * CGFloat(stillOverrideProgress)
     }
 
     private var overrideBlur: CGFloat {
