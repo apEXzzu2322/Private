@@ -60,7 +60,7 @@ struct SettingsView: View {
                     Text(settings.usesCellularQuality ? settings.cellularPlaybackQuality.title : settings.wifiPlaybackQuality.title)
                 }
 
-                // iOS 音质/音效/歌曲过渡在播放设置页底部胶囊，设置根入口移除；
+                // iOS 音质在播放设置页第二组直接拉出、音效/歌曲过渡进底部胶囊，设置根入口移除；
                 // Mac 通用页是外观页，歌曲过渡仍从这里进，功能不丢失。
                 AutoMixSettingsLink()
                 #endif
@@ -303,8 +303,9 @@ private struct GeneralSettingsPage: View {
     }
 }
 
-/// 播放设置（与通用/源管理平行、不同组）：缓存两项一组直接拉出，
-/// 音质/音效/歌曲过渡一组，依次进底部胶囊。音源分段在源管理顶部。
+/// 播放设置（与通用/源管理平行、不同组）：缓存两项第一组直接拉出，
+/// 期望音质（滑杆版）单独第二组直接拉出，音效/歌曲过渡第三组
+/// 依次进底部胶囊。音源分段在源管理顶部。
 private struct PlaybackSettingsPage: View {
     @EnvironmentObject private var settings: SettingsManager
     /// 当前打开的胶囊，同一时间只开一个。
@@ -334,8 +335,10 @@ private struct PlaybackSettingsPage: View {
             } footer: {
                 Text("播放时按队列顺序提前缓存接下来的歌曲；关闭音频缓存或低电量模式下不触发。")
             }
+            // 第二组：期望音质滑杆版直接拉出本页（Wi-Fi/蜂窝双滑杆
+            // + 优先全景声），不再进底部胶囊。
+            PlaybackQualitySection()
             Section {
-                GeneralCapsuleEntryRow(kind: .quality, presented: $presentedCapsule)
                 GeneralCapsuleEntryRow(kind: .sound, presented: $presentedCapsule)
                 GeneralCapsuleEntryRow(kind: .autoMix, presented: $presentedCapsule)
             }
