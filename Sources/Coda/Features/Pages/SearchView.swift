@@ -348,6 +348,13 @@ struct SearchView: View {
     /// Re-entering the tab restores these at once instead of clearing
     /// the chips and reloading them (appear → hide → appear flicker).
     @State private var hotKeywords: [MusicProvider: [String]] = [:]
+    /// Bumped when the platform registry changes or the page becomes
+    /// visible with no keywords yet, so the loading task below reruns.
+    /// The wide iPad shell mounts this page at launch, before plugins
+    /// register: the first load then sees an unsupported platform and
+    /// returns nothing, and without a rerun the chips stay empty for
+    /// the whole session even after registration redraws the row.
+    @State private var keywordReloadToken = 0
     @FocusState private var searchFocused: Bool
     @Binding private var focusRequested: Bool
     /// Bumped by the tab bar each time the search tab is entered from another
@@ -412,7 +419,19 @@ struct SearchView: View {
         // search field / chips while typing. The query is already in the field.
         .appTabRootNavigationTitle(String(localized: "搜索"))
         .onChange(of: mode.searchProviders) { session.platformsChanged(to: $0) }
-        .task(id: "\(MusicProviderContext.shared.current.rawValue):keywords:\(searchText)") {
+        .onReceive(NotificationCenter.default.publisher(for: PlatformRegistry.didChange)) { _ in
+            keywordReloadToken += 1
+        }
+        .onPageVisibilityChange { visible in
+            // Entering the tab with an empty field and no chips retries
+            // the load (launch-time failure, offline, plugin just
+            // registered); with chips shown this never fires a reload.
+            if visible, searchKeywords.isEmpty,
+               searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                keywordReloadToken += 1
+            }
+        }
+        .task(id: "\(MusicProviderContext.shared.current.rawValue):keywords:\(searchText):\(keywordReloadToken)") {
             let provider = MusicProviderContext.shared.current
             let keyword = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
             guard provider.supports(.searchSuggestions) else {
@@ -434,7 +453,10 @@ struct SearchView: View {
                 let loaded = try await SearchKeywords.load(provider: provider, keyword: keyword)
                 guard !Task.isCancelled, keyword == searchText.trimmingCharacters(in: .whitespacesAndNewlines) else { return }
                 let items = SearchKeywords.unique(loaded, excluding: keyword, limit: 8)
-                if keyword.isEmpty {
+                if keyword.isEmpty, !items.isEmpty {
+                    // An empty result may be a launch-time race (plugin
+                    // not registered yet); caching it would keep the
+                    // row empty on every later tab entry.
                     hotKeywords[provider] = items
                 }
                 if searchKeywords != items { searchKeywords = items }
