@@ -1,0 +1,9 @@
+/* What to say to Siri (App/AppIntents.swift); every phrase names the app. */
+/* Deep-link actions (#6550, #3142): Search, Open Source, Play Link, Continue Watching. */
+"Search in ${applicationName}" = "${applicationName}で検索";
+"Search ${applicationName}" = "${applicationName}を検索";
+"Open a source in ${applicationName}" = "${applicationName}で配信ソースを開く";
+"Play a link in ${applicationName}" = "${applicationName}でリンクを再生";
+"Play a link with ${applicationName}" = "${applicationName}でURLを再生";
+"Continue watching in ${applicationName}" = "${applicationName}で視聴を続ける";
+"Resume watching in ${applicationName}" = "${applicationName}で続きを見る";

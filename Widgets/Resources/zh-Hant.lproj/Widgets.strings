@@ -1,0 +1,32 @@
+/* The widgets' text (Widgets/, Docs/widgets.md): their names and descriptions in the gallery, their labels, and their
+   buttons' intent titles. Scripts/check-localizations.py checks it like TVCore's table. */
+"Add favorites in Yingxia and they show up here." = "在映匣中收藏的內容會顯示在這裡。";
+"Airing Today" = "今日播出";
+"Choose whose library this widget shows." = "選擇此小工具顯示哪個使用者的內容。";
+"Continue Watching" = "繼續觀看";
+"Discover" = "探索";
+"Favorites" = "收藏";
+"Follow a show in Discover to see its next episodes." = "在探索中追劇，新集就會顯示在這裡。";
+"Link" = "連結";
+"Locked" = "已鎖定";
+"My Shows" = "追劇日曆";
+"New episodes of the shows you follow, and what airs today." = "你追的劇的新集，以及今日播出的節目。";
+"No favorites yet" = "還沒有收藏";
+"Nothing coming up" = "近期沒有新集";
+"Nothing to continue" = "沒有可繼續觀看的內容";
+"Open in Yingxia" = "在映匣中打開";
+"Open Yingxia to set up this widget." = "打開映匣以設定此小工具。";
+"Open Yingxia to unlock." = "打開映匣以解鎖。";
+"Opens Search in Yingxia." = "打開映匣的搜尋。";
+"Pick up the shows and movies you're watching." = "接著看你正在看的劇集和電影。";
+"Profile" = "使用者";
+"Quick Actions" = "快速操作";
+"Resumes what you watched last." = "繼續播放上次觀看的內容。";
+"Search" = "搜尋";
+"Search Yingxia" = "搜尋映匣";
+"Search, or jump to a section." = "搜尋，或直接前往某個欄目。";
+"Start watching something and it shows up here." = "開始觀看後，內容會顯示在這裡。";
+"Today" = "今天";
+"Tomorrow" = "明天";
+"Your favorite shows and movies, a tap away." = "收藏的劇集和電影，一點即達。";
+"History" = "歷史";

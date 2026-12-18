@@ -1,0 +1,32 @@
+/* The widgets' text (Widgets/, Docs/widgets.md): their names and descriptions in the gallery, their labels, and their
+   buttons' intent titles. Scripts/check-localizations.py checks it like TVCore's table. */
+"Add favorites in Yingxia and they show up here." = "映匣でお気に入りに追加すると、ここに表示されます。";
+"Airing Today" = "今日の放送";
+"Choose whose library this widget shows." = "このウィジェットに表示するプロフィールを選びます。";
+"Continue Watching" = "視聴を続ける";
+"Discover" = "見つける";
+"Favorites" = "お気に入り";
+"Follow a show in Discover to see its next episodes." = "「見つける」で番組をフォローすると、次のエピソードがここに表示されます。";
+"Link" = "リンク";
+"Locked" = "ロック中";
+"My Shows" = "フォロー中の番組";
+"New episodes of the shows you follow, and what airs today." = "フォロー中の番組の新エピソードと、今日の放送。";
+"No favorites yet" = "お気に入りはまだありません";
+"Nothing coming up" = "予定はありません";
+"Nothing to continue" = "続きの作品はありません";
+"Open in Yingxia" = "映匣で開く";
+"Open Yingxia to set up this widget." = "映匣を開いてこのウィジェットを設定してください。";
+"Open Yingxia to unlock." = "映匣を開いてロックを解除してください。";
+"Opens Search in Yingxia." = "映匣の検索を開きます。";
+"Pick up the shows and movies you're watching." = "視聴中の番組や映画の続きを再生します。";
+"Profile" = "プロフィール";
+"Quick Actions" = "クイックアクション";
+"Resumes what you watched last." = "最後に視聴した作品を再開します。";
+"Search" = "検索";
+"Search Yingxia" = "映匣を検索";
+"Search, or jump to a section." = "検索、またはセクションへ移動します。";
+"Start watching something and it shows up here." = "視聴を始めると、ここに表示されます。";
+"Today" = "今日";
+"Tomorrow" = "明日";
+"Your favorite shows and movies, a tap away." = "お気に入りの番組や映画にすぐアクセス。";
+"History" = "履歴";

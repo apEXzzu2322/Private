@@ -1,0 +1,32 @@
+/* The widgets' text (Widgets/, Docs/widgets.md): their names and descriptions in the gallery, their labels, and their
+   buttons' intent titles. Scripts/check-localizations.py checks it like TVCore's table. */
+"Add favorites in Yingxia and they show up here." = "Add favorites in Yingxia and they show up here.";
+"Airing Today" = "Airing Today";
+"Choose whose library this widget shows." = "Choose whose library this widget shows.";
+"Continue Watching" = "Continue Watching";
+"Discover" = "Discover";
+"Favorites" = "Favorites";
+"Follow a show in Discover to see its next episodes." = "Follow a show in Discover to see its next episodes.";
+"Link" = "Link";
+"Locked" = "Locked";
+"My Shows" = "My Shows";
+"New episodes of the shows you follow, and what airs today." = "New episodes of the shows you follow, and what airs today.";
+"No favorites yet" = "No favorites yet";
+"Nothing coming up" = "Nothing coming up";
+"Nothing to continue" = "Nothing to continue";
+"Open in Yingxia" = "Open in Yingxia";
+"Open Yingxia to set up this widget." = "Open Yingxia to set up this widget.";
+"Open Yingxia to unlock." = "Open Yingxia to unlock.";
+"Opens Search in Yingxia." = "Opens Search in Yingxia.";
+"Pick up the shows and movies you're watching." = "Pick up the shows and movies you're watching.";
+"Profile" = "Profile";
+"Quick Actions" = "Quick Actions";
+"Resumes what you watched last." = "Resumes what you watched last.";
+"Search" = "Search";
+"Search Yingxia" = "Search Yingxia";
+"Search, or jump to a section." = "Search, or jump to a section.";
+"Start watching something and it shows up here." = "Start watching something and it shows up here.";
+"Today" = "Today";
+"Tomorrow" = "Tomorrow";
+"Your favorite shows and movies, a tap away." = "Your favorite shows and movies, a tap away.";
+"History" = "History";
