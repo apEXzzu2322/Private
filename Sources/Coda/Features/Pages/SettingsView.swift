@@ -263,14 +263,12 @@ private struct GeneralSettingsPage: View {
         })
         #else
         // 主题/封面菜单弹窗、播放三开关单独拉出。音质/音效/歌曲过渡
-        // 已移到播放设置页底部胶囊。封面两开关只在 iPhone 上有效，
-        // 入口条件与原封面 Section 一致，iPad 上不出现无效入口。
+        // 已移到播放设置页底部胶囊。封面入口 iPhone/iPad 都有：
+        // 锁屏全屏只在 iPhone 菜单里出现，iPad 只露动态封面一项。
         SettingsPageForm {
             Section {
                 themePicker
-                if UIDevice.current.userInterfaceIdiom == .phone {
-                    GeneralCoverMenuRow()
-                }
+                GeneralCoverMenuRow()
             }
             Section {
                 Toggle("播放页常亮", isOn: $settings.keepNowPlayingAwake)

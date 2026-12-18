@@ -37,7 +37,7 @@ struct AlbumDetailView: View {
     private var usesPlaylistStyle: Bool { phoneLayout.isEnabled }
     #if os(iOS)
     private var motionCoverEnabled: Bool {
-        UIDevice.current.userInterfaceIdiom == .phone && usesPlaylistStyle && settings.motionCoverEnabled && !reduceMotion
+        usesPlaylistStyle && settings.motionCoverEnabled && !reduceMotion
     }
     #endif
 

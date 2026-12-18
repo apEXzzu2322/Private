@@ -1,15 +1,39 @@
 import SwiftUI
 
-/// Explore-only rhythm, aligned to the reference layout: smaller
-/// 155pt covers with two-line titles, compact capsules and tighter
-/// section spacing than the home shelves. Kept local so the
-/// recommendation page keeps its 178pt cards and wider rhythm.
-private enum ExploreLayout {
-    static let sectionSpacing: CGFloat = 20
-    static let headerSpacing: CGFloat = 12
-    static let headerHeight: CGFloat = 32
-    static let coverSize: CGFloat = 155
-    static let capsuleSpacing: CGFloat = 10
+/// Explore-only rhythm, split by presentation so the phone tuning
+/// never leaks onto iPad (or Mac) wide windows. The phone values are
+/// the reference layout exactly as shipped: 155pt covers with
+/// two-line titles, compact capsules and tight section spacing.
+/// Wide windows keep the home shelves' 178pt cards and wider rhythm,
+/// with capsules sized for the larger canvas. Compact iPad windows
+/// (Split View / Slide Over below the phone-layout threshold) take
+/// the phone values through `PhonePageLayout`, like every other page.
+private struct ExploreLayout {
+    let sectionSpacing: CGFloat
+    let headerSpacing: CGFloat
+    let headerHeight: CGFloat
+    let coverSize: CGFloat
+    let capsuleSpacing: CGFloat
+    let capsuleHorizontalPadding: CGFloat
+    let capsuleVerticalPadding: CGFloat
+    let capsuleEstimatedHeight: CGFloat
+    let categoryEstimatedHeight: CGFloat
+    let skeletonCardCount: Int
+
+    static let phone = ExploreLayout(
+        sectionSpacing: 20, headerSpacing: 12, headerHeight: 32,
+        coverSize: 155, capsuleSpacing: 10,
+        capsuleHorizontalPadding: 15, capsuleVerticalPadding: 8,
+        capsuleEstimatedHeight: 34, categoryEstimatedHeight: 260,
+        skeletonCardCount: 4)
+    static let wide = ExploreLayout(
+        sectionSpacing: HomeLayout.sectionSpacing,
+        headerSpacing: HomeLayout.headerSpacing,
+        headerHeight: HomeLayout.headerHeight,
+        coverSize: HomeLayout.coverSize, capsuleSpacing: 12,
+        capsuleHorizontalPadding: 18, capsuleVerticalPadding: 10,
+        capsuleEstimatedHeight: 42, categoryEstimatedHeight: 310,
+        skeletonCardCount: 8)
 }
 
 /// Dedicated Explore tab root: every enabled platform's charts and curated playlist shelves.
@@ -50,15 +74,16 @@ struct ExploreShelves: View {
     @Namespace private var capsuleSelection
     @Environment(\.colorScheme) private var colorScheme
     private var phoneLayout = PhonePageLayout()
+    private var layout: ExploreLayout { phoneLayout.isEnabled ? .phone : .wide }
 
     var body: some View {
         let categories = catalog.categories.exploreCategories(in: section)
-        PageSectionStack(spacing: ExploreLayout.sectionSpacing) {
+        PageSectionStack(spacing: layout.sectionSpacing) {
             capsuleRow
-                .pageSection(kind: "explore-capsules", estimatedHeight: 34)
+                .pageSection(kind: "explore-capsules", estimatedHeight: layout.capsuleEstimatedHeight)
             ForEach(categories) { category in
                 ExploreCategoryShelf(category: category)
-                    .pageSection(kind: "explore-category", estimatedHeight: 260)
+                    .pageSection(kind: "explore-category", estimatedHeight: layout.categoryEstimatedHeight)
                     .transition(.opacity)
             }
             if categories.isEmpty, section != .featured {
@@ -88,7 +113,7 @@ struct ExploreShelves: View {
     }
 
     private var capsuleRow: some View {
-        HStack(spacing: ExploreLayout.capsuleSpacing) {
+        HStack(spacing: layout.capsuleSpacing) {
             ForEach(ExploreSection.allCases) { capsule in
                 capsuleButton(capsule)
             }
@@ -106,14 +131,16 @@ struct ExploreShelves: View {
             section = capsule
         } label: {
             Text(capsule.title)
-                .font(.footnote.weight(selected ? .semibold : .medium))
+                .font(phoneLayout.isEnabled
+                    ? .footnote.weight(selected ? .semibold : .medium)
+                    : .subheadline.weight(selected ? .semibold : .medium))
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
                 .foregroundStyle(selected
                     ? (colorScheme == .dark ? Color.black : Color.white)
                     : Color.primary)
-                .padding(.horizontal, 15)
-                .padding(.vertical, 8)
+                .padding(.horizontal, layout.capsuleHorizontalPadding)
+                .padding(.vertical, layout.capsuleVerticalPadding)
                 .background {
                     ZStack {
                         Color.clear.compatGlass(in: Capsule())
@@ -135,11 +162,13 @@ struct ExploreShelves: View {
 
 /// Radio shelves moved from Home to the bottom of Explore.
 private struct ExploreRadiosSection: View {
+    private var phoneLayout = PhonePageLayout()
+    private var layout: ExploreLayout { phoneLayout.isEnabled ? .phone : .wide }
     @ObservedObject private var homeModel = AggregateHomeModel.shared
     @Environment(\.openDestination) private var openDestination
 
     var body: some View {
-        VStack(alignment: .leading, spacing: ExploreLayout.sectionSpacing) {
+        VStack(alignment: .leading, spacing: layout.sectionSpacing) {
             ForEach(homeModel.homes) { home in
                 ExploreProviderRadioShelf(home: home)
             }
@@ -154,6 +183,8 @@ private struct ExploreProviderRadioShelf: View {
     @ObservedObject var home: AggregateProviderHome
     @ObservedObject var discovery: HomeDiscoveryModel
     @Environment(\.openDestination) private var openDestination
+    private var phoneLayout = PhonePageLayout()
+    private var layout: ExploreLayout { phoneLayout.isEnabled ? .phone : .wide }
 
     init(home: AggregateProviderHome) {
         self.home = home
@@ -163,15 +194,15 @@ private struct ExploreProviderRadioShelf: View {
     var body: some View {
         let radios = home.playlists(in: .radios)
         if !radios.isEmpty {
-            VStack(alignment: .leading, spacing: ExploreLayout.headerSpacing) {
+            VStack(alignment: .leading, spacing: layout.headerSpacing) {
                 AggregateSectionHeader(provider: home.provider, title: home.provider.homeTitle(for: .radios)) {
                     openDestination(.aggregate(.discovery(home.provider, .radios)))
                 }
-                HomeCoverShelf(items: radios, cardWidth: ExploreLayout.coverSize, rows: 1) { playlist in
+                HomeCoverShelf(items: radios, cardWidth: layout.coverSize, rows: 1) { playlist in
                     NavigationLink(value: Destination.playlist(playlist.id)) {
                         PlaylistCoverCard(playlist: playlist,
                                           subtitle: playlist.copywriter ?? playlist.creator?.nickname,
-                                          size: ExploreLayout.coverSize,
+                                          size: layout.coverSize,
                                           cornerRadius: HomeLayout.coverCornerRadius,
                                           badge: home.provider, titleLineLimit: 2) {
                             Task { await ExplorePlayback.play(playlist) }
@@ -223,7 +254,8 @@ private struct ExploreCategoryShelf: View {
         model = .shared(category.title)
     }
 
-    private var cardWidth: CGFloat { ExploreLayout.coverSize }
+    private var layout: ExploreLayout { phoneLayout.isEnabled ? .phone : .wide }
+    private var cardWidth: CGFloat { layout.coverSize }
 
     /// Empty and not yet answered — including the first frame
     /// before the entry task runs (`isLoading` still false) and a
@@ -235,15 +267,15 @@ private struct ExploreCategoryShelf: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: ExploreLayout.headerSpacing) {
+        VStack(alignment: .leading, spacing: layout.headerSpacing) {
             SectionHeader(title: LocalizedStringKey(category.title), action: {
                 openDestination(.exploreCategory(category.title))
             })
-                .frame(maxWidth: .infinity, minHeight: ExploreLayout.headerHeight, alignment: .leading)
+                .frame(maxWidth: .infinity, minHeight: layout.headerHeight, alignment: .leading)
                 .padding(.horizontal, phoneLayout.contentInset)
 
             if showsSkeleton {
-                ExploreShelfSkeleton(cardWidth: cardWidth,
+                ExploreShelfSkeleton(cardWidth: cardWidth, cardCount: layout.skeletonCardCount,
                                      showsSubtitle: category.title == "电台",
                                      horizontalInset: phoneLayout.contentInset)
             } else if model.items.isEmpty, let error = model.errorMessage {
@@ -318,12 +350,13 @@ private struct ExploreCategoryShelf: View {
 /// shelves near the screen.
 private struct ExploreShelfSkeleton: View {
     let cardWidth: CGFloat
+    var cardCount: Int = 4
     let showsSubtitle: Bool
     let horizontalInset: CGFloat
 
     var body: some View {
         HStack(alignment: .top, spacing: Theme.Spacing.component) {
-            ForEach(0..<4, id: \.self) { _ in card }
+            ForEach(0..<cardCount, id: \.self) { _ in card }
         }
         .padding(.horizontal, horizontalInset)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -379,7 +412,9 @@ struct ExploreCategoryView: View {
                         NavigationLink(value: Destination.playlist(item.playlist.id)) {
                             PlaylistCoverCard(playlist: item.playlist,
                                               subtitle: title == "电台" ? item.playlist.copywriter ?? item.playlist.creator?.nickname : nil,
-                                              badge: item.provider) {
+                                              size: phoneLayout.isEnabled ? Theme.Layout.cardSize : ExploreLayout.wide.coverSize,
+                                              badge: item.provider,
+                                              titleLineLimit: phoneLayout.isEnabled ? 1 : 2) {
                                 Task { await ExplorePlayback.play(item.playlist) }
                             }
                         }

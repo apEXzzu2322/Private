@@ -34,7 +34,7 @@ struct ArtistDetailView: View {
     private var usesPhoneHeader: Bool { phoneLayout.isEnabled }
     #if os(iOS)
     private var motionCoverEnabled: Bool {
-        UIDevice.current.userInterfaceIdiom == .phone && usesPhoneHeader && settings.motionCoverEnabled && !reduceMotion
+        usesPhoneHeader && settings.motionCoverEnabled && !reduceMotion
     }
     #endif
 

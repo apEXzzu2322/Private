@@ -478,8 +478,13 @@ struct NowPlayingView: View {
         let presented: Bool
     }
 
+    /// iPhone and iPad share the portrait artwork page and its
+    /// motion-cover stack, so the dynamic cover (and its frosted
+    /// static/dynamic exchange) runs identically on both. The
+    /// landscape split layout never mounts the backdrop stack and
+    /// keeps its static square card beside the lyrics.
     private var motionCoverEnabled: Bool {
-        UIDevice.current.userInterfaceIdiom == .phone && settings.motionCoverEnabled && !reducePlayerMotion
+        settings.motionCoverEnabled && !reducePlayerMotion
     }
 
     /// The artwork page is filled by the motion cover. Until its first frame

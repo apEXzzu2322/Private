@@ -873,16 +873,44 @@ struct AccountSwitcherGlassPill: View {
         return count == 0 ? String(localized: "未启用平台") : String(localized: "\(count) 个平台")
     }
 
+    /// iPad wide windows name the enabled platforms instead of only
+    /// counting them, so the capsule itself shows what is on. Mac
+    /// keeps the shipped count label.
+    private var platformLabel: String {
+        #if os(iOS)
+        if UIDevice.current.userInterfaceIdiom == .pad,
+           !aggregateMode.browsingProviders.isEmpty {
+            return aggregateMode.browsingProviders.map(\.shortName).joined(separator: " · ")
+        }
+        #endif
+        return platformCount
+    }
+
+    private var showsPlatformMarks: Bool {
+        #if os(iOS)
+        UIDevice.current.userInterfaceIdiom == .pad && !aggregateMode.browsingProviders.isEmpty
+        #else
+        false
+        #endif
+    }
+
     var body: some View {
         Button { showPopover = true } label: {
             HStack(spacing: 8) {
-                AppIconImage(cornerRadius: 6)
-                    .frame(width: height - 14, height: height - 14)
-                    .accessibilityHidden(true)
-                Text(platformCount)
+                if showsPlatformMarks {
+                    PlatformMarkRow(providers: aggregateMode.browsingProviders, size: 16)
+                        .accessibilityHidden(true)
+                } else {
+                    AppIconImage(cornerRadius: 6)
+                        .frame(width: height - 14, height: height - 14)
+                        .accessibilityHidden(true)
+                }
+                Text(platformLabel)
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: showsPlatformMarks ? 260 : nil, alignment: .leading)
                 if accountManager.isSwitching {
                     ProgressView().controlSize(.mini).frame(width: 12, height: 12)
                 } else {
@@ -903,7 +931,7 @@ struct AccountSwitcherGlassPill: View {
         .blocksTouchPassThrough(in: Capsule())
         .disabled(accountManager.isSwitching)
         .accessibilityLabel("管理启用的账号")
-        .accessibilityValue(Text("Coda，\(platformCount)"))
+        .accessibilityValue(Text("Coda，\(platformLabel)"))
         .accessibilityIdentifier("sidebarPlatformMenu")
         .popover(isPresented: $showPopover, arrowEdge: .bottom) { AccountSwitcherPopover() }
         .task(id: "\(accountManager.currentID ?? "guest")|\(currentAccount?.credentials.hashValue ?? 0)") {

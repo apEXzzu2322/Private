@@ -610,18 +610,26 @@ struct GeneralCapsuleEntryRow: View {
 
 }
 
-/// 封面入口：与主题同款菜单弹窗（上下箭头），两开关在菜单里打勾，
-/// 不进底部胶囊。锁屏全屏封面是 iPhone + iOS 26 功能，条件与原
-/// 通用页一致；入口本身也只在 iPhone 上出现（见 GeneralSettingsPage）。
+/// 封面入口：与主题同款菜单弹窗（上下箭头），开关在菜单里打勾，
+/// 不进底部胶囊。锁屏全屏封面是 iPhone + iOS 26 功能，iPad 没有
+/// 全屏锁屏封面呈现，菜单与状态都不计入该项，只显示动态封面。
 struct GeneralCoverMenuRow: View {
     @EnvironmentObject private var settings: SettingsManager
+
+    private var isPhone: Bool {
+        #if os(iOS)
+        UIDevice.current.userInterfaceIdiom == .phone
+        #else
+        false
+        #endif
+    }
 
     /// 入口右侧当前状态，与主题显示当前预设同款（红色值 + 上下箭头）：
     /// 两开关都开「全屏+动态」，只开一个显示那个，都关「关闭」。
     /// 锁屏全屏是 iOS 26 功能，低版本菜单里没有该开关，状态不计入。
     private var statusText: String {
         var fullScreen = false
-        if #available(iOS 26.0, *) {
+        if isPhone, #available(iOS 26.0, *) {
             fullScreen = settings.lockScreenFullScreenArtworkEnabled
         }
         switch (fullScreen, settings.motionCoverEnabled) {
@@ -642,7 +650,7 @@ struct GeneralCoverMenuRow: View {
                 .layoutPriority(1)
             Spacer(minLength: Theme.Spacing.control)
             Menu {
-                if #available(iOS 26.0, *) {
+                if isPhone, #available(iOS 26.0, *) {
                     Toggle("锁屏全屏封面", isOn: $settings.lockScreenFullScreenArtworkEnabled)
                         .tint(Theme.accent)
                 }

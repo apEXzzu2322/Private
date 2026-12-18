@@ -554,6 +554,11 @@ struct SearchView: View {
                 AppTabRootTitleHeader(pageGapBelow: Theme.Spacing.section + 8)
                 if UIDevice.current.userInterfaceIdiom == .pad || phoneLayout.isEnabled {
                     inlineSearchField
+                        // Wide iPad: a full-bleed capsule reads as an
+                        // empty bar; cap it and keep it leading-aligned.
+                        // Phone and compact windows keep the full width.
+                        .frame(maxWidth: phoneLayout.isEnabled ? nil : 720,
+                               alignment: .leading)
                         .padding(.horizontal, phoneLayout.contentInset)
                         .pageHeaderTopPadding(8)
                         .aboveHorizontalScroller()
