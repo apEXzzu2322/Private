@@ -115,6 +115,15 @@ final class MotionCoverModel: ObservableObject {
     private var swipeGateGeneration = 0
     private var swipeRevealPending = false
     private var swipeReleasePending = false
+    /// The swipe commit's expected song is known to have a
+    /// motion cover. Its reveal starts at commit (the moment
+    /// the first frame is ready), never behind the landing
+    /// gate: gating it serialised settle -> placeholder sits
+    /// -> crossing, which read as two settles no matter how
+    /// much the gate was overlapped, because the stack fade
+    /// and the opaque placeholder still only exchanged after
+    /// landing. Unknown/static landings keep the gate.
+    private var swipeKnownMotion = false
     /// Whether the outgoing hold is a known-static landing
     /// (release as soon as the card lands) or an unknown one
     /// (keep waiting for the lookup after landing).
@@ -188,10 +197,31 @@ final class MotionCoverModel: ObservableObject {
             : Self.smoothstep(revealProgress)
     }
 
+    /// Reveal fraction estimated from the clock, for handoffs
+    /// that start mid-crossing: `revealFraction` reads the
+    /// animation's target value, not its presentation value.
+    var estimatedRevealFraction: Double {
+        phase == .crossing
+            ? Self.smoothstep(min(estimatedReveal * 1.25, 1))
+            : Self.smoothstep(estimatedReveal)
+    }
+
+    /// Non-nil while a known-dynamic swipe landing is holding
+    /// or crossing: the fraction the stack/placeholder exchange
+    /// follows during the settle itself.
+    var incomingSwipeReveal: Double? {
+        guard swipeKnownMotion, swipeLandingPending else { return nil }
+        switch phase {
+        case .holding, .crossing: return revealFraction
+        case .idle: return isReady ? 1 : nil
+        case .takeoverWaiting, .takeover, .holdingOutgoing, .releasing:
+            return nil
+        }
+    }
+
     /// Seconds left on the reveal/release clock, so a handoff
-    /// that starts mid-crossing (swipe landing after the
-    /// overlap below) animates over the remainder instead of
-    /// restarting a full second clock.
+    /// that starts mid-crossing animates over the remainder
+    /// instead of restarting a full second clock.
     var revealRemainingDuration: Double {
         guard let presentationStartedAt else { return presentationDuration }
         return min(max(presentationDuration
@@ -348,6 +378,8 @@ final class MotionCoverModel: ObservableObject {
     func prepareForSkip(to track: Track?, next: Bool, swipe: Bool) {
         revealIsNext = next
         preparedFromAlbumKey = albumKey
+        let knowledge = track.map { store.knowledge(for: $0) }
+        swipeKnownMotion = swipe && knowledge == .cached
         if swipe {
             swipeLandingPending = true
             swipeRevealPending = false
@@ -367,12 +399,18 @@ final class MotionCoverModel: ObservableObject {
             swipeGateGeneration += 1
             let gate = swipeGateGeneration
             Task { [weak self] in
-                try? await Task.sleep(for: .seconds(0.30))
+                try? await Task.sleep(for: .seconds(self.swipeKnownMotion ? 0 : 0.30))
                 guard let self, self.swipeGateGeneration == gate,
                       self.swipeLandingPending else { return }
                 // Unknown landing still resolving: keep the gate
                 // so the lookup gets the full settle, exactly as
                 // before; only a ready/known transition overlaps.
+                // Known-dynamic reveal already starts at commit
+                // (first frame / retained promotion); the gate
+                // stays armed until landing so cancel/landing
+                // semantics and the stack/placeholder exchange
+                // keep one owner for the whole settle.
+                if self.swipeKnownMotion { return }
                 if self.phase == .holdingOutgoing,
                    !self.holdingOutgoingKnownStatic,
                    !self.swipeReleasePending { return }
@@ -385,7 +423,6 @@ final class MotionCoverModel: ObservableObject {
             return
         }
         let visibleOutgoing = retainVisibleOutgoing()
-        let knowledge = track.map { store.knowledge(for: $0) }
         if knowledge == .cached {
             beginHolding(outgoing: visibleOutgoing, armTimeout: false)
             // Swipe only: mount the incoming video hidden right
@@ -576,6 +613,14 @@ final class MotionCoverModel: ObservableObject {
         // for this same video is left to finish.
         if let saved, saved == cover?.url {
             albumKey = key
+            // Preload first frame landed before `load`
+            // reconciled: reveal was remembered, start it now
+            // that the landed track is confirmed.
+            if swipeLandingPending, swipeKnownMotion, swipeRevealPending,
+               isReady, phase == .holding {
+                swipeRevealPending = false
+                beginCrossing()
+            }
             return objectWillChange.send()
         }
         if knowledge != .cached { cancelStillRelease() }
@@ -634,10 +679,19 @@ final class MotionCoverModel: ObservableObject {
                 cover = retained
                 outgoingCover = nil
                 isReady = true
-                phase = swipeLandingPending ? .holding : .crossing
+                phase = swipeLandingPending && !swipeKnownMotion
+                    ? .holding : .crossing
                 revealProgress = swipeLandingPending ? 0 : 1
             }
             if swipeLandingPending {
+                if swipeKnownMotion {
+                    // Known-dynamic swipe: cross from the commit
+                    // instant, in step with the settling card,
+                    // instead of holding the placeholder square
+                    // opaque until landing and exchanging after.
+                    beginCrossing()
+                    return
+                }
                 swipeRevealPending = true
                 withAnimation(.easeInOut(duration: 0.30)) {
                     frostStrength = 1
@@ -990,6 +1044,7 @@ final class MotionCoverModel: ObservableObject {
         swipeLandingPending = false
         swipeRevealPending = false
         swipeReleasePending = false
+        swipeKnownMotion = false
     }
 
     /// Synchronous, first-frame-safe: true only when a motion
@@ -1042,6 +1097,16 @@ final class MotionCoverModel: ObservableObject {
         // card lands, then crossfade placeholder -> video from
         // the landing frame instead of swapping at it.
         if swipeLandingPending {
+            if swipeKnownMotion, phase == .holding,
+               albumKey != preparedFromAlbumKey {
+                // Reveal from the commit instant (first frame
+                // ready, landed track reconciled), overlapping
+                // the whole settle: the stack rises and the
+                // placeholder dissolves as the card arrives,
+                // one continuous motion.
+                beginCrossing()
+                return
+            }
             swipeRevealPending = true
             return
         }

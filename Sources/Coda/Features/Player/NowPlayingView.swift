@@ -474,7 +474,8 @@ struct NowPlayingView: View {
                     ArtworkSwipeMotionLayer(
                         model: artworkSwipeOffset, immersive: immersive,
                         stackOwnsPage: motionCover.stackOwnsPage
-                            && portraitShowsArtwork) {
+                            && portraitShowsArtwork,
+                        incomingReveal: motionCover.incomingSwipeReveal) {
                         NowPlayingMotionCoverStack(
                             model: motionCover,
                             playing: player.isPlaying,
@@ -640,7 +641,7 @@ struct NowPlayingView: View {
             jump.disablesAnimations = true
             withTransaction(jump) {
                 artworkSwipeOffset.landedMotionPlaceholderOpacity =
-                    1 - motionCover.revealFraction
+                    1 - motionCover.estimatedRevealFraction
             }
             withAnimation(.easeInOut(duration: remaining)) {
                 artworkSwipeOffset.motionStackHandoffOpacity = 1
@@ -1385,7 +1386,9 @@ struct NowPlayingView: View {
                                          stillOverrideProgress: expanded
                                              ? stillOverride?.progress : nil,
                                          stillOverrideFadesOut: stillOverride?
-                                             .fadesOut ?? false)
+                                             .fadesOut ?? false,
+                                         headingRevealFraction:
+                                             motionCover.incomingSwipeReveal ?? 0)
                 if expanded {
                     // Button-skip frost over the cover layer; the
                     // paused 0.74 shrink multiplies inside it.
@@ -3526,6 +3529,7 @@ private struct PortraitSwipeableArtwork: View {
     var nextMotionKnown: Bool = false
     var stillOverrideProgress: Double? = nil
     var stillOverrideFadesOut: Bool = false
+    var headingRevealFraction: Double = 0
 
     var body: some View {
         if isArtworkPage {
@@ -3552,6 +3556,7 @@ private struct PortraitSwipeableArtwork: View {
                 nextMotionKnown: nextMotionKnown,
                 stillOverrideProgress: stillOverrideProgress,
                 stillOverrideFadesOut: stillOverrideFadesOut,
+                headingRevealFraction: headingRevealFraction,
                 liveImage: image,
                 liveIdentityKey: identityKey
             ) { displayed, followsFrozen in

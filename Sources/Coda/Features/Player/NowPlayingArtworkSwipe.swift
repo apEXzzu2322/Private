@@ -754,19 +754,29 @@ struct ArtworkSwipeCards<Current: View>: View, Animatable {
     /// Slides/fades with the card if grabbed mid-reveal.
     var landedPlaceholder: ArtworkSwipeSnapshot? = nil
     var landedPlaceholderOpacity: Double = 0
+    /// Known-dynamic heading reveal fraction, running from the
+    /// swipe commit: the frosted placeholder dissolves with it
+    /// during the settle itself, instead of landing opaque and
+    /// exchanging afterwards as a second settle.
+    var headingRevealFraction: Double = 0
     @ViewBuilder let current: () -> Current
 
     /// Offset plus the takeover/release progress, so the card's
     /// blur is computed from the presentation value and stays
     /// quantized instead of re-filtering at a new radius every
     /// frame of the reveal animation.
-    var animatableData: AnimatablePair<CGFloat, CGFloat> {
-        get { AnimatablePair(offset, CGFloat(stillOverrideProgress ?? 0)) }
+    var animatableData: AnimatablePair<AnimatablePair<CGFloat, CGFloat>, CGFloat> {
+        get {
+            AnimatablePair(
+                AnimatablePair(offset, CGFloat(stillOverrideProgress ?? 0)),
+                CGFloat(headingRevealFraction))
+        }
         set {
-            offset = newValue.first
+            offset = newValue.first.first
             if stillOverrideProgress != nil {
-                stillOverrideProgress = Double(newValue.second)
+                stillOverrideProgress = Double(newValue.first.second)
             }
+            headingRevealFraction = Double(newValue.second)
         }
     }
 
@@ -775,7 +785,10 @@ struct ArtworkSwipeCards<Current: View>: View, Animatable {
         // A `let` statement, not a bare assignment: this body is a
         // ViewBuilder, where an assignment expression would be read as a
         // `()` view.
-        let _ = { presentationBox?.presentationOffset = offset }()
+        let _ = {
+            presentationBox?.presentationOffset = offset
+            presentationBox?.headingMotionRevealFraction = headingRevealFraction
+        }()
         let progress = pageWidth > 0
             ? min(abs(offset) / pageWidth, 1) : 0
         // The two cards are always one page apart (card + 24pt gap),
@@ -794,7 +807,9 @@ struct ArtworkSwipeCards<Current: View>: View, Animatable {
             // card peeks beside the current one in landscape layouts.
             if offset > 0, let previous {
                 neighborCard(previous, progress: progress,
-                             motionKnown: previousMotionKnown)
+                             motionKnown: previousMotionKnown,
+                             dissolve: previousMotionKnown
+                                 ? 1 - headingRevealFraction : 1)
                     .offset(x: offset - pageWidth)
             }
             current()
@@ -817,7 +832,9 @@ struct ArtworkSwipeCards<Current: View>: View, Animatable {
             }
             if offset < 0, let next {
                 neighborCard(next, progress: progress,
-                             motionKnown: nextMotionKnown)
+                             motionKnown: nextMotionKnown,
+                             dissolve: nextMotionKnown
+                                 ? 1 - headingRevealFraction : 1)
                     .offset(x: offset + pageWidth)
             }
         }
@@ -826,7 +843,8 @@ struct ArtworkSwipeCards<Current: View>: View, Animatable {
 
     private func neighborCard(_ snapshot: ArtworkSwipeSnapshot,
                               progress: CGFloat,
-                              motionKnown: Bool = false) -> some View {
+                              motionKnown: Bool = false,
+                              dissolve: Double = 1) -> some View {
         Group {
             if motionKnown {
                 // Frosted placeholder: the cover blurred under
@@ -865,7 +883,7 @@ struct ArtworkSwipeCards<Current: View>: View, Animatable {
         }
         .scaleEffect(neighborBaseScale * (0.96 + 0.04 * progress))
         .blur(radius: ((1 - progress) * 10).rounded())
-        .opacity(Double(min(1, progress * 1.6)))
+        .opacity(Double(min(1, progress * 1.6)) * min(max(dissolve, 0), 1))
     }
 
     private var overrideOpacity: Double? {
@@ -955,6 +973,7 @@ struct ArtworkSwipeCardsLayer<Current: View>: View {
     var nextMotionKnown: Bool = false
     var stillOverrideProgress: Double? = nil
     var stillOverrideFadesOut: Bool = false
+    var headingRevealFraction: Double = 0
     let liveImage: PlatformImage?
     let liveIdentityKey: String?
     /// The neighbour scale actually drawn. `neighborBaseScale`
@@ -1005,7 +1024,8 @@ struct ArtworkSwipeCardsLayer<Current: View>: View {
             stillOverrideFadesOut: stillOverrideFadesOut,
             landedPlaceholder: model.frozen == nil
                 ? model.landedMotionPlaceholder : nil,
-            landedPlaceholderOpacity: model.landedMotionPlaceholderOpacity
+            landedPlaceholderOpacity: model.landedMotionPlaceholderOpacity,
+            headingRevealFraction: headingRevealFraction
         ) {
             if let frozenCurrent = model.frozen?.current {
                 ArtworkSwipeSnapshotCard(snapshot: frozenCurrent, cardSize: cardSize,
@@ -1125,16 +1145,26 @@ struct ArtworkSwipeMotionFade<Content: View>: View, Animatable {
     /// animatable data so its presentation value can be
     /// recorded for a mid-reveal grab.
     var handoffOpacity: Double = -1
+    /// Known-dynamic swipe reveal fraction, -1 when the landing
+    /// is not one. While it runs the stack rises with the
+    /// reveal instead of fading to zero with swipe progress
+    /// and only fading back in after landing — that serial
+    /// exchange was the second settle.
+    var incomingReveal: Double = -1
     /// Opacity a drag grabbed mid-handoff fades from.
     var baseOpacity: Double = 1
     var presentationBox: ArtworkSwipeOffsetModel? = nil
     @ViewBuilder let content: () -> Content
 
-    var animatableData: AnimatablePair<CGFloat, CGFloat> {
-        get { AnimatablePair(offset, CGFloat(handoffOpacity)) }
+    var animatableData: AnimatablePair<AnimatablePair<CGFloat, CGFloat>, CGFloat> {
+        get {
+            AnimatablePair(AnimatablePair(offset, CGFloat(handoffOpacity)),
+                           CGFloat(incomingReveal))
+        }
         set {
-            offset = newValue.first
-            handoffOpacity = Double(newValue.second)
+            offset = newValue.first.first
+            handoffOpacity = Double(newValue.first.second)
+            incomingReveal = Double(newValue.second)
         }
     }
 
@@ -1148,7 +1178,10 @@ struct ArtworkSwipeMotionFade<Content: View>: View, Animatable {
         let swipeFade = pow(Double(1 - progress), 1.35)
         let opacity = handoffOpacity >= 0
             ? min(max(handoffOpacity, 0), 1)
-            : immersive || stackOwnsPage ? baseOpacity * swipeFade : 0
+            : incomingReveal >= 0
+                ? swipeFade + (1 - swipeFade)
+                    * min(max(incomingReveal, 0), 1)
+                : immersive || stackOwnsPage ? baseOpacity * swipeFade : 0
         let _ = { presentationBox?.presentationMotionStackOpacity = opacity }()
         content()
             .opacity(opacity)
@@ -1161,6 +1194,7 @@ struct ArtworkSwipeMotionLayer<Content: View>: View {
     @ObservedObject var model: ArtworkSwipeOffsetModel
     let immersive: Bool
     var stackOwnsPage: Bool = false
+    var incomingReveal: Double? = nil
     @ViewBuilder let content: () -> Content
 
     var body: some View {
@@ -1169,6 +1203,7 @@ struct ArtworkSwipeMotionLayer<Content: View>: View {
                                immersive: immersive,
                                stackOwnsPage: stackOwnsPage,
                                handoffOpacity: model.motionStackHandoffOpacity ?? -1,
+                               incomingReveal: incomingReveal ?? -1,
                                baseOpacity: model.motionStackBaseOpacity,
                                presentationBox: model) {
             content()

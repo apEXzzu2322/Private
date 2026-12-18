@@ -147,6 +147,12 @@ final class ArtworkSwipeOffsetModel: ObservableObject {
     /// instead of swapping square for video in one frame.
     @Published var landedMotionPlaceholder: ArtworkSwipeSnapshot?
     @Published var landedMotionPlaceholderOpacity: Double = 0
+    /// Presentation reveal fraction of the heading known-motion
+    /// placeholder, written by the cards as the crossing runs
+    /// during the settle, so landing retains the placeholder at
+    /// exactly the opacity it was drawn with instead of
+    /// snapping it back to opaque for a second exchange.
+    var headingMotionRevealFraction: Double = 0
 
     /// A commit is landing (settle finished, or the landed card
     /// was grabbed mid-settle): capture the stack opacity and
@@ -155,7 +161,8 @@ final class ArtworkSwipeOffsetModel: ObservableObject {
         motionStackHandoffOpacity = min(max(presentationMotionStackOpacity, 0), 1)
         if let incoming, incoming.identityKey == landingPlaceholderIdentityKey {
             landedMotionPlaceholder = incoming
-            landedMotionPlaceholderOpacity = 1
+            landedMotionPlaceholderOpacity =
+                min(max(1 - headingMotionRevealFraction, 0), 1)
         } else {
             landedMotionPlaceholder = nil
             landedMotionPlaceholderOpacity = 0
@@ -183,6 +190,7 @@ final class ArtworkSwipeOffsetModel: ObservableObject {
         landedMotionPlaceholder = nil
         landedMotionPlaceholderOpacity = 0
         landingPlaceholderIdentityKey = nil
+        headingMotionRevealFraction = 0
     }
 
     /// Signed swipe progress in pages, clamped to one page either way.
