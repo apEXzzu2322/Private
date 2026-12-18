@@ -57,9 +57,14 @@ struct MotionCover: Equatable {
 ///   in with the reveal instead of popping over the video.
 ///
 /// `frostStrength` and `revealProgress` are the only animated
-/// values; layer opacities, the incoming scale/shift cue and the
-/// still card's takeover fade all derive from them, so button and
-/// swipe skips share one reveal and neither can jump at handover.
+/// values; layer opacities and the still card's takeover fade
+/// derive from them, so button and swipe skips share one reveal
+/// and neither can jump at handover. The reveal carries no
+/// scale/shift geometry at all — like the original cover, the
+/// incoming video only fades in behind the clearing frost, in
+/// place. Any directional settle geometry here ran as a second,
+/// separate settle after the swipe card landed (二次回位),
+/// however well its clock overlapped the landing.
 @MainActor
 final class MotionCoverModel: ObservableObject {
     /// Static square -> dynamic cover exchange. Slightly longer
@@ -97,10 +102,6 @@ final class MotionCoverModel: ObservableObject {
     @Published private(set) var frostStrength: Double = 0
     @Published private(set) var revealProgress: Double = 1
     @Published private var isReady = false
-    /// Direction cue for the incoming reveal (next enlarges in
-    /// from the right, previous shrinks in from the left). The
-    /// page notes it before a skip; auto-advance defaults to next.
-    private var revealIsNext = true
     /// A swipe commit is settling and has not landed yet. The
     /// reveal/release must not run ahead of the card: a crossing
     /// that cleared while the placeholder square was still
@@ -266,22 +267,6 @@ final class MotionCoverModel: ObservableObject {
         }
     }
 
-    /// Incoming settle cue, from the reveal progress. A takeover
-    /// over the still cover only settles a touch, with no shift:
-    /// the song did not change, only its cover came alive.
-    var incomingScale: CGFloat {
-        let reveal = CGFloat(revealFraction)
-        if phase == .takeover { return 1.05 - 0.05 * reveal }
-        let start: CGFloat = revealIsNext ? 1.08 : 0.92
-        return start + (1 - start) * reveal
-    }
-
-    var incomingX: CGFloat {
-        guard phase == .crossing else { return 0 }
-        let reveal = CGFloat(revealFraction)
-        return (revealIsNext ? 16 : -16) * (1 - reveal)
-    }
-
     /// How the still card participates: `(progress, fadesOut)`.
     /// Takeover frosts it out over the video; a release fades it
     /// in as the frost clears. Nil leaves the card exactly as the
@@ -316,8 +301,6 @@ final class MotionCoverModel: ObservableObject {
             return false
         }
     }
-
-    func noteSkipDirection(next: Bool) { revealIsNext = next }
 
     /// Pure cache knowledge for a neighbour/expected track, with
     /// no memo side effect: `suppressesStillCover` memoizes one
@@ -375,8 +358,7 @@ final class MotionCoverModel: ObservableObject {
     /// still playing; `load` arms them once it runs for the
     /// landed track. `swipe` additionally defers the reveal /
     /// release until the card lands (`noteSwipeLanded`).
-    func prepareForSkip(to track: Track?, next: Bool, swipe: Bool) {
-        revealIsNext = next
+    func prepareForSkip(to track: Track?, swipe: Bool) {
         preparedFromAlbumKey = albumKey
         let knowledge = track.map { store.knowledge(for: $0) }
         swipeKnownMotion = swipe && knowledge == .cached
@@ -657,14 +639,14 @@ final class MotionCoverModel: ObservableObject {
             // opaque under the frost peak (outgoing opacity 1),
             // so resetting `revealProgress` dropped
             // `incomingOpacity` to 0 and re-armed the
-            // scale/shift settle (0.94 / -12 for previous).
+            // reveal from zero.
             // The button frost then cleared onto the
             // background/still layer first, and the video
-            // faded and settled back in as a second, separate
+            // faded back in as a second, separate
             // settle — clicking previous to the dynamic song
             // just left needed two settles instead of one.
             // Keep the reveal complete so the layer stays
-            // opaque and unshifted, and only the frost lifts,
+            // opaque and in place, and only the frost lifts,
             // once, over the same crossing duration as the
             // button pulse.
             // The swipe path keeps reveal 0: its placeholder
@@ -1178,8 +1160,9 @@ struct NowPlayingMotionCover: View {
 }
 
 /// The dual motion layers: retained outgoing video under the
-/// incoming one, opacities/scale/shift derived from the model's
-/// frost/reveal state. Each layer is keyed by its URL so SwiftUI
+/// incoming one, opacities derived from the model's frost/reveal
+/// state. No scale/shift: both layers stay in place and only
+/// crossfade through the frost. Each layer is keyed by its URL so SwiftUI
 /// never reuses one player view for the other video (which would
 /// hard-swap its items under the frost).
 struct NowPlayingMotionCoverStack: View {
@@ -1247,8 +1230,6 @@ struct NowPlayingMotionCoverStack: View {
                             ? max(model.incomingOpacity, model.outgoingOpacity)
                             : model.incomingOpacity)
                         : model.outgoingOpacity)
-                    .scaleEffect(layer.isIncoming ? model.incomingScale : 1)
-                    .offset(x: layer.isIncoming ? model.incomingX : 0)
             }
         }
         .allowsHitTesting(false)

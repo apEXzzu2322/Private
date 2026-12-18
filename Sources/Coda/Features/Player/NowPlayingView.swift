@@ -202,14 +202,9 @@ struct NowPlayingView: View {
             let isArrival = frozen != nil && incoming == nil
                 && key != nil && key != frozen?.current?.identityKey
             stillCoverShownTrackKey = incoming?.identityKey == key || isArrival ? key : nil
-            // Reveal direction cue: a swipe commit's direction, or
-            // the button transition's; auto-advance keeps next.
-            if let frozen {
-                motionCover.noteSkipDirection(next: frozen.direction < 0)
-            } else if buttonSkipTransition.isActive {
-                motionCover.noteSkipDirection(
-                    next: buttonSkipTransition.direction == .next)
-            }
+            // No reveal direction cue: the motion reveal is a
+            // pure in-place crossfade for swipe, button and
+            // auto-advance alike.
             // Button transition: the landed song (expected, or a
             // failure/auto-advance landing) reveals the frost.
             if let key, let track = player.currentTrack {
@@ -835,7 +830,7 @@ struct NowPlayingView: View {
             artworkSwipeOffset.landingPlaceholderIdentityKey =
                 motionCover.knownMotion(for: expectedTrack)
                 ? expectedTrack?.identityKey : nil
-            motionCover.prepareForSkip(to: expectedTrack, next: next, swipe: true)
+            motionCover.prepareForSkip(to: expectedTrack, swipe: true)
         }
         if next { player.next() } else { player.previous() }
     }
@@ -889,9 +884,7 @@ struct NowPlayingView: View {
         // in place instead of blinking through the gap before
         // `load` runs.
         if motionPulse {
-            motionCover.prepareForSkip(to: expectedTrack, next: next, swipe: false)
-        } else {
-            motionCover.noteSkipDirection(next: next)
+            motionCover.prepareForSkip(to: expectedTrack, swipe: false)
         }
         buttonSkipTransition.begin(direction: next ? .next : .previous,
                                    outgoing: outgoing,

@@ -1,15 +1,14 @@
 import SwiftUI
 
-/// Direction of a transport-button skip, for the frosted-glass
-/// transition below. The incoming card settles from a slight
-/// scale/shift cue: next grows in from the right, previous shrinks
-/// in from the left (the lock-screen transition's direction cues).
+/// Direction of a transport-button skip. It no longer drives
+/// any scale/shift settle geometry — the incoming card only
+/// fades in behind the frost, in place, exactly like the swipe
+/// landing and the motion-cover reveal. Directional geometry
+/// here read as a second settle after the frost exchange.
 enum ButtonSkipDirection {
     case previous
     case next
 
-    var incomingScale: CGFloat { self == .next ? 1.06 : 0.94 }
-    var incomingX: CGFloat { self == .next ? 18 : -18 }
     /// The artwork swipe's sign convention (-1 next, +1 previous),
     /// for reusing its arrival-snapshot lookup.
     var swipeDirection: CGFloat { self == .next ? -1 : 1 }
@@ -27,8 +26,8 @@ private func buttonSkipSmoothstep(_ value: CGFloat) -> CGFloat {
 ///
 /// The outgoing cover frosts over (quantized blur + darkening +
 /// desaturation) while the incoming cover fades in behind the frost
-/// and gradually clears, settling from the direction's scale/shift
-/// cue. Title/artist frost the same way, outgoing fully out before
+/// and gradually clears, in place with no scale/shift geometry.
+/// Title/artist frost the same way, outgoing fully out before
 /// the incoming fades in, never overlapping. The opaque overlay
 /// hides the live card's instant track swap underneath and fades
 /// out once the live artwork is in place.
@@ -81,8 +80,6 @@ final class ButtonSkipTransitionModel: ObservableObject {
     /// frost instead of a square box over it.
     @Published private(set) var outgoingMotion = false
     @Published private(set) var incomingKnownMotion = false
-    @Published private(set) var outgoingStartScale: CGFloat = 1
-    @Published private(set) var outgoingStartX: CGFloat = 0
 
     /// Latest presentation (visual) progress, written by the
     /// animatable layers; a repeated tap continues from here
@@ -131,8 +128,6 @@ final class ButtonSkipTransitionModel: ObservableObject {
         var start: CGFloat = 0
         var resolvedOutgoing = newOutgoing
         var titleVisible = true
-        var startScale: CGFloat = 1
-        var startX: CGFloat = 0
         if isActive {
             let presentation = min(max(presentationProgress, 0), 1)
             if phase == .reversing, let previousOutgoing = outgoing {
@@ -142,15 +137,12 @@ final class ButtonSkipTransitionModel: ObservableObject {
                 start = presentation
             } else if presentation > Self.holdProgress, let previousIncoming = incoming {
                 // Mid-reveal: the incoming card is partly clear;
-                // map its remaining frost onto the outgoing phase
-                // and keep its scale/shift as the starting point.
+                // map its remaining frost onto the outgoing phase.
+                // It never moved, so there is no geometry to carry.
                 let revealFraction = buttonSkipSmoothstep(
                     (presentation - Self.holdProgress) / (1 - Self.holdProgress))
                 resolvedOutgoing = previousIncoming
                 start = Self.holdProgress * (1 - revealFraction)
-                startScale = direction.incomingScale
-                    + (1 - direction.incomingScale) * revealFraction
-                startX = direction.incomingX * (1 - revealFraction)
             } else if presentation <= Self.holdProgress {
                 start = presentation
                 if let previousIncoming = incoming {
@@ -159,8 +151,6 @@ final class ButtonSkipTransitionModel: ObservableObject {
                     // title must not pop in just to fade out.
                     resolvedOutgoing = previousIncoming
                     titleVisible = false
-                    startScale = direction.incomingScale
-                    startX = direction.incomingX
                 } else if let previousOutgoing = outgoing {
                     // Still waiting on the previous song: keep
                     // frosting the same card/title already on screen.
@@ -185,8 +175,6 @@ final class ButtonSkipTransitionModel: ObservableObject {
             isMotionPulse = motionPulse
             outgoingMotion = newOutgoingMotion
             incomingKnownMotion = newIncomingKnownMotion
-            outgoingStartScale = startScale
-            outgoingStartX = startX
             progress = start
             presentationProgress = start
             overlayOpacity = 1
@@ -498,8 +486,6 @@ final class ButtonSkipTransitionModel: ObservableObject {
             isMotionPulse = false
             outgoingMotion = false
             incomingKnownMotion = false
-            outgoingStartScale = 1
-            outgoingStartX = 0
         }
         phase = .idle
         expectedIdentityKey = nil
@@ -594,8 +580,7 @@ final class ButtonSkipTransitionModel: ObservableObject {
 /// The frosted card pair, laid over the live artwork layer
 /// (portrait shared cover / split cover). Never hit-tests, so the
 /// swipe gesture surface underneath is untouched. `baseScale` is
-/// the resting paused shrink (portrait 0.74 / split 0.95), which
-/// multiplies with the incoming card's own settle scale.
+/// the resting paused shrink (portrait 0.74 / split 0.95).
 struct ButtonSkipArtworkOverlay: View {
     @ObservedObject var model: ButtonSkipTransitionModel
     let cardSize: CGFloat
@@ -611,12 +596,9 @@ struct ButtonSkipArtworkOverlay: View {
                let outgoing = model.outgoing {
                 ButtonSkipArtworkCards(
                     progress: model.progress,
-                    direction: model.direction,
                     outgoing: outgoing,
                     incoming: model.incoming,
                     incomingHasNoArtwork: model.incomingHasNoArtwork,
-                    outgoingStartScale: model.outgoingStartScale,
-                    outgoingStartX: model.outgoingStartX,
                     motionPulse: model.isMotionPulse,
                     cardSize: cardSize,
                     cornerRadius: cornerRadius,
@@ -637,12 +619,9 @@ struct ButtonSkipArtworkOverlay: View {
 
 private struct ButtonSkipArtworkCards: View, Animatable {
     var progress: CGFloat
-    let direction: ButtonSkipDirection
     let outgoing: ArtworkSwipeSnapshot
     let incoming: ArtworkSwipeSnapshot?
     let incomingHasNoArtwork: Bool
-    let outgoingStartScale: CGFloat
-    let outgoingStartX: CGFloat
     /// Static -> known dynamic: retain only the outgoing card
     /// frosted; the incoming still card never renders.
     var motionPulse: Bool = false
@@ -668,9 +647,6 @@ private struct ButtonSkipArtworkCards: View, Animatable {
         let reveal = buttonSkipSmoothstep((progress - hold) / (1 - hold))
         ZStack {
             card(outgoing, shadowOpacity: shadowOpacity)
-                .scaleEffect((outgoingStartScale + (1 - outgoingStartScale) * frost)
-                    * (1 + (motionPulse ? 0.05 : 0.03) * frost))
-                .offset(x: outgoingStartX * (1 - frost))
                 .blur(radius: Self.quantizedBlur(frost * (motionPulse ? 14 : 12)))
                 .saturation(Double(1 - 0.35 * frost))
                 .overlay { veil((motionPulse ? 0.38 : 0.32) * frost) }
@@ -678,8 +654,8 @@ private struct ButtonSkipArtworkCards: View, Animatable {
                 // second half: held opaque through the first half
                 // so the clear live cover cannot shine through the
                 // still-translucent incoming card and weaken the
-                // frost, then gone by reveal's end so its enlarged
-                // blurred halo never lingers under the settled
+                // frost, then gone by reveal's end so its blurred
+                // halo never lingers under the settled
                 // card. With no incoming card to cover it (image
                 // still loading at a forced reveal, or none
                 // exists), the frost itself dissolves onto the
@@ -696,9 +672,6 @@ private struct ButtonSkipArtworkCards: View, Animatable {
                 // strength when the overlay hands over instead of
                 // the live shadow suddenly appearing at removal.
                 card(incoming, shadowOpacity: shadowOpacity)
-                    .scaleEffect(direction.incomingScale
-                        + (1 - direction.incomingScale) * reveal)
-                    .offset(x: direction.incomingX * (1 - reveal))
                     .blur(radius: Self.quantizedBlur((1 - reveal) * 12))
                     .saturation(Double(0.65 + 0.35 * reveal))
                     .overlay { veil(0.32 * (1 - reveal)) }

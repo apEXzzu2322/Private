@@ -813,8 +813,7 @@ struct ArtworkSwipeCards<Current: View>: View, Animatable {
                     .offset(x: offset - pageWidth)
             }
             current()
-                .scaleEffect(currentBaseScale * (1 - 0.02 * progress)
-                             * overrideScale)
+                .scaleEffect(currentBaseScale * (1 - 0.02 * progress))
                 .blur(radius: currentBlur + overrideBlur)
                 .saturation(overrideSaturation)
                 .opacity(overrideOpacity ?? (motionCoverReady || stillSuppressed
@@ -893,13 +892,10 @@ struct ArtworkSwipeCards<Current: View>: View, Animatable {
         return stillOverrideFadesOut ? 1 - smooth : smooth
     }
 
-    /// The still square grows a touch as it dissolves into
-    /// the dynamic cover, so the exchange reads as the square
-    /// opening into the video rather than a plain fade.
-    private var overrideScale: CGFloat {
-        guard let stillOverrideProgress, stillOverrideFadesOut else { return 1 }
-        return 1 + 0.035 * CGFloat(stillOverrideProgress)
-    }
+    // No dissolve scale: the still square only blurs/fades out
+    // in place over the dynamic cover. Growing it while it
+    // dissolved was one more piece of settle geometry after
+    // the card had already landed (二次回位).
 
     private var overrideBlur: CGFloat {
         guard let stillOverrideProgress else { return 0 }
