@@ -72,6 +72,15 @@ struct NowPlayingView: View {
     /// Frosted-glass transition for the previous/next buttons,
     /// isolated from the swipe above: it only reads its snapshots.
     @StateObject private var buttonSkipTransition = ButtonSkipTransitionModel()
+    /// Last settled fluid-background inputs. While a known motion
+    /// cover is still prerolling, the backdrop keeps showing the
+    /// previous song's image/colors instead of swapping to the
+    /// incoming song's ahead of its dynamic cover (which read as
+    /// a dynamic background behind a still square). Released
+    /// when the video is ready or the hold times out.
+    @State private var heldBackdropImage: PlatformImage?
+    @State private var heldBackdropColors: ArtworkColors?
+    @State private var heldBackdropKey: String?
     @State private var portraitLyricsEntrancePresented = true
     @State private var portraitLyricsEntranceStartedAt: ContinuousClock.Instant?
     @State private var portraitLyricsExitStartedAt: ContinuousClock.Instant?
@@ -181,6 +190,14 @@ struct NowPlayingView: View {
             let isArrival = frozen != nil && incoming == nil
                 && key != nil && key != frozen?.current?.identityKey
             stillCoverShownTrackKey = incoming?.identityKey == key || isArrival ? key : nil
+            // Reveal direction cue: a swipe commit's direction, or
+            // the button transition's; auto-advance keeps next.
+            if let frozen {
+                motionCover.noteSkipDirection(next: frozen.direction < 0)
+            } else if buttonSkipTransition.isActive {
+                motionCover.noteSkipDirection(
+                    next: buttonSkipTransition.direction == .next)
+            }
             // Button transition: the landed song (expected, or a
             // failure/auto-advance landing) reveals the frost.
             if let key, let track = player.currentTrack {
@@ -340,9 +357,32 @@ struct NowPlayingView: View {
         #else
         let immersive = false
         #endif
+        // Hold the previous song's fluid background while a known
+        // motion cover prerolls: swapping image/colors at the
+        // track change put the incoming song's background behind
+        // the frost/still card before its dynamic cover arrived.
+        #if os(iOS)
+        let holdingKnownMotion = motionCoverEnabled && portraitShowsArtwork
+            && usesPortraitLayout(size: size)
+            && motionCover.suppressesStillCover(for: player.currentTrack)
+            && !motionCover.isReady(for: player.currentTrack)
+            && heldBackdropImage != nil
+        let backdropArtwork = holdingKnownMotion ? heldBackdropImage : artworkImage
+        let backdropKey = holdingKnownMotion ? heldBackdropKey
+            : player.currentTrack?.album.picUrl
+        let backdropColors = holdingKnownMotion
+            ? (heldBackdropColors ?? colors) : colors
+        #else
+        let backdropArtwork = artworkImage
+        let backdropKey = player.currentTrack?.album.picUrl
+        let backdropColors = colors
+        #endif
         // The flowing background rests while the motion cover hides it.
-        return NowPlayingFluidBackground(artwork: artworkImage, artworkKey: player.currentTrack?.album.picUrl,
-                                         colors: colors, playing: player.isPlaying && !immersive)
+        return NowPlayingFluidBackground(
+            artwork: backdropArtwork,
+            artworkKey: backdropKey,
+            colors: backdropColors,
+            playing: player.isPlaying && !immersive)
             .environment(\.colorScheme, backgroundColorScheme)
             #if os(iOS)
             .overlay {
@@ -358,23 +398,36 @@ struct NowPlayingView: View {
                         ? artworkSwipeOffset.current?.colors : nil)
                 // Button-skip tint, parallel to the swipe tint.
                 ButtonSkipTintLayer(model: buttonSkipTransition)
-                if let cover = motionCover.cover, usesPortraitLayout(size: size) {
-                    // Mounted but paused behind the lyrics, so returning to the
-                    // artwork shows a frame at once. A cover swipe fades it
-                    // out as the still cards take over.
-                    ArtworkSwipeMotionLayer(model: artworkSwipeOffset, immersive: immersive) {
-                        NowPlayingMotionCover(cover: cover, playing: immersive && player.isPlaying && player.showNowPlaying,
-                                              onReady: { motionCover.markReady(cover) })
+                if usesPortraitLayout(size: size),
+                   motionCover.cover != nil || motionCover.outgoingCover != nil {
+                    // Dual layers (retained outgoing + incoming),
+                    // mounted but paused behind the lyrics, so
+                    // returning to the artwork shows a frame at
+                    // once. A cover swipe fades the stack out as
+                    // the still cards take over; a motion
+                    // transition keeps it mounted across landing.
+                    ArtworkSwipeMotionLayer(
+                        model: artworkSwipeOffset, immersive: immersive,
+                        stackOwnsPage: motionCover.stackOwnsPage
+                            && portraitShowsArtwork) {
+                        NowPlayingMotionCoverStack(
+                            model: motionCover,
+                            playing: player.isPlaying,
+                            presented: player.showNowPlaying
+                                && (immersive || motionCover.stackOwnsPage))
                     }
-                    .animation(.easeInOut(duration: 0.45), value: immersive)
-                    .id(cover.url)
-                    .transition(.opacity)
                 }
+                // Frosted glass over the motion stack / held
+                // background, below the controls. Outside the
+                // swipe fade, so it crosses a swipe landing and
+                // only lifts as the incoming cover clears.
+                MotionCoverFrostLayer(
+                    model: motionCover,
+                    visible: portraitShowsArtwork && usesPortraitLayout(size: size))
                 // Motion-cover button skip: material frost pulse
                 // over the video, below the controls.
                 ButtonSkipMotionPulseLayer(model: buttonSkipTransition)
             }
-            .animation(.easeInOut(duration: 0.45), value: motionCover.cover)
             .onChange(of: usesPortraitLayout(size: size)) { portrait in
                 if !portrait, buttonSkipTransition.isMotionPulse {
                     buttonSkipTransition.cancel()
@@ -422,6 +475,7 @@ struct NowPlayingView: View {
             loadedArtwork.finish(image, for: url)
             buttonSkipTransition.noteLiveArtwork(
                 identityKey: player.currentTrack?.identityKey, image: image)
+            noteSettledBackdrop(image: image, colors: extracted)
             withAnimation(.easeInOut(duration: 0.45)) { loadedArtworkColors = extracted }
             syncSwipeCurrentSnapshot(image: image, colors: extracted)
         }
@@ -431,8 +485,23 @@ struct NowPlayingView: View {
         guard !Task.isCancelled, currentArtworkURL == url else { return }
         loadedArtwork.finish(image, for: url)
         let extracted = ArtworkPalette.extract(from: image, cacheKey: cacheKey)
+        noteSettledBackdrop(image: image, colors: extracted)
         withAnimation(.easeInOut(duration: 0.45)) { loadedArtworkColors = extracted }
         syncSwipeCurrentSnapshot(image: image, colors: extracted)
+    }
+
+    /// Records the settled backdrop inputs, unless this artwork
+    /// belongs to a known motion cover still prerolling — then
+    /// the previous song's inputs stay held until its reveal.
+    private func noteSettledBackdrop(image: PlatformImage, colors: ArtworkColors) {
+        if motionCoverEnabled,
+           motionCover.suppressesStillCover(for: player.currentTrack),
+           !motionCover.isReady(for: player.currentTrack) {
+            return
+        }
+        heldBackdropImage = image
+        heldBackdropColors = colors
+        heldBackdropKey = player.currentTrack?.album.picUrl
     }
 
     // MARK: - Artwork swipe neighbors
@@ -612,14 +681,25 @@ struct NowPlayingView: View {
             return ArtworkSwipeSnapshot(identityKey: track.identityKey, title: track.name,
                                         artist: track.artistNames)
         }
+        // Full-screen frost whenever either side is dynamic:
+        // outgoing ready/held, or the expected song is known to
+        // have a motion cover (static -> known dynamic must not
+        // reveal its still square over the dynamic background).
+        let outgoingMotion = motionCover.isReady(for: current)
+            || motionCover.stackOwnsPage
+        let incomingKnownMotion = motionCover.knownMotion(for: expectedTrack)
         let motionPulse = motionContext && portraitShowsArtwork && motionCoverEnabled
-            && (motionCover.isReady(for: current)
-                || motionCover.suppressesStillCover(for: current))
+            && (outgoingMotion
+                || motionCover.suppressesStillCover(for: current)
+                || incomingKnownMotion)
+        motionCover.noteSkipDirection(next: next)
         buttonSkipTransition.begin(direction: next ? .next : .previous,
                                    outgoing: outgoing,
                                    incoming: incoming,
                                    incomingPicUrl: expectedTrack?.album.picUrl,
-                                   motionPulse: motionPulse)
+                                   motionPulse: motionPulse,
+                                   outgoingMotion: outgoingMotion,
+                                   incomingKnownMotion: incomingKnownMotion)
         if next { player.next() } else { player.previous() }
         // Queue/play-next skips land synchronously; continuations
         // (FM/Qishui/offline) arrive through the track-change
@@ -1023,9 +1103,29 @@ struct NowPlayingView: View {
             // still cover back (blurred backdrop placeholder) so it
             // does not flash before the video fades in. The lyrics
             // header's small cover is never held back.
+            // A swipe heading with a known motion cover showed a
+            // frosted placeholder, not its still square, so the
+            // swipe exemption must not unsuppress the square at
+            // landing; unknown albums keep the exemption until
+            // the found video takes over through frost.
             let suppressStill = motionCoverEnabled
-                && stillCoverShownTrackKey != player.currentTrack?.identityKey
+                && (stillCoverShownTrackKey != player.currentTrack?.identityKey
+                    || motionCover.knownMotion(for: player.currentTrack))
                 && motionCover.suppressesStillCover(for: player.currentTrack)
+            // Heading frost placeholders. Mid-settle the frozen
+            // heading is the landed song, so its knowledge is the
+            // current track's; at rest it is the neighbours'.
+            let frozen = artworkSwipeOffset.frozen
+            let previousMotionKnown = motionCoverEnabled && expanded && (
+                frozen != nil
+                    ? frozen!.direction > 0 && frozen!.incoming != nil
+                        && motionCover.knownMotion(for: player.currentTrack)
+                    : motionCover.knownMotion(for: swipePreviousTrack))
+            let nextMotionKnown = motionCoverEnabled && expanded && (
+                frozen != nil
+                    ? frozen!.direction < 0 && frozen!.incoming != nil
+                        && motionCover.knownMotion(for: player.currentTrack)
+                    : motionCover.knownMotion(for: swipeNextTrack))
             // The card keeps its full layout size while paused and
             // shrinks by transform inside `PortraitSwipeableArtwork`
             // (0.74 scale, same smooth 0.48): animating the frame /
@@ -1045,7 +1145,13 @@ struct NowPlayingView: View {
                                          isArtworkPage: expanded, isPlaying: player.isPlaying,
                                          cardWidth: frame.width,
                                          motionReady: expanded && motionReady,
-                                         suppressStill: expanded && suppressStill)
+                                         suppressStill: expanded && suppressStill,
+                                         previousMotionKnown: previousMotionKnown,
+                                         nextMotionKnown: nextMotionKnown,
+                                         stillOverrideProgress: expanded
+                                             ? motionCover.stillCardOverride?.progress : nil,
+                                         stillOverrideFadesOut: motionCover
+                                             .stillCardOverride?.fadesOut ?? false)
                 if expanded {
                     // Button-skip frost over the cover layer; the
                     // paused 0.74 shrink multiplies inside it.
@@ -2208,7 +2314,14 @@ private struct SwipeMetadataFade<Base: View>: View, Animatable {
             // for the first half of the settle.
             let settlingToHeading = isSettling && heading != nil && frozenOutgoing != nil
             let settlingWithoutFrozen = isSettling && frozenOutgoing == nil
+            // Frosted title exchange, same non-overlapping halves
+            // as the fade: outgoing blurs out over the first
+            // half, incoming blurs in over the second. Radii are
+            // quantized to whole points like the button title.
             base()
+                .blur(radius: heading == nil || settlingToHeading
+                    || settlingWithoutFrozen
+                    ? 0 : (Self.smoothstep(progress * 2) * 6).rounded())
                 .opacity(Double(settlingToHeading ? 0
                     : settlingWithoutFrozen ? 1
                     : heading == nil
@@ -2218,10 +2331,12 @@ private struct SwipeMetadataFade<Base: View>: View, Animatable {
                     && (heading == nil || progress < 0.5))
             if settlingToHeading, let frozenOutgoing, progress < 0.5 {
                 snapshotText(frozenOutgoing)
+                    .blur(radius: (Self.smoothstep(progress * 2) * 6).rounded())
                     .opacity(Double(1 - Self.smoothstep(progress * 2)))
             }
             if let heading, progress > 0.5, !settlingWithoutFrozen {
                 snapshotText(heading)
+                    .blur(radius: ((1 - Self.smoothstep(progress * 2 - 1)) * 6).rounded())
                     .opacity(Double(Self.smoothstep(progress * 2 - 1)))
             }
         }
@@ -3166,6 +3281,10 @@ private struct PortraitSwipeableArtwork: View {
     let cardWidth: CGFloat
     let motionReady: Bool
     var suppressStill: Bool = false
+    var previousMotionKnown: Bool = false
+    var nextMotionKnown: Bool = false
+    var stillOverrideProgress: Double? = nil
+    var stillOverrideFadesOut: Bool = false
 
     var body: some View {
         if isArtworkPage {
@@ -3188,6 +3307,10 @@ private struct PortraitSwipeableArtwork: View {
                 currentBaseScale: isPlaying ? 1 : 0.74,
                 motionCoverReady: motionReady,
                 stillSuppressed: suppressStill,
+                previousMotionKnown: previousMotionKnown,
+                nextMotionKnown: nextMotionKnown,
+                stillOverrideProgress: stillOverrideProgress,
+                stillOverrideFadesOut: stillOverrideFadesOut,
                 liveImage: image,
                 liveIdentityKey: identityKey
             ) { displayed, followsFrozen in

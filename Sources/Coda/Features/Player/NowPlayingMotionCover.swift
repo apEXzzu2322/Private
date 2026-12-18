@@ -36,15 +36,70 @@ struct MotionCover: Equatable {
 
 /// The motion cover of the song that is playing: nil until it is matched and
 /// saved, so the page starts with the still cover.
+///
+/// Presentation is a small state machine so every skip kind crosses
+/// through frosted glass instead of hard-swapping a single player:
+///
+/// - dynamic -> dynamic (known): the outgoing video is retained as
+///   its own layer, frost rises over it while the incoming video
+///   prerolls hidden, and only its first frame starts the crossing
+///   (incoming fades in behind the clearing frost, outgoing fades
+///   out under it, then the old layer is removed).
+/// - static -> known dynamic: no still square is revealed; frost
+///   holds over the previous page (the caller also holds the fluid
+///   background) until the first frame, then the same crossing.
+/// - unknown -> found dynamic: the still cover shows first; the
+///   video prerolls hidden and only once its first frame is ready
+///   does the takeover frost the still cover away over it. The
+///   download is cached, so the next visit is the known path.
+/// - dynamic -> static / failure / timeout: frost rises over the
+///   outgoing video, then clears onto the still cover, which fades
+///   in with the reveal instead of popping over the video.
+///
+/// `frostStrength` and `revealProgress` are the only animated
+/// values; layer opacities, the incoming scale/shift cue and the
+/// still card's takeover fade all derive from them, so button and
+/// swipe skips share one reveal and neither can jump at handover.
 @MainActor
 final class MotionCoverModel: ObservableObject {
+    enum Phase: Equatable {
+        /// Settled: the cover (if any) simply owns the page.
+        case idle
+        /// Known incoming video still prerolling under rising frost.
+        case holding
+        /// First frame ready: incoming clearing in, outgoing out.
+        case crossing
+        /// Found video prerolling behind the still cover, unfrosted.
+        case takeoverWaiting
+        /// Still cover frosting away over the found video.
+        case takeover
+        /// Outgoing video frosting over before a static landing.
+        case holdingOutgoing
+        /// Frost clearing onto the still cover (static landing,
+        /// failure or timeout); the outgoing layer fades out.
+        case releasing
+    }
+
     @Published private(set) var cover: MotionCover?
+    /// Retained previous video during a crossing/release. A second
+    /// player layer, paused and removed once fully faded; the
+    /// brief double decode is bounded by the crossing duration.
+    @Published private(set) var outgoingCover: MotionCover?
+    @Published private(set) var phase: Phase = .idle
+    @Published private(set) var frostStrength: Double = 0
+    @Published private(set) var revealProgress: Double = 1
     @Published private var isReady = false
+    /// Direction cue for the incoming reveal (next enlarges in
+    /// from the right, previous shrinks in from the left). The
+    /// page notes it before a skip; auto-advance defaults to next.
+    private var revealIsNext = true
     /// Album identity as the store keys it (artist + album), not the
     /// raw `AlbumRef`: the same album from another platform carries a
     /// different id/cover URL and must not flicker back to the still.
     private var albumKey: String?
     private var loadGeneration = 0
+    private var presentationGeneration = 0
+    private var presentationTasks: [Task<Void, Never>] = []
     /// Whether the still cover is held back for one album because a
     /// motion cover is known to exist (cached on disk) and its
     /// first frame is not ready yet: the page shows the blurred
@@ -56,7 +111,7 @@ final class MotionCoverModel: ObservableObject {
     /// nothing — record `false`, so their still cover shows at
     /// once exactly as before; holding an unknown album blanked
     /// most songs for the lookup timeout. A video found later
-    /// simply fades in over the still cover.
+    /// takes over through frost (see `takeover`).
     private var stillSuppressionKey: String?
     private var stillSuppressionValue = false
     /// The pending still-cover release for the current cover.
@@ -71,6 +126,106 @@ final class MotionCoverModel: ObservableObject {
 
     init() { store = .shared }
 
+    // MARK: - Derived presentation
+
+    private static func smoothstep(_ value: Double) -> Double {
+        let clamped = min(max(value, 0), 1)
+        return clamped * clamped * (3 - 2 * clamped)
+    }
+
+    /// The incoming layer is only ever shown once its first frame
+    /// is ready (crossing/takeover), or settled. While holding or
+    /// waiting it prerolls at opacity 0, so no black/base-colour
+    /// rectangle can flash ahead of the frame.
+    var incomingOpacity: Double {
+        switch phase {
+        case .idle: return isReady ? 1 : 0
+        case .crossing, .takeover: return Self.smoothstep(revealProgress)
+        case .holding, .takeoverWaiting, .holdingOutgoing, .releasing:
+            return 0
+        }
+    }
+
+    /// The outgoing layer holds opaque under the frost, then fades
+    /// over the crossing's second half so the incoming layer is
+    /// already mostly clear before it goes; on a release it fades
+    /// with the reveal onto the still cover.
+    var outgoingOpacity: Double {
+        switch phase {
+        case .crossing:
+            return 1 - Self.smoothstep((revealProgress - 0.25) / 0.75)
+        case .releasing, .takeover:
+            // Takeover can inherit a retained outgoing layer
+            // (late first frame during a release); fade it with
+            // the reveal instead of dropping it at takeover start.
+            return 1 - Self.smoothstep(revealProgress)
+        case .holding, .holdingOutgoing:
+            return 1
+        case .idle, .takeoverWaiting:
+            return 0
+        }
+    }
+
+    /// Incoming settle cue, from the reveal progress. A takeover
+    /// over the still cover only settles a touch, with no shift:
+    /// the song did not change, only its cover came alive.
+    var incomingScale: CGFloat {
+        let reveal = CGFloat(Self.smoothstep(revealProgress))
+        if phase == .takeover { return 1.03 - 0.03 * reveal }
+        let start: CGFloat = revealIsNext ? 1.06 : 0.94
+        return start + (1 - start) * reveal
+    }
+
+    var incomingX: CGFloat {
+        guard phase == .crossing else { return 0 }
+        let reveal = CGFloat(Self.smoothstep(revealProgress))
+        return (revealIsNext ? 12 : -12) * (1 - reveal)
+    }
+
+    /// How the still card participates: `(progress, fadesOut)`.
+    /// Takeover frosts it out over the video; a release fades it
+    /// in as the frost clears. Nil leaves the card exactly as the
+    /// swipe/button layers already draw it.
+    var stillCardOverride: (progress: Double, fadesOut: Bool)? {
+        // Suppression timed out while still holding/crossing: the
+        // still card must not pop sharp over the frost in the gap
+        // before the release/crossing fades it properly.
+        let stillReleased = stillSuppressionKey == albumKey && !stillSuppressionValue
+        switch phase {
+        case .takeover: return (revealProgress, true)
+        case .holdingOutgoing: return (0, false)
+        case .releasing: return (revealProgress, false)
+        case .holding: return stillReleased ? (0, false) : nil
+        case .crossing: return stillReleased ? (revealProgress, true) : nil
+        case .idle, .takeoverWaiting: return nil
+        }
+    }
+
+    /// The motion stack (not the fluid background) owns the page:
+    /// true while holding/crossing/taking over/releasing so the
+    /// retained outgoing layer and frost survive a swipe landing
+    /// resetting its offset, instead of jumping with `1 - progress`.
+    var stackOwnsPage: Bool {
+        switch phase {
+        case .holding, .crossing, .takeover, .holdingOutgoing, .releasing:
+            return true
+        case .idle, .takeoverWaiting:
+            return false
+        }
+    }
+
+    func noteSkipDirection(next: Bool) { revealIsNext = next }
+
+    /// Pure cache knowledge for a neighbour/expected track, with
+    /// no memo side effect: `suppressesStillCover` memoizes one
+    /// album and must not be polled for other songs.
+    func knownMotion(for track: Track?) -> Bool {
+        guard let track else { return false }
+        return store.knowledge(for: track) == .cached
+    }
+
+    // MARK: - Loading
+
     /// Runs inside the view's task; a track change cancels the wait, not the
     /// lookup itself.
     func load(_ track: Track?) async {
@@ -84,6 +239,7 @@ final class MotionCoverModel: ObservableObject {
             cancelStillRelease()
             stillSuppressionKey = nil
             stillSuppressionValue = false
+            clearPresentation()
             return show(nil)
         }
         let saved = store.cached(for: track)
@@ -107,11 +263,52 @@ final class MotionCoverModel: ObservableObject {
         // player closed and cancelled it), and a pending timer
         // keeps its original deadline — forcing a fresh window
         // on every same-album track pushed the release out for
-        // as long as the album played.
+        // as long as the album played. A crossing already headed
+        // for this same video is left to finish.
         if let saved, saved == cover?.url {
             return objectWillChange.send()
         }
         if knowledge != .cached { cancelStillRelease() }
+        // Skipping back to the retained outgoing video before the
+        // intermediate song ever revealed: promote that layer
+        // back to current and clear the frost onto it, instead
+        // of mounting the same URL as both layers at once.
+        if knowledge == .cached, let saved, let retained = outgoingCover,
+           saved == retained.url {
+            presentationGeneration += 1
+            cancelPresentationTasks()
+            cancelStillRelease()
+            var jump = Transaction()
+            jump.disablesAnimations = true
+            withTransaction(jump) {
+                cover = retained
+                outgoingCover = nil
+                isReady = true
+                phase = .crossing
+                revealProgress = 0
+            }
+            withAnimation(.easeInOut(duration: 0.55)) {
+                revealProgress = 1
+                frostStrength = 0
+            }
+            schedulePresentation(after: 0.63) { [weak self] in
+                guard let self, self.phase == .crossing else { return }
+                self.phase = .idle
+            }
+            return
+        }
+        // Retain the visible outgoing video before swapping the
+        // incoming one in hidden. On a rapid re-skip the layer
+        // already on screen (the retained outgoing) stays the
+        // outgoing one; the never-revealed incoming is dropped.
+        let visibleOutgoing = outgoingCover ?? (isReady ? cover : nil)
+        if knowledge == .cached {
+            beginHolding(outgoing: visibleOutgoing)
+        } else if let visibleOutgoing {
+            beginHoldingOutgoing(visibleOutgoing)
+        } else {
+            clearPresentation()
+        }
         show(nil)
         if saved == nil {
             // Skipping through songs should not search for each of them.
@@ -121,16 +318,21 @@ final class MotionCoverModel: ObservableObject {
         guard !Task.isCancelled, loadGeneration == generation else { return }
         guard let url else {
             // Settled without a video (none exists, or the cached
-            // file turned out unusable): release the still cover.
+            // file turned out unusable): release the still cover
+            // and clear any frost onto it.
             cancelStillRelease()
             recordStillSuppression(false, forKey: key)
+            if phase == .holding || phase == .holdingOutgoing {
+                beginReleasing()
+            }
             return
         }
         // Found. Only a cover already held back (cached album)
         // gets the first-frame window, extended from here; an
         // unknown album's still cover is already on screen and
-        // stays until the video is ready — suppressing it now
-        // would blank the page it just filled.
+        // stays unfrosted until the video is ready, then frosts
+        // away in the takeover — frosting it while the download
+        // ran would blank the page it just filled.
         let heldBack = stillSuppressionKey == key && stillSuppressionValue
         if heldBack { armStillRelease(forKey: key, after: 3, force: true) }
         let loaded = await MotionCover.load(url)
@@ -138,8 +340,192 @@ final class MotionCoverModel: ObservableObject {
         if loaded == nil {
             cancelStillRelease()
             recordStillSuppression(false, forKey: key)
+            if phase == .holding || phase == .holdingOutgoing {
+                beginReleasing()
+            }
+        } else if phase == .holding {
+            // Known incoming already holding under frost.
+        } else if let outgoingCover {
+            // Found while the outgoing video is still on screen
+            // (dynamic -> unknown, found fast): it is known now,
+            // so hold under frost and cross on the first frame
+            // instead of clearing the outgoing layer abruptly.
+            recordStillSuppression(true, forKey: key)
+            armStillRelease(forKey: key, after: 3, force: true)
+            beginHolding(outgoing: outgoingCover)
+        } else {
+            // Unknown album found (or a late arrival after a
+            // release): preroll hidden behind the still cover.
+            beginTakeoverWaiting()
         }
         show(loaded)
+    }
+
+    // MARK: - Presentation transitions
+
+    private func cancelPresentationTasks() {
+        for task in presentationTasks { task.cancel() }
+        presentationTasks.removeAll()
+    }
+
+    private func schedulePresentation(after delay: Double,
+                                      _ action: @escaping @MainActor () -> Void) {
+        let generation = presentationGeneration
+        let task = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+            guard let self, !Task.isCancelled,
+                  self.presentationGeneration == generation else { return }
+            action()
+        }
+        presentationTasks.append(task)
+    }
+
+    /// Known incoming: frost rises over whatever is on screen
+    /// (outgoing video, or the previous page held by the caller)
+    /// and holds there until the first frame. Bounded: a video
+    /// that never becomes ready releases onto the still cover
+    /// instead of holding frost forever; a late first frame then
+    /// takes over through frost (see `markReady`).
+    private func beginHolding(outgoing: MotionCover?) {
+        presentationGeneration += 1
+        cancelPresentationTasks()
+        var jump = Transaction()
+        jump.disablesAnimations = true
+        withTransaction(jump) {
+            outgoingCover = outgoing
+            phase = .holding
+            revealProgress = 0
+        }
+        withAnimation(.easeInOut(duration: 0.30)) { frostStrength = 1 }
+        schedulePresentation(after: 3.4) { [weak self] in
+            guard let self, self.phase == .holding, !self.isReady else { return }
+            self.recordStillSuppression(false, forKey: self.albumKey ?? "")
+            self.beginReleasing()
+        }
+    }
+
+    /// Dynamic -> static: frost the outgoing video over, hold a
+    /// beat (the button pulse's own minimum), then clear onto
+    /// the still cover. A swipe landing keeps its heading card;
+    /// the frost layer simply crosses the landing underneath it.
+    private func beginHoldingOutgoing(_ outgoing: MotionCover) {
+        presentationGeneration += 1
+        cancelPresentationTasks()
+        var jump = Transaction()
+        jump.disablesAnimations = true
+        withTransaction(jump) {
+            outgoingCover = outgoing
+            phase = .holdingOutgoing
+            revealProgress = 0
+        }
+        withAnimation(.easeInOut(duration: 0.30)) { frostStrength = 1 }
+        schedulePresentation(after: 0.9) { [weak self] in
+            guard let self, self.phase == .holdingOutgoing else { return }
+            self.beginReleasing()
+        }
+    }
+
+    private func beginTakeoverWaiting() {
+        presentationGeneration += 1
+        cancelPresentationTasks()
+        var jump = Transaction()
+        jump.disablesAnimations = true
+        withTransaction(jump) {
+            outgoingCover = nil
+            phase = .takeoverWaiting
+            revealProgress = 0
+            frostStrength = 0
+        }
+        // A first frame that never lands must not leave a hidden
+        // layer armed to take over minutes later over another
+        // state; the still cover simply stays.
+        schedulePresentation(after: 4) { [weak self] in
+            guard let self, self.phase == .takeoverWaiting, !self.isReady else { return }
+            self.clearPresentation()
+        }
+    }
+
+    /// First frame ready under frost: incoming fades in behind
+    /// the clearing frost and gradually sharpens as it lifts,
+    /// outgoing fades out under it, and the old layer is removed
+    /// only after it has fully faded.
+    private func beginCrossing() {
+        presentationGeneration += 1
+        cancelPresentationTasks()
+        phase = .crossing
+        withAnimation(.easeInOut(duration: 0.60)) {
+            revealProgress = 1
+            frostStrength = 0
+        }
+        schedulePresentation(after: 0.68) { [weak self] in
+            guard let self, self.phase == .crossing else { return }
+            self.outgoingCover = nil
+            self.phase = .idle
+        }
+    }
+
+    /// Found video ready behind the still cover: frost rises
+    /// over the still card (the caller blurs/fades it with the
+    /// reveal) while the video fades in behind the frost, then
+    /// the frost clears onto the sharp video. Two frost legs so
+    /// the peak hides the card/video exchange.
+    private func beginTakeover() {
+        presentationGeneration += 1
+        cancelPresentationTasks()
+        // A late/remounted arrival can reach here with the reveal
+        // already at 1 (settled still cover); restart it so the
+        // video genuinely fades in behind the frost instead of
+        // appearing sharp under a frost pulse.
+        var jump = Transaction()
+        jump.disablesAnimations = true
+        withTransaction(jump) { revealProgress = 0 }
+        phase = .takeover
+        withAnimation(.easeInOut(duration: 0.65)) { revealProgress = 1 }
+        withAnimation(.easeInOut(duration: 0.28)) { frostStrength = 1 }
+        schedulePresentation(after: 0.28) { [weak self] in
+            guard let self, self.phase == .takeover else { return }
+            withAnimation(.easeInOut(duration: 0.42)) { self.frostStrength = 0 }
+        }
+        schedulePresentation(after: 0.73) { [weak self] in
+            guard let self, self.phase == .takeover else { return }
+            self.outgoingCover = nil
+            self.phase = .idle
+        }
+    }
+
+    /// Frost clears onto the still cover, which fades in with
+    /// the reveal; the outgoing video fades out under it and is
+    /// removed only after the fade completes.
+    private func beginReleasing() {
+        presentationGeneration += 1
+        cancelPresentationTasks()
+        phase = .releasing
+        withAnimation(.easeInOut(duration: 0.55)) {
+            revealProgress = 1
+            frostStrength = 0
+        }
+        schedulePresentation(after: 0.63) { [weak self] in
+            guard let self, self.phase == .releasing else { return }
+            self.outgoingCover = nil
+            self.phase = .idle
+            // Settled back to the still cover: a later first
+            // frame (timeout path) re-enters via takeover, which
+            // resets the reveal itself.
+            self.revealProgress = 1
+        }
+    }
+
+    private func clearPresentation() {
+        presentationGeneration += 1
+        cancelPresentationTasks()
+        var jump = Transaction()
+        jump.disablesAnimations = true
+        withTransaction(jump) {
+            outgoingCover = nil
+            phase = .idle
+            frostStrength = 0
+            revealProgress = 1
+        }
     }
 
     /// Bounds every still-cover hold: a lookup that never settles
@@ -147,7 +533,7 @@ final class MotionCoverModel: ObservableObject {
     /// the structural check passed) must not leave the page on
     /// the blurred placeholder forever. After the window the
     /// still cover comes back, and if the video does become
-    /// ready later it still takes over via `isReady`. Re-arming
+    /// ready later it still takes over via `markReady`. Re-arming
     /// for the same album keeps the original deadline unless
     /// forced (a later stage of the same arrival).
     private func armStillRelease(forKey key: String, after delay: TimeInterval,
@@ -237,6 +623,27 @@ final class MotionCoverModel: ObservableObject {
         guard self.cover == cover, !isReady else { return }
         isReady = true
         cancelStillRelease()
+        // The first frame is the reveal trigger in every path:
+        // never reveal on the cover object alone.
+        switch phase {
+        case .holding:
+            beginCrossing()
+        case .takeoverWaiting, .releasing:
+            // Found behind the still cover, or late after a
+            // timeout release: frost the still cover away over
+            // it instead of hard-fading the video in.
+            beginTakeover()
+        case .idle:
+            // Ready with no transition armed (remounted after
+            // rotation/lyrics while the still cover was showing):
+            // take over through frost if the still card is up,
+            // otherwise settle straight in.
+            if outgoingCover == nil, revealProgress >= 1 {
+                beginTakeover()
+            }
+        case .crossing, .takeover, .holdingOutgoing:
+            break
+        }
     }
 
     private func show(_ cover: MotionCover?) {
@@ -278,6 +685,74 @@ struct NowPlayingMotionCover: View {
             }
         }
         .ignoresSafeArea()
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
+/// The dual motion layers: retained outgoing video under the
+/// incoming one, opacities/scale/shift derived from the model's
+/// frost/reveal state. Each layer is keyed by its URL so SwiftUI
+/// never reuses one player view for the other video (which would
+/// hard-swap its items under the frost).
+struct NowPlayingMotionCoverStack: View {
+    @ObservedObject var model: MotionCoverModel
+    let playing: Bool
+    let presented: Bool
+
+    var body: some View {
+        ZStack {
+            if let outgoing = model.outgoingCover,
+               outgoing.url != model.cover?.url {
+                NowPlayingMotionCover(
+                    cover: outgoing,
+                    playing: playing && presented,
+                    onReady: {})
+                    .opacity(model.outgoingOpacity)
+                    .id(outgoing.url)
+            }
+            if let cover = model.cover {
+                NowPlayingMotionCover(
+                    cover: cover,
+                    // Preroll runs even while `playing` is false
+                    // (first frame, then hold); playback proper
+                    // starts with the reveal or when settled.
+                    playing: playing && presented
+                        && (model.phase == .crossing || model.phase == .takeover
+                            || model.phase == .idle),
+                    onReady: { model.markReady(cover) })
+                    .opacity(model.incomingOpacity)
+                    .scaleEffect(model.incomingScale)
+                    .offset(x: model.incomingX)
+                    .id(cover.url)
+            }
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
+/// Full-screen frosted glass over the motion stack (and over the
+/// held fluid background on a static -> known-dynamic skip):
+/// material plus darkening, driven by the model's frost strength.
+/// Mounted outside the swipe fade so it crosses a swipe landing
+/// (`finishCommit` resetting the offset) without jumping, and
+/// only lifts as the incoming cover clears behind it.
+struct MotionCoverFrostLayer: View {
+    @ObservedObject var model: MotionCoverModel
+    let visible: Bool
+
+    var body: some View {
+        Group {
+            if visible, model.frostStrength > 0.001 {
+                ZStack {
+                    Rectangle().fill(.regularMaterial)
+                        .opacity(model.frostStrength)
+                    Color.black.opacity(0.34 * model.frostStrength)
+                }
+                .ignoresSafeArea()
+            }
+        }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
     }

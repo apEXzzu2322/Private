@@ -66,10 +66,21 @@ final class ButtonSkipTransitionModel: ObservableObject {
     @Published private(set) var incoming: ArtworkSwipeSnapshot?
     @Published private(set) var incomingHasNoArtwork = false
     @Published private(set) var outgoingTitleVisible = true
-    /// A motion cover owns the page: instead of card layers, a
-    /// full-screen material frost pulses over the video (never two
-    /// videos crossfading) and lifts when the new cover is ready.
+    /// A motion cover owns (or is known to own) the page: a
+    /// full-screen material frost pulses over the dual video
+    /// layers and lifts when the new cover's first frame is
+    /// ready; a static outgoing card is retained frosted under
+    /// it and no incoming still card is revealed.
     @Published private(set) var isMotionPulse = false
+    /// The outgoing song's motion cover owned the page, so there
+    /// is no still card to frost: the full-screen pulse alone
+    /// covers the exchange. When false on a motion pulse (static
+    /// -> known dynamic), the outgoing still card is retained
+    /// frosted in the artwork overlay and no incoming still card
+    /// is ever revealed — the dynamic cover clears in behind the
+    /// frost instead of a square box over it.
+    @Published private(set) var outgoingMotion = false
+    @Published private(set) var incomingKnownMotion = false
     @Published private(set) var outgoingStartScale: CGFloat = 1
     @Published private(set) var outgoingStartX: CGFloat = 0
 
@@ -100,7 +111,9 @@ final class ButtonSkipTransitionModel: ObservableObject {
                outgoing newOutgoing: ArtworkSwipeSnapshot,
                incoming newIncoming: ArtworkSwipeSnapshot?,
                incomingPicUrl newPicUrl: String?,
-               motionPulse: Bool) {
+               motionPulse: Bool,
+               outgoingMotion newOutgoingMotion: Bool = false,
+               incomingKnownMotion newIncomingKnownMotion: Bool = false) {
         // Continuity for a tap landing mid-transition: continue
         // from the frost on screen, with the previous incoming
         // card as the one now being left.
@@ -159,6 +172,8 @@ final class ButtonSkipTransitionModel: ObservableObject {
             incomingHasNoArtwork = newIncoming != nil && newPicUrl == nil
             outgoingTitleVisible = titleVisible
             isMotionPulse = motionPulse
+            outgoingMotion = newOutgoingMotion
+            incomingKnownMotion = newIncomingKnownMotion
             outgoingStartScale = startScale
             outgoingStartX = startX
             progress = start
@@ -240,15 +255,28 @@ final class ButtonSkipTransitionModel: ObservableObject {
         startIncomingImageLoad(generation: gen)
         extractIncomingColorsIfNeeded(generation: gen)
 
+        // A no-preview landing that turns out to have a known
+        // motion cover upgrades to the full-screen pulse before
+        // any still card can reveal: the outgoing card frosts
+        // over and holds until the video's first frame.
+        if !isMotionPulse, suppressesStill || motionReady {
+            isMotionPulse = true
+            incomingKnownMotion = true
+            if phase == .frosting || phase == .holding {
+                animateProgress(to: Self.holdProgress,
+                                duration: frostDuration(from: presentationProgress))
+                phase = .holding
+            }
+        }
         if isMotionPulse {
             guard !motionRevealScheduled else { return }
             motionRevealScheduled = true
             // Same-album video already ready: lift after a minimum
             // pulse. A known motion cover still loading: wait for
-            // readiness, bounded past the still-cover release.
-            // Otherwise the still cover is already showing under
-            // the frost; lift soon and let a late-found video fade
-            // in over it exactly as it does today.
+            // readiness (`noteMotionReady`), bounded past the
+            // still-cover release. Otherwise the still cover is
+            // already showing under the frost; lift soon and let
+            // a late-found video take over through frost.
             let delay = motionReady ? 0.3 : (suppressesStill ? 3.2 : 0.85)
             schedule(gen, after: delay) { [weak self] in self?.reveal(gen) }
         } else if incomingReady {
@@ -306,7 +334,9 @@ final class ButtonSkipTransitionModel: ObservableObject {
         phase = .revealing
         let remaining = Double(max(0, 1 - presentationProgress))
         let duration = max(0.30, (isMotionPulse ? 0.55 : 0.62) * remaining)
-        withAnimation(.timingCurve(0.32, 0.72, 0, 1, duration: duration)) {
+        // Ease-in-out both ways: the frost clears gradually and
+        // settles without a fast start snapping the card sharp.
+        withAnimation(.easeInOut(duration: duration)) {
             progress = 1
         }
         schedule(gen, after: duration + 0.05) { [weak self] in
@@ -381,6 +411,8 @@ final class ButtonSkipTransitionModel: ObservableObject {
             incomingHasNoArtwork = false
             outgoingTitleVisible = true
             isMotionPulse = false
+            outgoingMotion = false
+            incomingKnownMotion = false
             outgoingStartScale = 1
             outgoingStartX = 0
         }
@@ -488,7 +520,8 @@ struct ButtonSkipArtworkOverlay: View {
 
     var body: some View {
         Group {
-            if model.isActive, !model.isMotionPulse, let outgoing = model.outgoing {
+            if model.isActive, !model.isMotionPulse || !model.outgoingMotion,
+               let outgoing = model.outgoing {
                 ButtonSkipArtworkCards(
                     progress: model.progress,
                     direction: model.direction,
@@ -497,6 +530,7 @@ struct ButtonSkipArtworkOverlay: View {
                     incomingHasNoArtwork: model.incomingHasNoArtwork,
                     outgoingStartScale: model.outgoingStartScale,
                     outgoingStartX: model.outgoingStartX,
+                    motionPulse: model.isMotionPulse,
                     cardSize: cardSize,
                     cornerRadius: cornerRadius,
                     shadowOpacity: shadowOpacity,
@@ -522,6 +556,9 @@ private struct ButtonSkipArtworkCards: View, Animatable {
     let incomingHasNoArtwork: Bool
     let outgoingStartScale: CGFloat
     let outgoingStartX: CGFloat
+    /// Static -> known dynamic: retain only the outgoing card
+    /// frosted; the incoming still card never renders.
+    var motionPulse: Bool = false
     let cardSize: CGFloat
     let cornerRadius: CGFloat
     let shadowOpacity: Double
@@ -547,9 +584,9 @@ private struct ButtonSkipArtworkCards: View, Animatable {
                 .scaleEffect((outgoingStartScale + (1 - outgoingStartScale) * frost)
                     * (1 + 0.03 * frost))
                 .offset(x: outgoingStartX * (1 - frost))
-                .blur(radius: Self.quantizedBlur(frost * 18))
+                .blur(radius: Self.quantizedBlur(frost * 12))
                 .saturation(Double(1 - 0.35 * frost))
-                .overlay { veil(0.38 * frost) }
+                .overlay { veil(0.32 * frost) }
                 // Fade the outgoing card out over the reveal's
                 // second half: held opaque through the first half
                 // so the clear live cover cannot shine through the
@@ -560,7 +597,9 @@ private struct ButtonSkipArtworkCards: View, Animatable {
                 // still loading at a forced reveal, or none
                 // exists), the frost itself dissolves onto the
                 // live card over the whole reveal instead.
-                .opacity(Double(incomingCardVisible
+                .opacity(Double(motionPulse
+                    ? 1 - reveal
+                    : incomingCardVisible
                     ? 1 - buttonSkipSmoothstep((reveal - 0.5) * 2)
                     : 1 - reveal))
             if incomingCardVisible, let incoming {
@@ -573,9 +612,9 @@ private struct ButtonSkipArtworkCards: View, Animatable {
                     .scaleEffect(direction.incomingScale
                         + (1 - direction.incomingScale) * reveal)
                     .offset(x: direction.incomingX * (1 - reveal))
-                    .blur(radius: Self.quantizedBlur((1 - reveal) * 18))
+                    .blur(radius: Self.quantizedBlur((1 - reveal) * 12))
                     .saturation(Double(0.65 + 0.35 * reveal))
-                    .overlay { veil(0.38 * (1 - reveal)) }
+                    .overlay { veil(0.32 * (1 - reveal)) }
                     .opacity(Double(reveal))
             }
         }
@@ -586,7 +625,7 @@ private struct ButtonSkipArtworkCards: View, Animatable {
     /// placeholder fading in would flash), unless the song simply
     /// has no artwork and the placeholder is the live card too.
     private var incomingCardVisible: Bool {
-        guard let incoming else { return false }
+        guard !motionPulse, let incoming else { return false }
         return incoming.image != nil || incomingHasNoArtwork
     }
 
@@ -819,7 +858,10 @@ private struct ButtonSkipMotionPulse: View, Animatable {
         let strength = buttonSkipSmoothstep(progress / hold)
             * (1 - buttonSkipSmoothstep((progress - hold) / (1 - hold)))
         ZStack {
-            Rectangle().fill(.ultraThinMaterial)
+            // Regular material at peak is opaque enough that the
+            // layer exchange underneath (still card suppressed,
+            // video layers swapping) cannot be seen through it.
+            Rectangle().fill(.regularMaterial)
                 .opacity(Double(strength))
             Color.black.opacity(Double(0.32 * strength))
         }

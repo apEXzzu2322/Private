@@ -689,11 +689,31 @@ struct ArtworkSwipeCards<Current: View>: View, Animatable {
     /// card: the outgoing card still blurs/fades as it leaves
     /// instead of sliding out sharp and popping back.
     var outgoingBlursWithoutHeading: Bool = false
+    /// Heading song has a known (cached) motion cover: its card
+    /// is a frosted placeholder, never the sharp still square —
+    /// the dynamic cover clears in behind frost after landing.
+    var previousMotionKnown: Bool = false
+    var nextMotionKnown: Bool = false
+    /// Still-card takeover/release driven by the motion model
+    /// (found video frosting the still out, or frost clearing
+    /// onto it). Applied by the layer only at rest, never to the
+    /// frozen trio, so finger-following visuals are unchanged.
+    var stillOverrideProgress: Double? = nil
+    var stillOverrideFadesOut: Bool = false
     @ViewBuilder let current: () -> Current
 
-    var animatableData: CGFloat {
-        get { offset }
-        set { offset = newValue }
+    /// Offset plus the takeover/release progress, so the card's
+    /// blur is computed from the presentation value and stays
+    /// quantized instead of re-filtering at a new radius every
+    /// frame of the reveal animation.
+    var animatableData: AnimatablePair<CGFloat, CGFloat> {
+        get { AnimatablePair(offset, CGFloat(stillOverrideProgress ?? 0)) }
+        set {
+            offset = newValue.first
+            if stillOverrideProgress != nil {
+                stillOverrideProgress = Double(newValue.second)
+            }
+        }
     }
 
     var body: some View {
@@ -719,19 +739,22 @@ struct ArtworkSwipeCards<Current: View>: View, Animatable {
             // Only the heading side renders, so at rest no adjacent
             // card peeks beside the current one in landscape layouts.
             if offset > 0, let previous {
-                neighborCard(previous, progress: progress)
+                neighborCard(previous, progress: progress,
+                             motionKnown: previousMotionKnown)
                     .offset(x: offset - pageWidth)
             }
             current()
                 .scaleEffect(currentBaseScale * (1 - 0.02 * progress))
-                .blur(radius: currentBlur)
-                .opacity(motionCoverReady || stillSuppressed
+                .blur(radius: currentBlur + overrideBlur)
+                .saturation(overrideSaturation)
+                .opacity(overrideOpacity ?? (motionCoverReady || stillSuppressed
                     ? Double(progress)
                     : Double(1 - (heading == nil && outgoingBlursWithoutHeading
-                        ? 0.45 : 0.18) * progress))
+                        ? 0.45 : 0.18) * progress)))
                 .offset(x: offset)
             if offset < 0, let next {
-                neighborCard(next, progress: progress)
+                neighborCard(next, progress: progress,
+                             motionKnown: nextMotionKnown)
                     .offset(x: offset + pageWidth)
             }
         }
@@ -739,14 +762,65 @@ struct ArtworkSwipeCards<Current: View>: View, Animatable {
     }
 
     private func neighborCard(_ snapshot: ArtworkSwipeSnapshot,
-                              progress: CGFloat) -> some View {
-        ArtworkSwipeSnapshotCard(snapshot: snapshot, cardSize: cardSize,
-                                 cornerRadius: cornerRadius,
-                                 shadowOpacity: shadowOpacity,
-                                 shadowRadius: shadowRadius, shadowY: shadowY)
-            .scaleEffect(neighborBaseScale * (0.96 + 0.04 * progress))
-            .blur(radius: ((1 - progress) * 10).rounded())
-            .opacity(Double(min(1, progress * 1.6)))
+                              progress: CGFloat,
+                              motionKnown: Bool = false) -> some View {
+        Group {
+            if motionKnown {
+                // Frosted placeholder: the cover heavily blurred
+                // and darkened under material, so the heading
+                // reads as frosted glass waiting for the dynamic
+                // cover, not a sharp still square. Geometry,
+                // scale, blur-with-progress and opacity follow
+                // the exact same finger curve as a still card.
+                ArtworkSwipeSnapshotCard(snapshot: snapshot, cardSize: cardSize,
+                                         cornerRadius: cornerRadius,
+                                         shadowOpacity: shadowOpacity,
+                                         shadowRadius: shadowRadius, shadowY: shadowY)
+                    .blur(radius: 18)
+                    .saturation(0.65)
+                    .overlay {
+                        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                            .fill(.regularMaterial)
+                            .opacity(0.55)
+                        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                            .fill(.black.opacity(0.30))
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+                    // The clip took the snapshot card's own shadow
+                    // with it; redraw the same floating shadow.
+                    .shadow(color: .black.opacity(shadowOpacity),
+                            radius: shadowRadius, y: shadowY)
+            } else {
+                ArtworkSwipeSnapshotCard(snapshot: snapshot, cardSize: cardSize,
+                                         cornerRadius: cornerRadius,
+                                         shadowOpacity: shadowOpacity,
+                                         shadowRadius: shadowRadius, shadowY: shadowY)
+            }
+        }
+        .scaleEffect(neighborBaseScale * (0.96 + 0.04 * progress))
+        .blur(radius: ((1 - progress) * 10).rounded())
+        .opacity(Double(min(1, progress * 1.6)))
+    }
+
+    private var overrideOpacity: Double? {
+        guard let stillOverrideProgress else { return nil }
+        let reveal = stillOverrideProgress
+        let smooth = reveal * reveal * (3 - 2 * reveal)
+        return stillOverrideFadesOut ? 1 - smooth : smooth
+    }
+
+    private var overrideBlur: CGFloat {
+        guard let stillOverrideProgress else { return 0 }
+        let fraction = stillOverrideFadesOut
+            ? stillOverrideProgress : 1 - stillOverrideProgress
+        return (CGFloat(fraction) * 12 / 2).rounded() * 2
+    }
+
+    private var overrideSaturation: Double {
+        guard let stillOverrideProgress else { return 1 }
+        let fraction = stillOverrideFadesOut
+            ? stillOverrideProgress : 1 - stillOverrideProgress
+        return 1 - 0.35 * fraction
     }
 }
 
@@ -803,6 +877,10 @@ struct ArtworkSwipeCardsLayer<Current: View>: View {
     var currentBaseScale: CGFloat = 1
     var motionCoverReady: Bool = false
     var stillSuppressed: Bool = false
+    var previousMotionKnown: Bool = false
+    var nextMotionKnown: Bool = false
+    var stillOverrideProgress: Double? = nil
+    var stillOverrideFadesOut: Bool = false
     let liveImage: PlatformImage?
     let liveIdentityKey: String?
     /// The neighbour scale actually drawn. `neighborBaseScale`
@@ -845,6 +923,10 @@ struct ArtworkSwipeCardsLayer<Current: View>: View {
             currentBaseScale: currentBaseScale,
             motionCoverReady: motionCoverReady,
             stillSuppressed: stillSuppressed,
+            previousMotionKnown: previousMotionKnown,
+            nextMotionKnown: nextMotionKnown,
+            stillOverrideProgress: model.frozen == nil ? stillOverrideProgress : nil,
+            stillOverrideFadesOut: stillOverrideFadesOut,
             presentationBox: model,
             outgoingBlursWithoutHeading: model.frozen.map { $0.incoming == nil } ?? false
         ) {
@@ -953,6 +1035,14 @@ struct ArtworkSwipeMotionFade<Content: View>: View, Animatable {
     var offset: CGFloat
     let pageWidth: CGFloat
     let immersive: Bool
+    /// A motion transition (holding/crossing/takeover/release)
+    /// owns the stack: its opacity is the model's own reveal,
+    /// not `1 - swipeProgress`. While a finger/settle is moving
+    /// the offset the swipe fade still applies exactly as
+    /// before; the difference is only at rest after landing,
+    /// where the retained outgoing layer and frost must not jump
+    /// when `finishCommit` resets the offset to zero.
+    var stackOwnsPage: Bool = false
     @ViewBuilder let content: () -> Content
 
     var animatableData: CGFloat {
@@ -963,7 +1053,7 @@ struct ArtworkSwipeMotionFade<Content: View>: View, Animatable {
     var body: some View {
         let progress = pageWidth > 0 ? min(abs(offset) / pageWidth, 1) : 0
         content()
-            .opacity(immersive ? Double(1 - progress) : 0)
+            .opacity(immersive || stackOwnsPage ? Double(1 - progress) : 0)
     }
 }
 
@@ -972,12 +1062,14 @@ struct ArtworkSwipeMotionFade<Content: View>: View, Animatable {
 struct ArtworkSwipeMotionLayer<Content: View>: View {
     @ObservedObject var model: ArtworkSwipeOffsetModel
     let immersive: Bool
+    var stackOwnsPage: Bool = false
     @ViewBuilder let content: () -> Content
 
     var body: some View {
         ArtworkSwipeMotionFade(offset: model.offset,
                                pageWidth: model.effectivePageWidth,
-                               immersive: immersive) {
+                               immersive: immersive,
+                               stackOwnsPage: stackOwnsPage) {
             content()
         }
     }
