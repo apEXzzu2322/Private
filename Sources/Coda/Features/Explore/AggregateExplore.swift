@@ -1,6 +1,18 @@
 import Combine
 import Foundation
 
+extension Notification.Name {
+    /// Posted when a page that may be previewed by the tab swipe
+    /// gains content it did not have (an empty shelf filling in).
+    /// The swipe coordinator listens generically — it never reads
+    /// the posting page's model — and re-photographs the incoming
+    /// page so a held swipe does not keep showing the blank
+    /// snapshot it captured at the start. Harmless when no swipe
+    /// is in flight: the coordinator guards on its own phase.
+    static let incomingPageContentChanged =
+        Notification.Name("Coda.incomingPageContentChanged")
+}
+
 /// One kind of playlist, gathered from every platform that offers it.
 struct ExploreCategory: Identifiable, Equatable {
     struct Source: Hashable {
@@ -88,6 +100,13 @@ final class ExploreCategoryModel: ObservableObject {
     @Published private(set) var isLoading = false
     /// Whether the category has answered once, successfully or not.
     @Published private(set) var isSettled = false
+    /// A background prewarm failed outright and nobody has entered
+    /// the page since: the error stays hidden behind the skeleton
+    /// so the first frame on entry is not 「加载失败 + 重试」. The
+    /// gate does not cache failures, so entering retries at once;
+    /// that entry refresh clears this, and if it fails too the
+    /// error shows for real.
+    @Published private(set) var errorSuppressed = false
     @Published private var states: [Key: State] = [:]
 
     private struct Key: Hashable {
@@ -122,7 +141,10 @@ final class ExploreCategoryModel: ObservableObject {
     private var failed: [Key] { keys.filter { states[$0]?.error != nil } }
     var hasMore: Bool { !eligible.isEmpty }
     /// A failed platform only interrupts once the others have nothing left.
-    var errorMessage: String? { !isLoading && eligible.isEmpty ? failed.first.flatMap { states[$0]?.error } : nil }
+    var errorMessage: String? {
+        !isLoading && !errorSuppressed && eligible.isEmpty
+            ? failed.first.flatMap { states[$0]?.error } : nil
+    }
     /// Not the shown count: a page of known playlists must still let the next one load.
     private(set) var revision = 0
 
@@ -132,17 +154,33 @@ final class ExploreCategoryModel: ObservableObject {
     }
 
     /// Not cancelled by the shelf that asked for it, which may scroll away.
-    func refresh(_ category: ExploreCategory, force: Bool = false) async {
+    /// `prewarm` marks a background warm-up nobody is looking at yet:
+    /// its outright failure is suppressed (see `errorSuppressed`)
+    /// instead of greeting the first entry with an error.
+    func refresh(_ category: ExploreCategory, force: Bool = false, prewarm: Bool = false) async {
         await Task {
             let key = Self.refreshKey(of: category)
             guard let ticket = gate.begin(key: key, lifetime: 900, force: force) else { return }
+            // Cleared on every start (the loading skeleton covers
+            // the round either way) so a prewarm failing again
+            // re-raises it as a change: a shelf already alive
+            // watches that edge to retry instead of sitting on
+            // the skeleton for good.
+            errorSuppressed = false
             keys = category.sources.map { Key(source: $0, userID: AggregateMode.shared.userID(of: $0.provider)) }
             generation = UUID()
+            let request = generation
             states = Dictionary(uniqueKeysWithValues: keys.map { ($0, State()) })
             // The first cards stay until their platform answers again.
             rounds = [(rounds.first ?? [:]).filter { keys.contains($0.key) }]
             mix()
             await run(keys, round: 0)
+            // Only the current account's round may set the flag: a
+            // superseded prewarm must not suppress (or un-suppress)
+            // the new account's error state.
+            if generation == request {
+                errorSuppressed = prewarm && items.isEmpty && !failed.isEmpty
+            }
             gate.finish(ticket, success: failed.isEmpty)
         }.value
     }
@@ -202,5 +240,85 @@ final class ExploreCategoryModel: ObservableObject {
     static func request(_ source: ExploreCategory.Source, _ cursor: ExploreCursor) async throws -> ExplorePage {
         guard let explore = source.provider.platform as? any PlatformExplore else { throw MusicProviderError.unsupported }
         return try await MusicProviderContext.scope(source.provider) { try await explore.explorePage(source.feed, cursor: cursor) }
+    }
+}
+
+/// Warms the explore page's first-screen categories in the
+/// background, so the first swipe into 探索 shows playlists
+/// instead of empty shelves waiting on the network. Deliberately
+/// gentle: low priority, a head start for the home page, only the
+/// first few categories, one category at a time (each already
+/// fans out across platforms), data only — covers still fade in
+/// per card on entry. The shelves' own gates dedupe against the
+/// entry load, failures are not cached (entry retries), and an
+/// outright prewarm failure stays hidden behind the skeleton
+/// until entry (`ExploreCategoryModel.errorSuppressed`).
+@MainActor
+final class ExplorePrewarm {
+    static let shared = ExplorePrewarm()
+
+    private var started = false
+    private var cancellables: Set<AnyCancellable> = []
+    private var scheduledKey: String?
+    private var task: Task<Void, Never>?
+
+    /// Categories covering the first screen and a little below.
+    private static let categoryLimit = 4
+
+    func start() {
+        guard !started else { return }
+        started = true
+        // Re-warm when the account or the browsing platforms
+        // change. `objectWillChange` fires before the change, so
+        // debounce and recompute the key afterwards; unrelated
+        // account churn recomputes the same key and stops there.
+        Publishers.Merge(
+            AccountStore.shared.objectWillChange.map { _ in () },
+            AggregateMode.shared.objectWillChange.map { _ in () }
+        )
+        .debounce(for: .milliseconds(800), scheduler: RunLoop.main)
+        .sink { [weak self] _ in
+            MainActor.assumeIsolated { self?.schedule() }
+        }
+        .store(in: &cancellables)
+        schedule()
+    }
+
+    /// Nil while the account is not ready (signed in but the
+    /// browsing platforms have not landed): never spin on an
+    /// empty provider list — the change that readies them
+    /// reschedules, and entering the page loads regardless.
+    private var key: String? {
+        let providers = ExploreCatalog.providers
+        guard !providers.isEmpty else { return nil }
+        return providers
+            .map { "\($0.rawValue):\(AggregateMode.shared.userID(of: $0) ?? "")" }
+            .joined(separator: "|")
+            + ":\(AccountStore.shared.sessionRevision.uuidString)"
+    }
+
+    private func schedule() {
+        guard let key else {
+            task?.cancel()
+            task = nil
+            scheduledKey = nil
+            return
+        }
+        guard key != scheduledKey else { return }
+        scheduledKey = key
+        task?.cancel()
+        task = Task(priority: .utility) { [weak self] in
+            // Let startup and the home page go first.
+            try? await Task.sleep(for: .seconds(2))
+            guard let self, !Task.isCancelled, self.key == key else { return }
+            // Categories first (a platform may list its own on
+            // request), then the first screen's shelves in order.
+            await ExploreCatalog.shared.load()
+            for category in ExploreCatalog.shared.categories.prefix(Self.categoryLimit) {
+                guard !Task.isCancelled, self.key == key else { return }
+                await ExploreCategoryModel.shared(category.title)
+                    .refresh(category, prewarm: true)
+            }
+        }
     }
 }

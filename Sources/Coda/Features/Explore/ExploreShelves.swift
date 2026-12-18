@@ -40,6 +40,11 @@ struct ExploreShelves: View {
                 .pageSection(kind: "explore-radios", estimatedHeight: 420)
         }
         .task(id: ExploreCatalog.providers) { await catalog.load() }
+        // Categories arriving mid-swipe change the incoming page
+        // just like a shelf filling in (see the shelf's own posts).
+        .onChange(of: catalog.categories.count) { _ in
+            NotificationCenter.default.post(name: .incomingPageContentChanged, object: nil)
+        }
     }
 }
 
@@ -136,6 +141,15 @@ private struct ExploreCategoryShelf: View {
     /// Same cover size as the home shelves and radar cards.
     private var cardWidth: CGFloat { HomeLayout.coverSize }
 
+    /// Empty and not yet answered — including the first frame
+    /// before the entry task runs (`isLoading` still false) and a
+    /// suppressed prewarm failure awaiting its entry retry. The
+    /// skeleton, never a blank shelf or a flashed error, is what
+    /// shows meanwhile; a hung request just keeps it up.
+    private var showsSkeleton: Bool {
+        model.items.isEmpty && (model.isLoading || !model.isSettled || model.errorSuppressed)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: HomeLayout.headerSpacing) {
             SectionHeader(title: LocalizedStringKey(category.title), action: {
@@ -144,7 +158,11 @@ private struct ExploreCategoryShelf: View {
                 .frame(maxWidth: .infinity, minHeight: HomeLayout.headerHeight, alignment: .leading)
                 .padding(.horizontal, phoneLayout.contentInset)
 
-            if model.items.isEmpty, let error = model.errorMessage {
+            if showsSkeleton {
+                ExploreShelfSkeleton(cardWidth: cardWidth,
+                                     showsSubtitle: category.title == "电台",
+                                     horizontalInset: phoneLayout.contentInset)
+            } else if model.items.isEmpty, let error = model.errorMessage {
                 HStack(spacing: Theme.Spacing.control) {
                     Text(error).foregroundStyle(.secondary).lineLimit(2)
                     Button("重试") { Task { await model.refresh(category, force: true) } }
@@ -171,12 +189,89 @@ private struct ExploreCategoryShelf: View {
             }
         }
         .accessibilityIdentifier("exploreShelf-\(category.title)")
+        // Bound to the skeleton condition only, so the shelf fades
+        // in once when its first data lands; platforms arriving
+        // afterwards interleave into `items` without re-animating
+        // (and shifting) the cards already shown. Categories that
+        // finish together fade together — no forced stagger.
+        .loadingCrossfade(showsSkeleton)
         .task(id: ExploreCategoryModel.refreshKey(of: category)) { await model.refresh(category) }
+        // A prewarm that failed while this shelf was already alive
+        // (adjacent page, or entered mid-prewarm) retries here at
+        // once instead of leaving the skeleton up for good; the
+        // entry task covers the not-yet-mounted case.
+        .onChange(of: model.errorSuppressed) { suppressed in
+            if suppressed { Task { await model.refresh(category) } }
+        }
+        // Content landing mid-swipe: let the tab-swipe coordinator
+        // re-photograph the incoming page instead of holding the
+        // blank snapshot from the swipe's start.
+        .onChange(of: model.items.isEmpty) { empty in
+            if !empty {
+                NotificationCenter.default.post(name: .incomingPageContentChanged, object: nil)
+            }
+        }
+        .onChange(of: model.isSettled) { _ in
+            NotificationCenter.default.post(name: .incomingPageContentChanged, object: nil)
+        }
     }
 
     private var pageLoading: HorizontalPageLoading {
         .init(hasMore: model.hasMore, isLoading: model.isLoading, error: model.errorMessage,
               loadMore: { await model.loadMore() }, revision: model.revision)
+    }
+}
+
+/// The explore shelf's loading placeholder: several columns of
+/// card-shaped blocks at the real cards' exact height, so the
+/// shelf neither reads as blank nor jumps when data lands.
+/// Stronger than the shared `SkeletonView` (nearly invisible in
+/// light mode at one column) — strengthened locally here rather
+/// than darkening every skeleton in the app. Static shapes, no
+/// shimmer: a screen of shelves would otherwise run dozens of
+/// repeating animations. The lazy section stack only builds the
+/// shelves near the screen.
+private struct ExploreShelfSkeleton: View {
+    let cardWidth: CGFloat
+    let showsSubtitle: Bool
+    let horizontalInset: CGFloat
+
+    var body: some View {
+        HStack(alignment: .top, spacing: Theme.Spacing.component) {
+            ForEach(0..<4, id: \.self) { _ in
+                VStack(alignment: .leading, spacing: Theme.Spacing.group) {
+                    ForEach(0..<2, id: \.self) { _ in card }
+                }
+            }
+        }
+        .padding(.horizontal, horizontalInset)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .clipped()
+        .accessibilityHidden(true)
+    }
+
+    /// Cover plus the reserved one-line title (and the 电台
+    /// subtitle line), mirroring `CoverCardBody`'s spacing.
+    private var card: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.small) {
+            block(width: cardWidth, height: cardWidth,
+                  cornerRadius: HomeLayout.coverCornerRadius)
+            VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
+                block(width: cardWidth * 0.8, height: 14, cornerRadius: 4)
+                    .frame(height: 20, alignment: .leading)
+                if showsSubtitle {
+                    block(width: cardWidth * 0.55, height: 11, cornerRadius: 4)
+                        .frame(height: 18, alignment: .leading)
+                }
+            }
+        }
+        .frame(width: cardWidth, alignment: .leading)
+    }
+
+    private func block(width: CGFloat, height: CGFloat, cornerRadius: CGFloat) -> some View {
+        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+            .fill(Color.primary.opacity(0.12))
+            .frame(width: width, height: height)
     }
 }
 
@@ -214,7 +309,7 @@ struct ExploreCategoryView: View {
                 .padding(.horizontal, phoneLayout.contentInset)
                 .pageHeaderTopPadding(8)
 
-                if model.isLoading {
+                if model.isLoading || model.errorSuppressed {
                     ProgressView().controlSize(.small)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, Theme.Spacing.phonePage)
@@ -223,7 +318,7 @@ struct ExploreCategoryView: View {
                 } else if model.hasMore {
                     Color.clear.frame(height: 1)
                         .onAppear { Task { await model.loadMore() } }
-                } else if model.items.isEmpty, model.isSettled {
+                } else if model.items.isEmpty, model.isSettled, !model.errorSuppressed {
                     EmptyStateView(icon: "music.note.list", title: "暂无歌单")
                         .padding(.vertical, Theme.Spacing.section)
                 }

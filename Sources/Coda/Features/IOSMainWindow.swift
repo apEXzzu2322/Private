@@ -914,6 +914,13 @@ public struct IOSMainWindow: View {
                 _ = await ArtworkFlowRenderer.prepared()
             }
             .task {
+                // Warm the explore page's first shelves in the
+                // background (low priority, account-aware; see
+                // `ExplorePrewarm`). Started once here so it runs
+                // before the first swipe into 探索, not on entry.
+                ExplorePrewarm.shared.start()
+            }
+            .task {
                 await DownloadManager.shared.start()
                 await account.bootstrap()
                 if settings.autoCheckUpdates {
@@ -2138,6 +2145,26 @@ private struct TabSwipeGestureView: UIViewRepresentable {
         /// snapping home. Nil outside that turn; removed by
         /// `removeIncoming` on every teardown path regardless.
         private var captureCover: UIView?
+        /// The previous incoming pair, crossfading out over its
+        /// recaptured replacement (see `recaptureIncoming`).
+        /// `apply` keeps its transform following the finger while
+        /// the fade runs; removed by the fade, the settle, or any
+        /// teardown, whichever comes first.
+        private var fadingIncomingSnapshot: UIView?
+        private var fadingIncomingBlurred: UIImageView?
+        /// The fading pair's alphas when its fade began, so
+        /// `apply` can scale the new pair by the fade's remaining
+        /// fraction and total presence stays constant.
+        private var fadingStartSharpAlpha: CGFloat = 0
+        private var fadingStartBlurredAlpha: CGFloat = 0
+        /// Recapture bookkeeping: a generation so a debounced
+        /// recapture never fires into a later preview, a count cap
+        /// and a last-fire time so content arriving in a stream
+        /// cannot make a held swipe re-photograph (a forced
+        /// full-page layout) over and over.
+        private var recaptureGeneration = 0
+        private var recaptureCount = 0
+        private var lastRecaptureAt: CFTimeInterval = 0
 
         // Settle spring, integrated per display frame so a grab
         // mid-settle takes over the exact visual offset/velocity.
@@ -2147,6 +2174,23 @@ private struct TabSwipeGestureView: UIViewRepresentable {
         private var settleTarget: CGFloat = 0
         private var settleVelocity: CGFloat = 0
         private var lastTick: CFTimeInterval = 0
+
+        override init() {
+            super.init()
+            // Generic "the incoming page gained content" signal
+            // (posted by whichever page filled in — the
+            // coordinator never reads that page's model): the
+            // incoming snapshot is a still photograph, so content
+            // landing mid-swipe is invisible until the settle
+            // reveals the real page. Re-photograph it instead.
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(incomingContentDidChange),
+                name: .incomingPageContentChanged, object: nil)
+        }
+
+        deinit {
+            NotificationCenter.default.removeObserver(self)
+        }
 
         func attach(to window: UIWindow?) {
             guard let window else {
@@ -2801,10 +2845,162 @@ private struct TabSwipeGestureView: UIViewRepresentable {
                     cover.removeFromSuperview()
                     captureCover = nil
                     insertOverlays()
+                    recaptureCount = 0
+                    lastRecaptureAt = 0
                     apply(currentOffset)
                 }
             }
             check(waited: 0)
+        }
+
+        @objc private func incomingContentDidChange() {
+            // Posted from view updates on the main thread, but
+            // never trust that: hop, then let the guards decide.
+            DispatchQueue.main.async { [weak self] in
+                self?.scheduleIncomingRecapture()
+            }
+        }
+
+        /// Whether a recapture may run right now: native pages
+        /// only (custom pages move the real page, so new content
+        /// simply shows), a target previewed in a direction, its
+        /// snapshot already captured, and the swipe still being
+        /// dragged or settling onto that page — never settling
+        /// back on a cancel, never after the settle landed
+        /// (`overlaysStale`), so a cancelled preview is not
+        /// flashed and no cover can leak into the next preview.
+        private var canRecaptureIncoming: Bool {
+            guard usesNativePages, hasTarget, !overlaysStale,
+                  direction != 0, incomingSnapshot != nil,
+                  snapshot != nil, captureCover == nil,
+                  recaptureCount < 6,
+                  let pageContainer, pageContainer.superview != nil
+            else { return false }
+            switch phase {
+            case .dragging:
+                return true
+            case .settling(let commit):
+                return commit
+            case .idle:
+                return false
+            }
+        }
+
+        /// Coalesces a burst of arrivals (several shelves filling
+        /// at once) into one recapture, and spaces recaptures out:
+        /// each is a forced full-page layout
+        /// (`afterScreenUpdates: true`), which must not chase
+        /// every arrival during a held swipe.
+        private func scheduleIncomingRecapture() {
+            guard canRecaptureIncoming else { return }
+            recaptureGeneration += 1
+            let generation = recaptureGeneration
+            let wait = max(0.3, 0.6 - (CACurrentMediaTime() - lastRecaptureAt))
+            DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
+                guard let self, generation == recaptureGeneration,
+                      canRecaptureIncoming else { return }
+                recaptureIncoming()
+            }
+        }
+
+        /// Re-photographs the incoming page with its newly arrived
+        /// content and crossfades the old pair out over the new
+        /// one — the same cover/reset/restore turn as the first
+        /// capture, so the real page never presents snapped home.
+        /// The new sharp+blurred pair is swapped in atomically in
+        /// this turn and `apply`d at the current offset before the
+        /// old pair starts fading: removing the old pair first
+        /// would expose the cover, and replacing only the sharp
+        /// layer would crossfade against a stale blurred twin
+        /// (ghosting). Cover artwork still loading asynchronously
+        /// is not in the photograph; it fades in on the real page
+        /// once revealed.
+        private func recaptureIncoming() {
+            guard canRecaptureIncoming, let pageContainer,
+                  let oldSnapshot = incomingSnapshot else { return }
+            let oldBlurred = incomingBlurred
+            removeFadingIncoming()
+            let cover = UIView(frame: pageContainer.frame)
+            cover.backgroundColor = .systemBackground
+            cover.isUserInteractionEnabled = false
+            captureCover = cover
+            insertOverlays()
+            pageContainer.transform = .identity
+            pageContainer.alpha = 1
+            pageContainer.layoutIfNeeded()
+            let newSnapshot = pageContainer.snapshotView(afterScreenUpdates: true)
+            newSnapshot?.frame = pageContainer.frame
+            newSnapshot?.isUserInteractionEnabled = false
+            let newBlurred = (reduceMotion || newSnapshot == nil)
+                ? nil : Self.blurredImageView(of: pageContainer)
+            guard let newSnapshot else {
+                // Keep the old pair; just restore the held frame.
+                cover.removeFromSuperview()
+                captureCover = nil
+                apply(currentOffset)
+                return
+            }
+            incomingSnapshot = newSnapshot
+            incomingBlurred = newBlurred
+            insertOverlays()
+            apply(currentOffset)
+            cover.removeFromSuperview()
+            captureCover = nil
+            recaptureCount += 1
+            lastRecaptureAt = CACurrentMediaTime()
+            if reduceMotion {
+                oldSnapshot.removeFromSuperview()
+                oldBlurred?.removeFromSuperview()
+            } else {
+                // Crossfade the pairs: the new pair starts at 0
+                // and rises to the alphas `apply` just set while
+                // the old pair falls, so the page's total presence
+                // neither bumps (both at full alpha) nor dips.
+                // While the finger moves, `apply` takes over the
+                // new pair's alpha from the fade's progress.
+                fadingIncomingSnapshot = oldSnapshot
+                fadingIncomingBlurred = oldBlurred
+                fadingStartSharpAlpha = oldSnapshot.alpha
+                fadingStartBlurredAlpha = oldBlurred?.alpha ?? 0
+                let targetSharpAlpha = newSnapshot.alpha
+                let targetBlurredAlpha = newBlurred?.alpha ?? 0
+                newSnapshot.alpha = 0
+                newBlurred?.alpha = 0
+                UIView.animate(
+                    withDuration: 0.28, delay: 0,
+                    options: [.curveEaseOut, .beginFromCurrentState]
+                ) {
+                    oldSnapshot.alpha = 0
+                    oldBlurred?.alpha = 0
+                    newSnapshot.alpha = targetSharpAlpha
+                    newBlurred?.alpha = targetBlurredAlpha
+                } completion: { [weak self] _ in
+                    oldSnapshot.removeFromSuperview()
+                    oldBlurred?.removeFromSuperview()
+                    if self?.fadingIncomingSnapshot === oldSnapshot {
+                        self?.fadingIncomingSnapshot = nil
+                        self?.fadingIncomingBlurred = nil
+                    }
+                }
+            }
+        }
+
+        private func removeFadingIncoming() {
+            fadingIncomingSnapshot?.layer.removeAllAnimations()
+            fadingIncomingBlurred?.layer.removeAllAnimations()
+            fadingIncomingSnapshot?.removeFromSuperview()
+            fadingIncomingBlurred?.removeFromSuperview()
+            fadingIncomingSnapshot = nil
+            fadingIncomingBlurred = nil
+            fadingStartSharpAlpha = 0
+            fadingStartBlurredAlpha = 0
+        }
+
+        /// How much of a fading layer is still showing, 0…1.
+        private static func fadeRemaining(of view: UIView, from start: CGFloat) -> CGFloat {
+            guard start > 0.01 else { return 0 }
+            let current = CGFloat(view.layer.presentation()?.opacity ?? 0)
+            return min(max(current / start, 0), 1)
         }
 
         /// A pre-rendered blurred twin of a page: the page drawn
@@ -2894,12 +3090,36 @@ private struct TabSwipeGestureView: UIViewRepresentable {
                         pageContainer?.transform = .identity
                         pageContainer?.alpha = 0
                         incomingSnapshot.transform = incomingTransform
-                        incomingSnapshot.alpha = reduceMotion
+                        var sharpAlpha = reduceMotion
                             ? TabSwipeMetrics.incomingReducedAlpha(progress)
                             : TabSwipeMetrics.incomingSharpAlpha(progress)
-                        incomingBlurred?.transform = incomingTransform
-                        incomingBlurred?.alpha = reduceMotion ? 0
+                        var blurredAlpha = reduceMotion ? 0
                             : TabSwipeMetrics.incomingBlurredAlpha(progress)
+                        if let fadingIncomingSnapshot {
+                            // A recapture crossfade is running: the
+                            // old pair follows the finger too, and
+                            // the new pair's alpha is scaled by how
+                            // much of the old pair remains, keeping
+                            // total presence on the metrics curve.
+                            // Taking the alpha over cancels the
+                            // fade-in animation `recaptureIncoming`
+                            // started for the held-still case.
+                            fadingIncomingSnapshot.transform = incomingTransform
+                            fadingIncomingBlurred?.transform = incomingTransform
+                            incomingSnapshot.layer.removeAllAnimations()
+                            incomingBlurred?.layer.removeAllAnimations()
+                            sharpAlpha *= 1 - Self.fadeRemaining(
+                                of: fadingIncomingSnapshot,
+                                from: fadingStartSharpAlpha)
+                            if let fadingIncomingBlurred {
+                                blurredAlpha *= 1 - Self.fadeRemaining(
+                                    of: fadingIncomingBlurred,
+                                    from: fadingStartBlurredAlpha)
+                            }
+                        }
+                        incomingSnapshot.alpha = sharpAlpha
+                        incomingBlurred?.transform = incomingTransform
+                        incomingBlurred?.alpha = blurredAlpha
                     } else {
                         // Incoming snapshot not captured yet (or
                         // capture failed/abandoned): the real page
@@ -3005,6 +3225,12 @@ private struct TabSwipeGestureView: UIViewRepresentable {
 
         private func removeIncoming() {
             incomingCaptureGeneration += 1
+            // A debounced recapture must never fire into the next
+            // preview, and its budget starts over with it.
+            recaptureGeneration += 1
+            recaptureCount = 0
+            lastRecaptureAt = 0
+            removeFadingIncoming()
             captureCover?.removeFromSuperview()
             captureCover = nil
             incomingSnapshot?.removeFromSuperview()
@@ -3096,6 +3322,12 @@ private struct TabSwipeGestureView: UIViewRepresentable {
 
         private func finishSettle(commit: Bool) {
             stopSettle()
+            // No recapture may fire past the settle, and a
+            // crossfade still running snaps off so the final
+            // frame is exactly the page being revealed (or, on
+            // cancel, exactly the outgoing page covering it).
+            recaptureGeneration += 1
+            removeFadingIncoming()
             // Land the exact final frame before revealing the
             // real page, however the settle ended (spring,
             // disable, rotation): the covering snapshot must
