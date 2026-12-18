@@ -1656,9 +1656,9 @@ private enum TabSwipeMetrics {
     /// blurred snapshot, see `apply`): quantized in coarse steps,
     /// so the live page is re-filtered at most a few times per
     /// swipe instead of at a new radius every frame.
-    static let maxBlur: CGFloat = 12
+    static let maxBlur: CGFloat = 10
     /// The outgoing page's slight shrink into the frost.
-    static let outgoingScale: CGFloat = 0.97
+    static let outgoingScale: CGFloat = 0.96
     /// Incoming start scale by direction: left swipe (next tab)
     /// grows back from slightly small, right swipe (previous
     /// tab) shrinks back from slightly large.
@@ -1666,9 +1666,9 @@ private enum TabSwipeMetrics {
     static let incomingScaleBackward: CGFloat = 1.03
     /// Fraction of the finger's travel the outgoing page drifts;
     /// the rest of the follow is the frost progress itself.
-    static let outgoingParallax: CGFloat = 0.18
+    static let outgoingParallax: CGFloat = 0.35
     /// How far toward its own side the incoming page starts.
-    static let incomingTravel: CGFloat = 36
+    static let incomingTravel: CGFloat = 64
 
     static func quantized(_ value: CGFloat, step: CGFloat) -> CGFloat {
         (value / step).rounded() * step
@@ -1681,10 +1681,26 @@ private enum TabSwipeMetrics {
         return t * t * (3 - 2 * t)
     }
 
-    /// Frost strength 0…1: nothing at either rest, peaking at
-    /// the midpoint where the pages exchange underneath it.
+    /// Visual progress for the frost exchange. Raw progress is
+    /// finger travel over a full page width, so a normal swipe
+    /// (a quarter to a third of the width) left both pages
+    /// ghosting over each other at quarter-frost, and the
+    /// settle spring then had to traverse the remaining
+    /// progress slowly before the incoming page sharpened —
+    /// the sluggish, washed-out feel. Easing the exchange
+    /// ahead of the finger (1.5x at first, settling to 0.5x)
+    /// completes most of it within a natural swipe while
+    /// staying fully reversible mid-drag. Scale/offset keep
+    /// raw progress so the settle overshoot still rebounds.
+    static func eased(_ progress: CGFloat) -> CGFloat {
+        let t = min(max(progress, 0), 1)
+        return t * (1.5 - 0.5 * t)
+    }
+
+    /// Frost strength 0…1: nothing at either rest, peaking as
+    /// the pages exchange underneath it.
     static func frost(_ progress: CGFloat) -> CGFloat {
-        sin(min(max(progress, 0), 1) * .pi)
+        sin(eased(progress) * .pi)
     }
 
     /// Veil alphas at the frost peak: the system background
@@ -1692,11 +1708,11 @@ private enum TabSwipeMetrics {
     /// colour hands over with the pages) plus a slight dimming
     /// pressing the outgoing page down in either theme.
     static func veilAlpha(_ progress: CGFloat) -> CGFloat {
-        frost(progress) * 0.20
+        frost(progress) * 0.12
     }
 
     static func dimAlpha(_ progress: CGFloat) -> CGFloat {
-        frost(progress) * 0.08
+        frost(progress) * 0.04
     }
 
     // Layer alphas, sequenced so the titles never read at the
@@ -1708,7 +1724,7 @@ private enum TabSwipeMetrics {
     // frost from early on, so the outgoing layer fading out
     // (0.52…0.92) reveals it, never bare background.
     static func outgoingSharpAlpha(_ progress: CGFloat) -> CGFloat {
-        1 - ramp(progress, from: 0, to: 0.42)
+        1 - ramp(eased(progress), from: 0, to: 0.42)
     }
 
     /// The blurred twin sits under its sharp layer, so it can
@@ -1716,23 +1732,23 @@ private enum TabSwipeMetrics {
     /// sharp layer out then mixes sharp -> frosted at constant
     /// total presence instead of dipping toward the background.
     static func outgoingBlurredAlpha(_ progress: CGFloat) -> CGFloat {
-        ramp(progress, from: 0, to: 0.10)
-            * (1 - ramp(progress, from: 0.52, to: 0.92))
+        ramp(eased(progress), from: 0, to: 0.10)
+            * (1 - ramp(eased(progress), from: 0.52, to: 0.92))
     }
 
     /// Custom pages have one live layer instead of sharp/blurred
     /// twins: its blur (below) takes the title away on the same
     /// schedule, and its total fade matches the blurred twin's.
     static func outgoingAlpha(_ progress: CGFloat) -> CGFloat {
-        1 - ramp(progress, from: 0.52, to: 0.92)
+        1 - ramp(eased(progress), from: 0.52, to: 0.92)
     }
 
     static func incomingBlurredAlpha(_ progress: CGFloat) -> CGFloat {
-        ramp(progress, from: 0.05, to: 0.50)
+        ramp(eased(progress), from: 0.05, to: 0.50)
     }
 
     static func incomingSharpAlpha(_ progress: CGFloat) -> CGFloat {
-        ramp(progress, from: 0.48, to: 0.96)
+        ramp(eased(progress), from: 0.48, to: 0.96)
     }
 
     /// The incoming page's total presence, for the custom live
@@ -1747,11 +1763,11 @@ private enum TabSwipeMetrics {
     /// Blur amount 0…1 for each side (custom pages), on the
     /// sharp layers' schedule above.
     static func outgoingBlur(_ progress: CGFloat) -> CGFloat {
-        ramp(progress, from: 0, to: 0.42)
+        ramp(eased(progress), from: 0, to: 0.42)
     }
 
     static func incomingBlur(_ progress: CGFloat) -> CGFloat {
-        1 - ramp(progress, from: 0.48, to: 0.96)
+        1 - ramp(eased(progress), from: 0.48, to: 0.96)
     }
 
     /// Reduce Motion: a plain opacity crossfade — no blur, no
@@ -1766,7 +1782,7 @@ private enum TabSwipeMetrics {
     }
 
     static func outgoingScaleValue(_ progress: CGFloat) -> CGFloat {
-        1 - (1 - outgoingScale) * ramp(progress, from: 0, to: 0.65)
+        1 - (1 - outgoingScale) * ramp(eased(progress), from: 0, to: 0.65)
     }
 
     /// Linear in progress (not smoothstepped) so the settle
@@ -1921,7 +1937,7 @@ private struct TabSwipePageEffect: ViewModifier {
             : TabSwipeMetrics.quantized(
                 (isCurrent ? TabSwipeMetrics.outgoingBlur(progress)
                            : TabSwipeMetrics.incomingBlur(progress))
-                    * TabSwipeMetrics.maxBlur, step: 3)
+                    * TabSwipeMetrics.maxBlur, step: 2)
         // Sequenced sharpness, overlapping presence (see
         // `TabSwipeMetrics`): the old title blurs away before
         // the new one sharpens, and the new page is fully
@@ -3004,7 +3020,7 @@ private struct TabSwipeGestureView: UIViewRepresentable {
         }
 
         /// A pre-rendered blurred twin of a page: the page drawn
-        /// once into a bitmap ~14x smaller, scaled back up by the
+        /// once into a bitmap ~8x smaller, scaled back up by the
         /// image view's interpolation. That is the whole blur —
         /// a static texture the compositor crossfades by opacity
         /// and translation, with no per-frame filter work. (The
@@ -3015,7 +3031,7 @@ private struct TabSwipeGestureView: UIViewRepresentable {
         private static func blurredImageView(of view: UIView) -> UIImageView? {
             guard view.bounds.width > 0, view.bounds.height > 0 else { return nil }
             let format = UIGraphicsImageRendererFormat()
-            format.scale = 1.0 / 14.0
+            format.scale = 1.0 / 8.0
             format.opaque = true
             let image = UIGraphicsImageRenderer(size: view.bounds.size,
                                                 format: format).image { _ in
@@ -3303,13 +3319,13 @@ private struct TabSwipeGestureView: UIViewRepresentable {
             let now = CACurrentMediaTime()
             let dt = min(max(now - lastTick, 0.001), 0.05)
             lastTick = now
-            // Response ~0.38, damping ratio ~0.73: snaps home
-            // with one slight overshoot/rebound past the target
-            // (the incoming page settles a touch past centre and
-            // comes back), release velocity carried, no bounce
-            // train.
-            let stiffness: CGFloat = 273
-            let damping: CGFloat = reduceMotion ? 33 : 24
+            // Response ~0.34, damping ratio ~0.79: snaps home
+            // promptly with one slight overshoot/rebound past
+            // the target (the incoming page settles a touch past
+            // centre and comes back), release velocity carried,
+            // no bounce train and no long ghosting tail.
+            let stiffness: CGFloat = 340
+            let damping: CGFloat = reduceMotion ? 37 : 29
             let acceleration = -stiffness * (currentOffset - settleTarget)
                 - damping * settleVelocity
             settleVelocity += acceleration * CGFloat(dt)
