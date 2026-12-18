@@ -122,28 +122,16 @@ final class CapsuleDragState: ObservableObject {
 }
 
 /// 只订阅位移的偏移包装：拖动时只有它重绘，卡片内容不重建。
+/// 位移按屏幕像素取整，避免亚像素位移让描边/分隔线逐帧明暗抖动。
 private struct CapsuleDragOffset: ViewModifier {
     @ObservedObject var state: CapsuleDragState
     let maxOffset: CGFloat
+    @Environment(\.displayScale) private var displayScale
 
     func body(content: Content) -> some View {
-        content.offset(y: min(state.offset, maxOffset))
-    }
-}
-
-/// 背景毛玻璃随下滑连续变淡，与胶囊跟手位移同一节奏；
-/// 不量化步进，避免背景一格一格跳变加重拖影/重影感。
-/// 全屏只保留这一层毛玻璃，胶囊本身是不透明底，不再二次采样。
-private struct CapsuleBackdropFade<Content: View>: View {
-    @ObservedObject var state: CapsuleDragState
-    @ViewBuilder var content: Content
-
-    var body: some View {
-        // 全程显式 CGFloat 且不用除法（乘倒数），避免 / 重载歧义。
-        let clampedOffset: CGFloat = Swift.max(state.offset, CGFloat.zero)
-        let rawFade: CGFloat = clampedOffset * CGFloat(0.002)
-        let fade: CGFloat = Swift.min(rawFade, CGFloat(0.5))
-        content.opacity(Double(CGFloat(1) - fade))
+        let clamped = min(state.offset, maxOffset)
+        let pixelAligned = (clamped * displayScale).rounded() / displayScale
+        content.offset(y: pixelAligned)
     }
 }
 
@@ -166,9 +154,11 @@ struct BottomCapsulePresentation<Item: Hashable, CardContent: View>: ViewModifie
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     /// 下滑关闭时大卡跟手的位移（只向下，上拉带橡皮筋阻尼）。
-    /// 独立 ObservableObject：拖动每帧只重绘位移/背景透明度两个
-    /// 小包装视图，胶囊内容（滑杆/拉杆/Form）不跟着重建。
-    @StateObject private var dragState = CapsuleDragState()
+    /// 用 @State 只持有引用、不订阅发布：若用 @StateObject，位移每帧
+    /// 发布都会让整个 modifier 的 body 重跑（背景+整卡+滚动内容全树
+    /// 重新求值提交），跟手掉帧闪烁。只有叶子包装 CapsuleDragOffset
+    /// 用 @ObservedObject 订阅，拖动每帧只重绘位移那一层。
+    @State private var dragState = CapsuleDragState()
     /// 打开动画期间背景点按不生效：连点入口的第二下落在背景上时
     /// 不能把刚打开的胶囊误关，动画结束才武装背景关闭。
     @State private var backdropArmed = false
@@ -231,14 +221,17 @@ struct BottomCapsulePresentation<Item: Hashable, CardContent: View>: ViewModifie
     }
 
     /// 原界面的毛玻璃：只模糊、不变暗，深浅色随系统 material 自适应。
-    /// 点背景关闭。下滑大卡时背景随之变淡，松手关闭则继续淡出。
+    /// 点背景关闭。拖动中背景保持恒定不淡出：模糊层淡出会让底下
+    /// 清晰原件透出，与模糊副本轮廓错开成双影（重影主因），且全屏
+    /// material 每帧改透明度要重新模糊合成。淡出只走关闭时的
+    /// .transition(.opacity)。
     private func backdrop(_ item: Item) -> some View {
         Button {
             // 打开动画期间吞掉点按但不关闭，防连点入口误关；
             // 不用 .disabled，禁用态会把毛玻璃背景一起变淡。
             if backdropArmed { dismiss() }
         } label: {
-            CapsuleBackdropFade(state: dragState) { backdropFill }
+            backdropFill
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -295,14 +288,15 @@ struct BottomCapsulePresentation<Item: Hashable, CardContent: View>: ViewModifie
         // 卡内透明缝隙的点按也归卡片，不穿透到背景误关闭。
         .contentShape(shape)
         .clipShape(shape)
-        .background(cardBackground, in: shape)
+        // 阴影只打在底色形状这一简单图层上：不用 compositingGroup
+        // 把整卡离屏合成再打阴影，跟手每帧不做整卡离屏渲染。
+        .background {
+            shape.fill(cardBackground)
+                .shadow(color: .black.opacity(0.12), radius: 12, y: 4)
+        }
         .overlay {
             shape.strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
         }
-        // 先合成一层再打小阴影：阴影按整卡轮廓算，不逐个子视图
-        // 重合成，下滑跟手时边缘不糊残影。
-        .compositingGroup()
-        .shadow(color: .black.opacity(0.12), radius: 12, y: 4)
         .padding(.bottom, bottomMargin)
         .modifier(CapsuleDragOffset(state: dragState, maxOffset: max(height - 80, 0)))
         .animation(cardAnimation, value: height)
@@ -360,13 +354,21 @@ struct BottomCapsulePresentation<Item: Hashable, CardContent: View>: ViewModifie
     private var dismissDrag: some Gesture {
         DragGesture(minimumDistance: 8)
             .onChanged { value in
-                let height = value.translation.height
-                // 横向为主的拖动不算下滑关闭，避免斜滑误触。
-                if height > 0 && abs(value.translation.width) > height * 1.2 {
-                    dragState.offset = 0
+                // minimumDistance 触发时 translation 已约 8pt，起手先
+                // 减掉这段，卡片从原位平滑跟手、不先跳一下。
+                let rawHeight = value.translation.height
+                let height = rawHeight >= 0 ? max(rawHeight - 8, 0)
+                                             : min(rawHeight + 8, 0)
+                if height > 0 {
+                    // 横向为主的拖动不算下滑关闭，避免斜滑误触；不直接
+                    // 清零（会瞬间弹回闪一下），按横向超出程度平滑衰减，
+                    // 边界处与全跟手连续。
+                    let width = abs(value.translation.width)
+                    let factor = width > 0 ? min(1, height * 1.2 / width) : 1
+                    dragState.offset = height * factor
                 } else {
-                    // 向下跟手；向上只给一点橡皮筋阻尼，不把卡片顶出原位。
-                    dragState.offset = height >= 0 ? height : max(height * 0.25, -24)
+                    // 向上只给一点橡皮筋阻尼，不把卡片顶出原位。
+                    dragState.offset = max(height * 0.25, -24)
                 }
             }
             .onEnded { value in
