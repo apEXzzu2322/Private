@@ -1618,13 +1618,15 @@ public struct IOSMainWindow: View {
 
 /// Shared geometry/feel for the blank-area tab swipe. This is not
 /// a page flip: the two pages travel one page apart (width + gap,
-/// never overlapping) and crossfade in sequence — the outgoing
-/// page follows the finger, blurring and fading out over the
-/// first half of the travel (its title with it), while the
-/// incoming page enters from the other side still blurred and
-/// faint and only sharpens/fades in over the second half, so the
-/// two titles are never both legible at once, and the neutral
-/// background shows (gently tinted) between them. On native
+/// never overlapping) — the outgoing page follows the finger,
+/// gradually blurring and fading out, while the incoming page
+/// enters from the other side already present as its blurred
+/// self and gradually sharpens and fades in, so neither side of
+/// the screen is ever an empty (black) void mid-swipe. Only the
+/// sharp layers are sequenced — the outgoing title is blurred
+/// away before the incoming title sharpens — so the two titles
+/// are never both legible at once, and the neutral background
+/// shows (gently tinted) in the gap between them. On native
 /// pages the blur is a pre-rendered snapshot crossfaded by
 /// opacity; only translation and opacity move per frame.
 private enum TabSwipeMetrics {
@@ -1646,56 +1648,64 @@ private enum TabSwipeMetrics {
         return t * t * (3 - 2 * t)
     }
 
-    /// Strictly sequenced fades — the fix for "mid-swipe both
-    /// sides are blurred and the background already shows the new
-    /// page": the outgoing page (title included) is fully gone
-    /// shortly after mid-travel, and the incoming page does not
-    /// start appearing until just before that, so the two are
-    /// never both legible, never both visibly blurred, and what
-    /// shows between them mid-swipe is the neutral backdrop, not
-    /// either page. No ghost alpha and no shrink: a faint scaled
-    /// page over the backdrop is exactly what read as the new
-    /// page's background arriving early.
+    /// Total page fades, overlapping in travel (the pages sit
+    /// side by side with their gap, so both may be present):
+    /// the incoming page is already faintly there as it crosses
+    /// the screen edge — its ramp starts before progress 0, while
+    /// it is still off-screen — and is mostly present by
+    /// mid-travel, while the outgoing page only starts fading
+    /// once it is well blurred and is gone before the incoming
+    /// page centres. The previous strictly-sequenced version
+    /// (incoming alpha 0 until 0.46, sharp only from 0.66) left
+    /// the entering half of the screen pure background — black
+    /// in dark mode — for most of the swipe.
     static func outgoingAlpha(_ progress: CGFloat) -> CGFloat {
-        1 - ramp(progress, from: 0.06, to: 0.56)
+        1 - ramp(progress, from: 0.18, to: 0.88)
     }
 
     static func incomingAlpha(_ progress: CGFloat) -> CGFloat {
-        ramp(progress, from: 0.46, to: 0.97)
+        ramp(progress, from: -0.18, to: 0.68)
     }
 
-    /// Blur amount 0…1 for each side, sequenced like the fades:
-    /// the outgoing page is fully blurred before it finishes
-    /// fading, the incoming page only starts sharpening once it
-    /// is the only page left on screen.
+    /// Blur amount 0…1 for each side (custom pages): the
+    /// outgoing page is fully blurred by 0.45, the incoming page
+    /// starts sharpening at 0.30 but is still heavily blurred
+    /// then, so the old title is illegible before the new one
+    /// becomes legible.
     static func outgoingBlur(_ progress: CGFloat) -> CGFloat {
-        ramp(progress, from: 0, to: 0.42)
+        ramp(progress, from: 0, to: 0.45)
     }
 
     static func incomingBlur(_ progress: CGFloat) -> CGFloat {
-        1 - ramp(progress, from: 0.58, to: 1)
+        1 - ramp(progress, from: 0.30, to: 0.95)
     }
 
     // Native pages: per-layer alphas for the sharp snapshot and
-    // its pre-rendered blurred twin. Each page crossfades sharp
-    // <-> blurred while its total alpha follows the sequenced
-    // fade above; only opacity and translation move per frame.
+    // its pre-rendered blurred twin; only opacity and
+    // translation move per frame. The blurred twin sits UNDER
+    // its sharp layer at the page's total alpha, so crossfading
+    // the sharp layer out (outgoing) or in (incoming) mixes
+    // sharp <-> blurred at constant total presence instead of
+    // dipping through the background. The sharp layers are the
+    // sequenced part: outgoing sharp is gone by 0.40, incoming
+    // sharp only starts at 0.30 and is still negligible at
+    // 0.40, so the titles never read at the same time, while
+    // the blurred incoming page is visible from the moment it
+    // enters and sharpens continuously to the centre.
     static func outgoingSharpAlpha(_ progress: CGFloat) -> CGFloat {
-        1 - ramp(progress, from: 0, to: 0.38)
+        1 - ramp(progress, from: 0, to: 0.40)
     }
 
     static func outgoingBlurredAlpha(_ progress: CGFloat) -> CGFloat {
-        ramp(progress, from: 0, to: 0.38)
-            * (1 - ramp(progress, from: 0.34, to: 0.60))
+        outgoingAlpha(progress)
     }
 
     static func incomingBlurredAlpha(_ progress: CGFloat) -> CGFloat {
-        ramp(progress, from: 0.44, to: 0.66)
-            * (1 - ramp(progress, from: 0.66, to: 0.96))
+        incomingAlpha(progress)
     }
 
     static func incomingSharpAlpha(_ progress: CGFloat) -> CGFloat {
-        ramp(progress, from: 0.66, to: 0.97)
+        ramp(progress, from: 0.30, to: 0.95)
     }
 
     /// Gap-background tint: peaks mid-swipe, gone at both rests,
@@ -1760,10 +1770,12 @@ private struct TabSwipeBackdrop: View {
         let pageDistance = width + TabSwipeMetrics.gap
         let progress = pageDistance > 0
             ? min(abs(model.offset) / pageDistance, 1) : 0
+        // Opacity is a compositor property and this view already
+        // re-evaluates per drag frame: unquantized, so the gap
+        // tint hands over smoothly instead of in five steps.
         Color.primary
             .opacity(model.direction == 0 ? 0
-                     : Double(TabSwipeMetrics.quantized(
-                        TabSwipeMetrics.backdropAlpha(progress), step: 0.01)))
+                     : Double(TabSwipeMetrics.backdropAlpha(progress)))
             .allowsHitTesting(false)
             .accessibilityHidden(true)
     }
@@ -1811,9 +1823,10 @@ private struct TabSwipePageEffect: ViewModifier {
                 TabSwipeMetrics.incomingBlur(progress)
                     * TabSwipeMetrics.maxBlur, step: 1.75)
             : 0
-        // Sequenced crossfade (see `TabSwipeMetrics`): the old
-        // page — title included — is gone by mid-travel, the new
-        // one only becomes legible after it.
+        // Overlapping fades, sequenced sharpness (see
+        // `TabSwipeMetrics`): the new page is present (blurred)
+        // from the edge, the old title blurs away before the
+        // new one sharpens into legibility.
         let opacity: Double = model.direction == 0
             ? (isOnScreen ? 1 : 0)
             : isCurrent ? Double(TabSwipeMetrics.outgoingAlpha(progress))
@@ -2007,6 +2020,14 @@ private struct TabSwipeGestureView: UIViewRepresentable {
         /// reversal invalidates it and recaptures the other side.
         private var incomingDirection = 0
         private var incomingCaptureGeneration = 0
+        /// Opaque cover over the real incoming page for the one
+        /// synchronous capture turn (see
+        /// `scheduleIncomingCapture`): the page must be reset to
+        /// rest/alpha 1 to be photographed, and the cover keeps
+        /// that reset from ever presenting as the new page
+        /// snapping home. Nil outside that turn; removed by
+        /// `removeIncoming` on every teardown path regardless.
+        private var captureCover: UIView?
 
         // Settle spring, integrated per display frame so a grab
         // mid-settle takes over the exact visual offset/velocity.
@@ -2589,13 +2610,18 @@ private struct TabSwipeGestureView: UIViewRepresentable {
         /// several frames (the same lag `NativeTabPush.Prepared`
         /// polls through). Capturing on a fixed two-turn delay
         /// could photograph the outgoing page as the incoming
-        /// one, so poll until the selected controller is no
-        /// longer the one showing before the switch — with a
-        /// bounded wait, after which the capture proceeds anyway
-        /// rather than never landing. Until it lands, `apply`
-        /// moves the real page itself (still mostly off-screen,
-        /// alpha sequenced to appear only in the second half),
-        /// and if the swipe settles first the capture is dropped
+        /// one, so poll — at frame intervals, not bare runloop
+        /// turns, which can spin through any count before
+        /// SwiftUI has even applied the selection — until the
+        /// selected controller is no longer the one showing
+        /// before the switch. If that never lands within the
+        /// bounded wait the capture is abandoned rather than
+        /// photographing the wrong page: `apply` keeps moving
+        /// the real page itself, which is the correct page once
+        /// the swap does land, just without the blur crossfade.
+        /// Until capture lands `apply` likewise moves the real
+        /// page (entering blurred-alpha but sharp, briefly), and
+        /// if the swipe settles first the capture is dropped
         /// and the real page is simply revealed.
         private func scheduleIncomingCapture(
             _ direction: Int, showingBefore: UIViewController?
@@ -2609,7 +2635,8 @@ private struct TabSwipeGestureView: UIViewRepresentable {
                     guard let self, generation == incomingCaptureGeneration,
                           hasTarget, self.direction == direction,
                           incomingSnapshot == nil, snapshot != nil,
-                          let pageContainer else { return }
+                          let pageContainer,
+                          pageContainer.superview != nil else { return }
                     switch phase {
                     case .dragging, .settling: break
                     case .idle: return
@@ -2620,20 +2647,48 @@ private struct TabSwipeGestureView: UIViewRepresentable {
                         ObjectIdentifier($0) != beforeID
                             && $0.viewIfLoaded?.isDescendant(of: pageContainer) == true
                     } == true
-                    guard swapped || waited >= 30 else {
-                        check(waited: waited + 1)
+                    guard swapped else {
+                        // ~36 frame intervals ≈ 300ms at 120Hz.
+                        if waited < 36 {
+                            DispatchQueue.main.asyncAfter(
+                                deadline: .now() + 1.0 / 120.0
+                            ) { check(waited: waited + 1) }
+                        }
                         return
                     }
-                    // Capture at rest, fully opaque, then restore
-                    // the in-flight frame in the same turn so no
-                    // render ever shows the page snapped home.
+                    // Photograph the page at rest, fully opaque.
+                    // `apply` has been holding the real page
+                    // translated a page away at the incoming
+                    // fade alpha (nearly hidden early on), and a snapshot
+                    // taken `afterScreenUpdates: false` in the
+                    // same turn as resetting those captures the
+                    // last rendered state — the hidden page —
+                    // which is exactly the pure-black entering
+                    // half seen on device: the sharp layer was
+                    // an empty texture and the blurred twin was
+                    // its opaque system-background fill. So
+                    // cover the page, reset it, and force the
+                    // update into the snapshot; the cover (below
+                    // the outgoing layers, above the real page)
+                    // keeps the forced update from presenting
+                    // the new page snapped home, and the
+                    // in-flight frame is restored in the same
+                    // turn.
+                    let cover = UIView(frame: pageContainer.frame)
+                    cover.backgroundColor = .systemBackground
+                    cover.isUserInteractionEnabled = false
+                    captureCover = cover
+                    insertOverlays()
                     pageContainer.transform = .identity
                     pageContainer.alpha = 1
-                    incomingSnapshot = pageContainer.snapshotView(afterScreenUpdates: false)
+                    pageContainer.layoutIfNeeded()
+                    incomingSnapshot = pageContainer.snapshotView(afterScreenUpdates: true)
                     incomingSnapshot?.frame = pageContainer.frame
                     incomingSnapshot?.isUserInteractionEnabled = false
                     incomingBlurred = (reduceMotion || incomingSnapshot == nil)
                         ? nil : Self.blurredImageView(of: pageContainer)
+                    cover.removeFromSuperview()
+                    captureCover = nil
                     insertOverlays()
                     apply(currentOffset)
                 }
@@ -2659,7 +2714,12 @@ private struct TabSwipeGestureView: UIViewRepresentable {
                                                 format: format).image { _ in
                 UIColor.systemBackground.setFill()
                 UIRectFill(view.bounds)
-                view.drawHierarchy(in: view.bounds, afterScreenUpdates: false)
+                // `true`, like the sharp snapshot: the caller has
+                // just reset the page to rest/alpha 1 in this
+                // turn, and drawing without incorporating that
+                // update can produce only the background fill
+                // above — a solid black/white "blurred" twin.
+                view.drawHierarchy(in: view.bounds, afterScreenUpdates: true)
             }
             let imageView = UIImageView(image: image)
             imageView.frame = view.frame
@@ -2673,15 +2733,15 @@ private struct TabSwipeGestureView: UIViewRepresentable {
         /// move — both compositor properties on static snapshot
         /// textures, continuous (unquantized) so nothing steps:
         /// the outgoing page follows the finger 1:1, crossfading
-        /// to its blurred twin and fading out over the first
-        /// half; the incoming page, one page-distance away
-        /// (width + gap, never overlapping), enters as its
-        /// blurred twin only once the outgoing page is nearly
-        /// gone, then crossfades to sharp as it centres. Titles
-        /// ride their pages, so the old title is gone before the
-        /// new one appears. Between the pages the neutral
-        /// backdrop shows with a whisper of tint, peaking
-        /// mid-swipe — never the incoming page early.
+        /// sharp -> blurred and then fading out; the incoming
+        /// page, one page-distance away (width + gap, never
+        /// overlapping), enters from the edge as its blurred
+        /// twin and crossfades to sharp as it centres, present
+        /// (never a black void) for the whole travel. Titles
+        /// ride their sharp layers, which are sequenced, so the
+        /// old title is blurred away before the new one reads.
+        /// Between the pages the neutral backdrop shows with a
+        /// whisper of tint, peaking mid-swipe.
         private func apply(_ offset: CGFloat) {
             currentOffset = offset
             guard pageDistance > 0 else { return }
@@ -2720,9 +2780,12 @@ private struct TabSwipeGestureView: UIViewRepresentable {
                         incomingBlurred?.alpha = incomingBlurredAlpha
                     } else {
                         // Incoming snapshot not captured yet (or
-                        // capture failed): move the real page,
-                        // sequenced to appear only in the second
-                        // half, with no blur overlay on it.
+                        // capture failed/abandoned): move the
+                        // real page at the same total alpha its
+                        // blurred twin would have, so the
+                        // entering side is present from the edge
+                        // and capture landing only swaps sharp
+                        // for blurred at matching presence.
                         pageContainer?.transform = CGAffineTransform(
                             translationX: incomingX, y: 0)
                         pageContainer?.alpha = TabSwipeMetrics.incomingAlpha(progress)
@@ -2755,10 +2818,18 @@ private struct TabSwipeGestureView: UIViewRepresentable {
             }
             // Capture at rest: an edge rubber-band transform (or a
             // reversed drag's alpha) must not bake into the
-            // outgoing page's picture.
+            // outgoing page's picture. Forcing the update matters
+            // here too: after a settle the real page was last
+            // rendered hidden under the incoming snapshot
+            // (alpha 0), and a swipe begun before the stale
+            // overlays cleaned up would otherwise photograph
+            // that hidden state as a black outgoing page. This
+            // page is the one that should be on screen, so
+            // presenting the reset is harmless.
             pageContainer.transform = .identity
             pageContainer.alpha = 1
-            snapshot = pageContainer.snapshotView(afterScreenUpdates: false)
+            pageContainer.layoutIfNeeded()
+            snapshot = pageContainer.snapshotView(afterScreenUpdates: true)
             snapshot?.frame = pageContainer.frame
             snapshot?.isUserInteractionEnabled = false
             outgoingBlurred = reduceMotion ? nil
@@ -2780,13 +2851,16 @@ private struct TabSwipeGestureView: UIViewRepresentable {
             if let backdrop, backdrop.superview == nil {
                 host.insertSubview(backdrop, belowSubview: pageContainer)
             }
-            // Incoming blurred under its sharp twin, outgoing
-            // blurred under its sharp twin, outgoing above
-            // incoming (the pages keep their gap, so the order
-            // only matters for the blurred twins' soft edges).
+            // Capture cover (only during the capture turn)
+            // directly over the real page, incoming blurred
+            // under its sharp twin, outgoing blurred under its
+            // sharp twin, outgoing above incoming (the pages
+            // keep their gap, so the order only matters for the
+            // blurred twins' soft edges).
             var below = pageContainer
-            let layers: [UIView?] = [incomingBlurred, incomingSnapshot,
-                                     outgoingBlurred, snapshot]
+            let layers: [UIView?] = [captureCover, incomingBlurred,
+                                     incomingSnapshot, outgoingBlurred,
+                                     snapshot]
             for layer in layers {
                 guard let layer else { continue }
                 if layer.superview == nil {
@@ -2798,6 +2872,8 @@ private struct TabSwipeGestureView: UIViewRepresentable {
 
         private func removeIncoming() {
             incomingCaptureGeneration += 1
+            captureCover?.removeFromSuperview()
+            captureCover = nil
             incomingSnapshot?.removeFromSuperview()
             incomingBlurred?.removeFromSuperview()
             incomingSnapshot = nil
