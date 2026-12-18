@@ -13,14 +13,12 @@ enum GeneralCapsuleKind: Hashable {
     case playback
     case sound
     case aiStems
-    case cover
 
     var title: LocalizedStringKey {
         switch self {
         case .playback: return "播放"
         case .sound: return "音效"
         case .aiStems: return "分轨"
-        case .cover: return "封面"
         }
     }
 
@@ -29,7 +27,6 @@ enum GeneralCapsuleKind: Hashable {
         case .playback: return "play.circle"
         case .sound: return "slider.horizontal.3"
         case .aiStems: return "waveform"
-        case .cover: return "photo"
         }
     }
 
@@ -42,7 +39,6 @@ enum GeneralCapsuleKind: Hashable {
         // 胶囊随展开/收缩弹性长高/变矮，不留大片空玻璃。
         case .sound: return 0.46
         case .aiStems: return 0.78
-        case .cover: return 0.42
         }
     }
 
@@ -51,7 +47,6 @@ enum GeneralCapsuleKind: Hashable {
         case .playback: return 300
         case .sound: return 320
         case .aiStems: return 520
-        case .cover: return 280
         }
     }
 
@@ -60,7 +55,6 @@ enum GeneralCapsuleKind: Hashable {
         case .playback: return "generalCapsulePlayback"
         case .sound: return "generalCapsuleSound"
         case .aiStems: return "generalCapsuleAIStems"
-        case .cover: return "generalCapsuleCover"
         }
     }
 
@@ -69,7 +63,6 @@ enum GeneralCapsuleKind: Hashable {
         case .playback: return "generalEntryPlayback"
         case .sound: return "generalEntrySound"
         case .aiStems: return "generalEntryAIStems"
-        case .cover: return "generalEntryCover"
         }
     }
 }
@@ -379,6 +372,40 @@ struct GeneralCapsuleEntryRow: View {
 
 }
 
+/// 封面入口：与主题同款菜单弹窗（上下箭头），两开关在菜单里打勾，
+/// 不进底部胶囊。锁屏全屏封面是 iPhone + iOS 26 功能，条件与原
+/// 通用页一致；入口本身也只在 iPhone 上出现（见 GeneralSettingsPage）。
+struct GeneralCoverMenuRow: View {
+    @EnvironmentObject private var settings: SettingsManager
+
+    var body: some View {
+        Menu {
+            if #available(iOS 26.0, *) {
+                Toggle("锁屏全屏封面", isOn: $settings.lockScreenFullScreenArtworkEnabled)
+            }
+            Toggle("动态封面", isOn: $settings.motionCoverEnabled)
+        } label: {
+            HStack(spacing: Theme.Spacing.control) {
+                Image(systemName: "photo")
+                    .foregroundStyle(.primary)
+                    .frame(width: 24, alignment: .center)
+                    .accessibilityHidden(true)
+                Text("封面")
+                    .foregroundStyle(.primary)
+                    .layoutPriority(1)
+                Spacer(minLength: Theme.Spacing.control)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Theme.accent)
+                    .accessibilityHidden(true)
+            }
+            .contentShape(Rectangle())
+        }
+        .accessibilityIdentifier("generalEntryCover")
+        .accessibilityHint("打开封面选项菜单")
+    }
+}
+
 /// 胶囊内容分发：每个入口的全部原功能都在自己的胶囊里。
 struct GeneralCapsuleContent: View {
     let kind: GeneralCapsuleKind
@@ -390,7 +417,6 @@ struct GeneralCapsuleContent: View {
         case .playback: GeneralPlaybackCapsuleContent()
         case .sound: StudioTuningCapsuleContent(advancedExpanded: $soundAdvancedExpanded)
         case .aiStems: GeneralAIStemsCapsuleContent()
-        case .cover: GeneralCoverCapsuleContent()
         }
     }
 }
@@ -411,25 +437,6 @@ private struct GeneralPlaybackCapsuleContent: View {
                 Toggle("摇一摇切换横竖屏", isOn: $settings.shakeToRotate)
                     .frame(maxWidth: .infinity, minHeight: 36)
             }
-        }
-        .capsuleContentPadding()
-    }
-}
-
-private struct GeneralCoverCapsuleContent: View {
-    @EnvironmentObject private var settings: SettingsManager
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: Theme.Spacing.component) {
-            // 锁屏全屏封面是 iPhone + iOS 26 功能，条件与原通用页一致；
-            // 封面入口本身也只在 iPhone 上出现（见 GeneralSettingsPage）。
-            if #available(iOS 26.0, *) {
-                Toggle("锁屏全屏封面", isOn: $settings.lockScreenFullScreenArtworkEnabled)
-                    .frame(maxWidth: .infinity, minHeight: 36)
-                Divider()
-            }
-            Toggle("动态封面", isOn: $settings.motionCoverEnabled)
-                .frame(maxWidth: .infinity, minHeight: 36)
         }
         .capsuleContentPadding()
     }

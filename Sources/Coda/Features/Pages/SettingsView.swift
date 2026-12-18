@@ -237,17 +237,20 @@ private struct GeneralSettingsPage: View {
         // 封面两开关只在 iPhone 上有效，入口条件与原封面 Section
         // 一致，iPad 上不出现无效入口。
         SettingsPageForm {
-            // 主题 + 播放一组，音效 + 分轨 + 封面一组。
+            // 主题 + 封面一组（菜单弹窗、上下箭头），播放一组，
+            // 音效 + 分轨一组（底部胶囊、右箭头）。
             Section {
                 themePicker
+                if UIDevice.current.userInterfaceIdiom == .phone {
+                    GeneralCoverMenuRow()
+                }
+            }
+            Section {
                 GeneralCapsuleEntryRow(kind: .playback, presented: $presentedCapsule)
             }
             Section {
                 GeneralCapsuleEntryRow(kind: .sound, presented: $presentedCapsule)
                 GeneralCapsuleEntryRow(kind: .aiStems, presented: $presentedCapsule)
-                if UIDevice.current.userInterfaceIdiom == .phone {
-                    GeneralCapsuleEntryRow(kind: .cover, presented: $presentedCapsule)
-                }
             }
         }
         .settingsPageTitle("通用")
@@ -287,6 +290,7 @@ private struct GeneralSettingsPage: View {
                 Text(appearance.displayName).tag(appearance)
             }
         }
+        .pickerStyle(.menu)
         .tint(Theme.accent)
     }
 }
