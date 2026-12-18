@@ -124,8 +124,9 @@ private struct CapsuleDragOffset: ViewModifier {
     }
 }
 
-/// 背景毛玻璃随下滑变淡；透明度量化到 1/20 步进，
-/// 避免每帧整屏 material 重合成，观感不变。
+/// 背景毛玻璃随下滑连续变淡，与胶囊跟手位移同一节奏；
+/// 不量化步进，避免背景一格一格跳变加重拖影/重影感。
+/// 全屏只保留这一层毛玻璃，胶囊本身是不透明底，不再二次采样。
 private struct CapsuleBackdropFade<Content: View>: View {
     @ObservedObject var state: CapsuleDragState
     @ViewBuilder var content: Content
@@ -135,8 +136,7 @@ private struct CapsuleBackdropFade<Content: View>: View {
         let clampedOffset: CGFloat = Swift.max(state.offset, CGFloat.zero)
         let rawFade: CGFloat = clampedOffset * CGFloat(0.002)
         let fade: CGFloat = Swift.min(rawFade, CGFloat(0.5))
-        let quantizedFade: CGFloat = (fade * CGFloat(20)).rounded() * CGFloat(0.05)
-        content.opacity(Double(CGFloat(1) - quantizedFade))
+        content.opacity(Double(CGFloat(1) - fade))
     }
 }
 
@@ -248,6 +248,19 @@ struct BottomCapsulePresentation<Item: Hashable, CardContent: View>: ViewModifie
         }
     }
 
+    /// 胶囊不透明底：系统次级背景（深色 #1C1C1E / 浅色 #F2F2F7），
+    /// 深浅随系统。只留背景一层毛玻璃，胶囊不再叠玻璃二次采样，
+    /// 下滑时不与静止的背景层错位出重影，颜色也不再层层发脏。
+    private var cardBackground: Color {
+        #if os(iOS)
+        Color(uiColor: .secondarySystemBackground)
+        #elseif os(macOS)
+        Color(nsColor: .controlBackgroundColor)
+        #else
+        Platform.windowBackgroundColor
+        #endif
+    }
+
     private func card(_ item: Item, in proxy: GeometryProxy) -> some View {
         // 左右只留 12pt 小边距；大屏封顶宽度居中，拉杆不被拉得过散。
         let width = min(max(proxy.size.width - 24, 0), 620)
@@ -275,8 +288,14 @@ struct BottomCapsulePresentation<Item: Hashable, CardContent: View>: ViewModifie
         // 卡内透明缝隙的点按也归卡片，不穿透到背景误关闭。
         .contentShape(shape)
         .clipShape(shape)
-        .compatGlass(in: shape)
-        .shadow(color: .black.opacity(0.18), radius: 28, y: 10)
+        .background(cardBackground, in: shape)
+        .overlay {
+            shape.strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+        }
+        // 先合成一层再打小阴影：阴影按整卡轮廓算，不逐个子视图
+        // 重合成，下滑跟手时边缘不糊残影。
+        .compositingGroup()
+        .shadow(color: .black.opacity(0.12), radius: 12, y: 4)
         .padding(.bottom, bottomMargin)
         .modifier(CapsuleDragOffset(state: dragState, maxOffset: max(height - 80, 0)))
         .animation(cardAnimation, value: height)
@@ -314,7 +333,8 @@ struct BottomCapsulePresentation<Item: Hashable, CardContent: View>: ViewModifie
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(.secondary)
                         .frame(width: 32, height: 32)
-                        .compatGlass(interactive: true, in: Circle())
+                        // 不透明浅底，不再叠第二层玻璃（单层毛玻璃方案）。
+                        .background(Color.primary.opacity(0.08), in: Circle())
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
