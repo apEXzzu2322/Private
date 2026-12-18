@@ -1,0 +1,525 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// 「通用」页胶囊精简：通用页只剩主题/播放/音效/AI 分轨/封面五个入口行，
+// 点开后全部进底部胶囊大卡（背景是原界面的毛玻璃、不变暗，深浅色随系统
+// material 自适应）。呈现层从原「高级调节大卡」泛化而来，macOS 外观页的
+// 高级调节也走同一呈现层，原表单与功能不动。AI 分轨本项只有 UI 骨架
+// （开关 + 人声/伴奏滑杆 + 导出按钮），不接真实分轨、不持久化、不影响播放。
+import SwiftUI
+
+// MARK: - 通用页五个入口
+
+enum GeneralCapsuleKind: Hashable {
+    case theme
+    case playback
+    case sound
+    case aiStems
+    case cover
+
+    var title: LocalizedStringKey {
+        switch self {
+        case .theme: return "主题"
+        case .playback: return "播放"
+        case .sound: return "音效"
+        case .aiStems: return "AI 分轨"
+        case .cover: return "封面"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .theme: return "paintbrush"
+        case .playback: return "play.circle"
+        case .sound: return "slider.horizontal.3"
+        case .aiStems: return "waveform"
+        case .cover: return "photo"
+        }
+    }
+
+    /// 胶囊高度占页面比例：音效内容最长占大半，其余按内容收，
+    /// 大字号/横屏时内容在胶囊内部滚动，不裁切功能。
+    var heightFraction: CGFloat {
+        switch self {
+        case .theme: return 0.32
+        case .playback: return 0.46
+        // 音效收起高级调节时按此比例，高级展开时页面层升到 0.88，
+        // 胶囊随展开/收缩弹性长高/变矮，不留大片空玻璃。
+        case .sound: return 0.46
+        case .aiStems: return 0.62
+        case .cover: return 0.42
+        }
+    }
+
+    var minHeight: CGFloat {
+        switch self {
+        case .theme: return 220
+        case .playback: return 300
+        case .sound: return 320
+        case .aiStems: return 400
+        case .cover: return 280
+        }
+    }
+
+    var accessibilityID: String {
+        switch self {
+        case .theme: return "generalCapsuleTheme"
+        case .playback: return "generalCapsulePlayback"
+        case .sound: return "generalCapsuleSound"
+        case .aiStems: return "generalCapsuleAIStems"
+        case .cover: return "generalCapsuleCover"
+        }
+    }
+
+    var entryAccessibilityID: String {
+        switch self {
+        case .theme: return "generalEntryTheme"
+        case .playback: return "generalEntryPlayback"
+        case .sound: return "generalEntrySound"
+        case .aiStems: return "generalEntryAIStems"
+        case .cover: return "generalEntryCover"
+        }
+    }
+}
+
+extension View {
+    /// 胶囊内容统一内边距，与原高级调节大卡一致。
+    func capsuleContentPadding() -> some View {
+        padding(.horizontal, Theme.Spacing.phonePage)
+            .padding(.top, Theme.Spacing.component)
+            .padding(.bottom, Theme.Spacing.group)
+    }
+}
+
+/// 选项行：标题左、系统 Picker（menu 样式，值 + 红色上下箭头）右。
+/// 胶囊层与 Picker 本身都显式带原版红色 tint，修复「关闭/宽广声场」
+/// 等选中值在胶囊里变黑；字体保持系统原值。
+struct GeneralCapsulePickerRow<Selection: Hashable, Content: View>: View {
+    let title: LocalizedStringKey
+    @Binding var selection: Selection
+    @ViewBuilder var content: () -> Content
+
+    init(_ title: LocalizedStringKey, selection: Binding<Selection>,
+         @ViewBuilder content: @escaping () -> Content) {
+        self.title = title
+        _selection = selection
+        self.content = content
+    }
+
+    var body: some View {
+        HStack(spacing: Theme.Spacing.control) {
+            Text(title)
+                .layoutPriority(1)
+            Spacer(minLength: Theme.Spacing.control)
+            Picker(title, selection: $selection, content: content)
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .tint(Theme.accent)
+                .accessibilityLabel(Text(title))
+        }
+        .frame(minHeight: 36)
+    }
+}
+
+// MARK: - 底部胶囊大卡呈现（毛玻璃背景不变暗、抓手区下滑关闭）
+
+/// 把胶囊大卡挂到页面一级：背景是原界面的毛玻璃（不变暗），大卡从底部
+/// 带轻微弹性升起、关闭反向下滑。下滑关闭只认抓手 + 标题区，内容滚动/
+/// 滑杆/拉杆不误触；过阈值或快甩关闭，没过弹回。原生 sheet 做不到不变暗
+/// + 左右小边距的浮卡，所以用页面级浮层；尺寸全部按页面实际大小算，
+/// 小屏/横屏/iPad/Mac 都不裁切、不溢出，内容内部滚动。
+/// iOS 16.0 起可用（不用 16.4 的 presentationBackground 等新 API）。
+struct BottomCapsulePresentation<Item: Hashable, CardContent: View>: ViewModifier {
+    @Binding var item: Item?
+    private let title: (Item) -> LocalizedStringKey
+    private let heightFraction: (Item) -> CGFloat
+    private let minHeight: (Item) -> CGFloat
+    private let accessibilityID: (Item) -> String
+    private let cardContent: (Item) -> CardContent
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    /// 下滑关闭时大卡跟手的位移（只向下，上拉带橡皮筋阻尼）。
+    @State private var dragOffset: CGFloat = 0
+    /// 打开动画期间背景点按不生效：连点入口的第二下落在背景上时
+    /// 不能把刚打开的胶囊误关，动画结束才武装背景关闭。
+    @State private var backdropArmed = false
+
+    init(item: Binding<Item?>,
+         title: @escaping (Item) -> LocalizedStringKey,
+         heightFraction: @escaping (Item) -> CGFloat = { _ in 0.88 },
+         minHeight: @escaping (Item) -> CGFloat = { _ in 300 },
+         accessibilityID: @escaping (Item) -> String = { _ in "bottomCapsule" },
+         @ViewBuilder cardContent: @escaping (Item) -> CardContent) {
+        _item = item
+        self.title = title
+        self.heightFraction = heightFraction
+        self.minHeight = minHeight
+        self.accessibilityID = accessibilityID
+        self.cardContent = cardContent
+    }
+
+    /// 升起/收起共用同一条轻微弹性曲线，关闭即反向下滑；
+    /// Reduce Motion 时降级为短淡入淡出，功能不变。
+    private var cardAnimation: Animation {
+        reduceMotion ? .easeOut(duration: 0.2)
+                     : .spring(response: 0.45, dampingFraction: 0.84)
+    }
+
+    func body(content: Content) -> some View {
+        content.overlay {
+            GeometryReader { proxy in
+                ZStack(alignment: .bottom) {
+                    if let item {
+                        backdrop(item)
+                            .transition(.opacity)
+                        card(item, in: proxy)
+                            .transition(reduceMotion ? .opacity : .move(edge: .bottom))
+                    }
+                }
+                .frame(width: proxy.size.width, height: proxy.size.height)
+            }
+            .animation(cardAnimation, value: item)
+            // 关闭时浮层是空的，绝不能挡住页面本身的触摸；关闭动画
+            // 期间也不再接收点按，避免重复关闭。
+            .allowsHitTesting(item != nil)
+            .onChange(of: item) { newItem in
+                // 关闭动画中途又打开（或直接换一个胶囊）时，把残留的
+                // 下滑位移弹回原位，大卡不能停在半路。
+                if newItem != nil && dragOffset != 0 {
+                    withAnimation(cardAnimation) { dragOffset = 0 }
+                }
+            }
+            .task(id: item) {
+                guard item != nil else {
+                    backdropArmed = false
+                    return
+                }
+                backdropArmed = false
+                try? await Task.sleep(nanoseconds: 300_000_000)
+                if !Task.isCancelled { backdropArmed = true }
+            }
+        }
+    }
+
+    /// 原界面的毛玻璃：只模糊、不变暗，深浅色随系统 material 自适应。
+    /// 点背景关闭。下滑大卡时背景随之变淡，松手关闭则继续淡出。
+    private func backdrop(_ item: Item) -> some View {
+        Button {
+            // 打开动画期间吞掉点按但不关闭，防连点入口误关；
+            // 不用 .disabled，禁用态会把毛玻璃背景一起变淡。
+            if backdropArmed { dismiss() }
+        } label: {
+            backdropFill
+                .opacity(1 - Double(min(max(dragOffset, 0) / 500, 0.5)))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(Text("关闭") + Text(title(item)))
+        .accessibilityIdentifier(accessibilityID(item) + "Backdrop")
+    }
+
+    @ViewBuilder
+    private var backdropFill: some View {
+        if reduceTransparency {
+            Rectangle().fill(Platform.windowBackgroundColor)
+        } else {
+            Rectangle().fill(.thinMaterial)
+        }
+    }
+
+    private func card(_ item: Item, in proxy: GeometryProxy) -> some View {
+        // 左右只留 12pt 小边距；大屏封顶宽度居中，拉杆不被拉得过散。
+        let width = min(max(proxy.size.width - 24, 0), 620)
+        // 底部浮起小边距；若页面底部还有播放栏等 chrome 占着安全区，
+        // 再往上让开，避免大卡被 chrome 压住。
+        let bottomMargin = 12 + max(0, proxy.safeAreaInsets.bottom - 34)
+        // 高度按入口内容比例占页面，顶部留一截毛玻璃背景可点按关闭；
+        // 横屏/小屏按可用高度钳制，内容内部滚动，不裁切。底部让开
+        // chrome 后高度还要再钳一层，否则横屏小高时卡顶会溢出页面、
+        // 抓手被裁。旋转后按新尺寸重算，残留下滑位移也钳在卡内。
+        let available = max(proxy.size.height - bottomMargin - 24, 0)
+        let desired = proxy.size.height * heightFraction(item)
+        let height = min(max(desired, min(minHeight(item), available)), 780, available)
+        let shape = RoundedRectangle(cornerRadius: 32, style: .continuous)
+        return VStack(spacing: 0) {
+            cardHeader(item)
+            Divider()
+                .padding(.horizontal, Theme.Spacing.phonePage)
+            ScrollView {
+                cardContent(item)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .frame(width: width, height: height)
+        // 卡内透明缝隙的点按也归卡片，不穿透到背景误关闭。
+        .contentShape(shape)
+        .clipShape(shape)
+        .compatGlass(in: shape)
+        .shadow(color: .black.opacity(0.18), radius: 28, y: 10)
+        .padding(.bottom, bottomMargin)
+        .offset(y: min(dragOffset, max(height - 80, 0)))
+        .animation(cardAnimation, value: height)
+        // 胶囊层显式带上原版红色，保证 Picker 上下箭头、开关与滑杆
+        // 填充与通用页原行一致（各 Picker 另有显式 tint 兜底）。
+        .tint(Theme.accent)
+        .id(item)
+        .accessibilityAddTraits(.isModal)
+        .accessibilityIdentifier(accessibilityID(item) + "Card")
+        .accessibilityAction(.escape) { dismiss() }
+        .onDisappear {
+            // 关闭动画走完后清掉下滑位移，下次打开从原位升起。
+            // 滑杆/拉杆的草稿提交在各自的 onDisappear 里，不受影响。
+            dragOffset = 0
+        }
+    }
+
+    /// 卡片顶部：抓手 + 标题 + 关闭按钮，整条可下滑拖动关闭。
+    /// 拖动区在滚动区之外，不和内部滚动、滑杆、拉杆抢手势。
+    private func cardHeader(_ item: Item) -> some View {
+        VStack(spacing: Theme.Spacing.small) {
+            Capsule()
+                .fill(Color.secondary.opacity(0.35))
+                .frame(width: 36, height: 5)
+                .accessibilityHidden(true)
+            HStack {
+                Text(title(item))
+                    .font(Theme.Typography.cardTitle)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer()
+                Button {
+                    dismiss()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 32, height: 32)
+                        .compatGlass(interactive: true, in: Circle())
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut(.cancelAction)
+                .accessibilityLabel("关闭")
+                .accessibilityIdentifier(accessibilityID(item) + "Close")
+            }
+        }
+        .padding(.horizontal, Theme.Spacing.phonePage)
+        .padding(.top, Theme.Spacing.control)
+        .padding(.bottom, Theme.Spacing.control)
+        .contentShape(Rectangle())
+        .gesture(dismissDrag)
+    }
+
+    private var dismissDrag: some Gesture {
+        DragGesture(minimumDistance: 8)
+            .onChanged { value in
+                let height = value.translation.height
+                // 横向为主的拖动不算下滑关闭，避免斜滑误触。
+                if height > 0 && abs(value.translation.width) > height * 1.2 {
+                    dragOffset = 0
+                } else {
+                    // 向下跟手；向上只给一点橡皮筋阻尼，不把卡片顶出原位。
+                    dragOffset = height >= 0 ? height : max(height * 0.25, -24)
+                }
+            }
+            .onEnded { value in
+                let height = value.translation.height
+                // 过阈值关闭；快甩（预测落点远）也要先有实际下滑距离，
+                // 轻微抖动不能误关。没过阈值弹回原位。
+                if height > 110
+                    || (height > 28
+                        && value.predictedEndTranslation.height > 220
+                        && abs(value.translation.width) < height * 1.2) {
+                    dismiss()
+                } else {
+                    withAnimation(cardAnimation) { dragOffset = 0 }
+                }
+            }
+    }
+
+    private func dismiss() {
+        // 不在这里清 dragOffset：关闭的下滑过渡从当前拖动位置继续，
+        // 不跳变；位移在卡片消失后由 onDisappear 清掉。连点关闭
+        // 只执行第一次，item 已为空时直接忽略。
+        guard item != nil else { return }
+        item = nil
+    }
+}
+
+#if os(iOS)
+// MARK: - 通用页入口行与胶囊内容（iOS）
+
+/// 通用页的一个入口行：图标 + 标题 + 当前状态（主题/音效）+ 箭头，
+/// 点开对应底部胶囊。字体与箭头沿用原高级调节行原值。
+struct GeneralCapsuleEntryRow: View {
+    let kind: GeneralCapsuleKind
+    @Binding var presented: GeneralCapsuleKind?
+    @EnvironmentObject private var settings: SettingsManager
+
+    var body: some View {
+        Button {
+            // 连点同一入口只重复赋值同一值，不叠加呈现。
+            presented = kind
+        } label: {
+            HStack(spacing: Theme.Spacing.control) {
+                Image(systemName: kind.systemImage)
+                    .foregroundStyle(Theme.accent)
+                    .frame(width: 24, alignment: .center)
+                    .accessibilityHidden(true)
+                Text(kind.title)
+                    .foregroundStyle(.primary)
+                    .layoutPriority(1)
+                Spacer(minLength: Theme.Spacing.control)
+                status
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+            }
+            .contentShape(Rectangle())
+        }
+        .accessibilityIdentifier(kind.entryAccessibilityID)
+        .accessibilityValue(presented == kind ? "已打开" : "未打开")
+        .accessibilityHint("打开底部胶囊")
+    }
+
+    @ViewBuilder
+    private var status: some View {
+        switch kind {
+        case .theme:
+            Text(settings.appearance.displayName)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        case .sound:
+            GeneralSoundEntryStatus()
+        case .playback, .aiStems, .cover:
+            EmptyView()
+        }
+    }
+}
+
+/// 音效入口状态单独观察控制器：滑杆提交只重绘这一行，
+/// 不连带整个通用页重排。
+private struct GeneralSoundEntryStatus: View {
+    @ObservedObject private var controller = StudioTuningController.shared
+
+    var body: some View {
+        Group {
+            if controller.enabled {
+                Text(controller.preset.name)
+            } else {
+                Text("关闭")
+            }
+        }
+        .foregroundStyle(.secondary)
+        .lineLimit(1)
+    }
+}
+
+/// 胶囊内容分发：每个入口的全部原功能都在自己的胶囊里。
+struct GeneralCapsuleContent: View {
+    let kind: GeneralCapsuleKind
+    /// 音效高级调节展开状态放在页面一级，胶囊高度才能随展开长高。
+    @Binding var soundAdvancedExpanded: Bool
+
+    var body: some View {
+        switch kind {
+        case .theme: GeneralThemeCapsuleContent()
+        case .playback: GeneralPlaybackCapsuleContent()
+        case .sound: StudioTuningCapsuleContent(advancedExpanded: $soundAdvancedExpanded)
+        case .aiStems: GeneralAIStemsCapsuleContent()
+        case .cover: GeneralCoverCapsuleContent()
+        }
+    }
+}
+
+private struct GeneralThemeCapsuleContent: View {
+    @EnvironmentObject private var settings: SettingsManager
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.component) {
+            GeneralCapsulePickerRow("主题", selection: $settings.appearance) {
+                ForEach(AppAppearance.allCases) { appearance in
+                    Text(appearance.displayName).tag(appearance)
+                }
+            }
+        }
+        .capsuleContentPadding()
+    }
+}
+
+private struct GeneralPlaybackCapsuleContent: View {
+    @EnvironmentObject private var settings: SettingsManager
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.component) {
+            Toggle("播放页常亮", isOn: $settings.keepNowPlayingAwake)
+                .frame(maxWidth: .infinity, minHeight: 36)
+            Divider()
+            Toggle("允许与其他应用同时播放", isOn: $settings.mixWithOtherApps)
+                .frame(maxWidth: .infinity, minHeight: 36)
+            // 摇一摇切换横竖屏只在 iPhone 上有意义，条件与原通用页一致。
+            if UIDevice.current.userInterfaceIdiom == .phone {
+                Divider()
+                Toggle("摇一摇切换横竖屏", isOn: $settings.shakeToRotate)
+                    .frame(maxWidth: .infinity, minHeight: 36)
+            }
+        }
+        .capsuleContentPadding()
+    }
+}
+
+private struct GeneralCoverCapsuleContent: View {
+    @EnvironmentObject private var settings: SettingsManager
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.component) {
+            // 锁屏全屏封面是 iPhone + iOS 26 功能，条件与原通用页一致；
+            // 封面入口本身也只在 iPhone 上出现（见 GeneralSettingsPage）。
+            if #available(iOS 26.0, *) {
+                Toggle("锁屏全屏封面", isOn: $settings.lockScreenFullScreenArtworkEnabled)
+                    .frame(maxWidth: .infinity, minHeight: 36)
+                Divider()
+            }
+            Toggle("动态封面", isOn: $settings.motionCoverEnabled)
+                .frame(maxWidth: .infinity, minHeight: 36)
+        }
+        .capsuleContentPadding()
+    }
+}
+
+/// AI 分轨 UI 骨架：开关 + 人声/伴奏滑杆 + 导出按钮。状态只活在
+/// 本胶囊内，不持久化、不接播放链；导出按钮保持禁用，真实分轨
+/// 下一项接入后再启用，避免点了没反应的假功能。
+private struct GeneralAIStemsCapsuleContent: View {
+    @State private var enabled = false
+    @State private var vocalVolume: Double = 100
+    @State private var accompanimentVolume: Double = 100
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.component) {
+            Toggle("启用分轨", isOn: $enabled)
+                .frame(maxWidth: .infinity, minHeight: 36)
+                .accessibilityIdentifier("aiStemsEnabled")
+            Divider()
+            StudioSliderRow(title: "人声音量", value: $vocalVolume,
+                            range: 0...100, step: 1) { "\(Int($0))%" }
+                .disabled(!enabled)
+                .accessibilityIdentifier("aiStemsVocalVolume")
+            StudioSliderRow(title: "伴奏音量", value: $accompanimentVolume,
+                            range: 0...100, step: 1) { "\(Int($0))%" }
+                .disabled(!enabled)
+                .accessibilityIdentifier("aiStemsAccompanimentVolume")
+            Button {
+            } label: {
+                Text("导出分轨")
+                    .frame(maxWidth: .infinity, minHeight: 36)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(Theme.accent)
+                .disabled(true)
+                .accessibilityIdentifier("aiStemsExport")
+                .accessibilityHint("真实分轨下一项接入")
+        }
+        .capsuleContentPadding()
+    }
+}
+#endif

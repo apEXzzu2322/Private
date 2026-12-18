@@ -197,9 +197,17 @@ private extension View {
 
 private struct GeneralSettingsPage: View {
     @EnvironmentObject private var settings: SettingsManager
-    /// 「高级调节」大卡是否打开。状态放在页面一级，大卡浮层才能盖满整页
-    /// 从底部升起，而不是锚定在行内原地展开。
+    /// macOS「高级调节」大卡是否打开。状态放在页面一级，大卡浮层才能
+    /// 盖满整页从底部升起，而不是锚定在行内原地展开。
     @State private var advancedTuningPresented = false
+    /// iOS 通用页当前打开的胶囊（主题/播放/音效/AI 分轨/封面），
+    /// 同一时间只开一个，连点入口只重复赋值同一值。
+    @State private var presentedCapsule: GeneralCapsuleKind?
+    /// 音效胶囊高级调节是否展开，决定音效胶囊高度。
+    @State private var soundAdvancedExpanded = false
+    /// 音效胶囊高度随 Studio 开关收放（关时只剩开关一行，不留空玻璃）；
+    /// 入口状态行另有独立观察者，这里只读 enabled 决定高度。
+    @ObservedObject private var studioController = StudioTuningController.shared
 
     var body: some View {
         #if os(macOS)
@@ -216,43 +224,57 @@ private struct GeneralSettingsPage: View {
             StudioTuningSettingsSection(advancedPresented: $advancedTuningPresented)
         }
         .settingsPageTitle("外观")
-        .modifier(StudioTuningAdvancedPresentation(isPresented: $advancedTuningPresented) {
+        .modifier(BottomCapsulePresentation(
+            item: advancedItemBinding,
+            title: { _ in "高级调节" },
+            accessibilityID: { _ in "studioTuningAdvanced" }
+        ) { _ in
             StudioTuningAdvancedCard()
         })
         #else
+        // 通用页只剩五个入口，全部功能进底部胶囊大卡（音效单胶囊、
+        // 高级调节胶囊内展开）。封面两开关只在 iPhone 上有效，入口
+        // 条件与原封面 Section 一致，iPad 上不出现无效入口。
         SettingsPageForm {
-            Section { themePicker }
             Section {
-                Toggle("播放页常亮", isOn: $settings.keepNowPlayingAwake)
-                Toggle("允许与其他应用同时播放", isOn: $settings.mixWithOtherApps)
+                GeneralCapsuleEntryRow(kind: .theme, presented: $presentedCapsule)
+                GeneralCapsuleEntryRow(kind: .playback, presented: $presentedCapsule)
+                GeneralCapsuleEntryRow(kind: .sound, presented: $presentedCapsule)
+                GeneralCapsuleEntryRow(kind: .aiStems, presented: $presentedCapsule)
                 if UIDevice.current.userInterfaceIdiom == .phone {
-                    Toggle("摇一摇切换横竖屏", isOn: $settings.shakeToRotate)
-                }
-            }
-            StudioTuningSettingsSection(advancedPresented: $advancedTuningPresented)
-            // Fullscreen Lock Screen artwork is an iPhone + iOS 26
-            // feature; showing its toggle on iPad or below iOS 26
-            // offered a switch that could never do anything. The
-            // motion-cover toggle is iPhone-only for the same reason
-            // (the player page only shows it there).
-            if UIDevice.current.userInterfaceIdiom == .phone {
-                Section {
-                    if #available(iOS 26.0, *) {
-                        Toggle("锁屏全屏封面", isOn: $settings.lockScreenFullScreenArtworkEnabled)
-                    }
-                    Toggle("动态封面", isOn: $settings.motionCoverEnabled)
-                } header: {
-                    Text("封面")
+                    GeneralCapsuleEntryRow(kind: .cover, presented: $presentedCapsule)
                 }
             }
         }
         .settingsPageTitle("通用")
-        // 大卡打开时不让返回按钮把整页带走，关闭走下滑/点背景/关闭按钮。
-        .navigationBarBackButtonHidden(advancedTuningPresented)
-        .modifier(StudioTuningAdvancedPresentation(isPresented: $advancedTuningPresented) {
-            StudioTuningAdvancedCard()
+        // 胶囊打开时不让返回按钮把整页带走，关闭走下滑/点背景/关闭按钮。
+        .navigationBarBackButtonHidden(presentedCapsule != nil)
+        .modifier(BottomCapsulePresentation(
+            item: $presentedCapsule,
+            title: { $0.title },
+            heightFraction: { kind in
+                guard kind == .sound else { return kind.heightFraction }
+                if !studioController.enabled { return 0.32 }
+                return soundAdvancedExpanded ? 0.88 : kind.heightFraction
+            },
+            minHeight: { kind in
+                guard kind == .sound else { return kind.minHeight }
+                if !studioController.enabled { return 220 }
+                return soundAdvancedExpanded ? 480 : kind.minHeight
+            },
+            accessibilityID: { $0.accessibilityID }
+        ) { kind in
+            GeneralCapsuleContent(kind: kind, soundAdvancedExpanded: $soundAdvancedExpanded)
         })
         #endif
+    }
+
+    /// macOS 高级调节大卡的 Bool 状态适配到胶囊呈现层的 Item? 绑定。
+    private var advancedItemBinding: Binding<Bool?> {
+        Binding(
+            get: { advancedTuningPresented ? true : nil },
+            set: { advancedTuningPresented = $0 != nil }
+        )
     }
 
     private var themePicker: some View {
@@ -261,6 +283,7 @@ private struct GeneralSettingsPage: View {
                 Text(appearance.displayName).tag(appearance)
             }
         }
+        .tint(Theme.accent)
     }
 }
 

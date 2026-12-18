@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // 放置位置：Sources/Coda/Features/Pages/StudioTuningSettingsSection.swift
-// 嵌入设置「通用」页（GeneralSettingsPage）：开关、预设 Picker 与「高级调节」
-// 行留在 grouped Form 里（系统 Picker、红色上下箭头、字体与动画均为源码原值）。
-// 点「高级调节」从页面底部升起一张大卡（sheet 式浮层，不是原地展开、没有
-// popover 小箭头）：左右只留小边距，全部高级功能在大卡内部滚动，不拉长通用
-// 页；背景是原界面的毛玻璃、不变暗，下滑卡片顶部或点背景关闭。均衡器为
+// iOS「通用」页点「音效」入口进单个底部胶囊大卡（不套胶囊）：Studio 开关、
+// 预设 Picker 与「高级调节」都在同一胶囊内，高级调节在胶囊内展开/收缩
+// （弹性动画、箭头旋转），全部高级功能随胶囊内部滚动。macOS 外观页仍用
+// grouped Form 里的 StudioTuningSettingsSection + 高级调节大卡，原样保留。
+// 胶囊呈现层在 GeneralSettingsCapsule.swift（背景毛玻璃不变暗、抓手区下滑
+// 关闭）。系统 Picker、红色上下箭头、字体与动画均为源码原值；均衡器为
 // 10 根竖直柱状拉杆（dB 在拉杆上方、频段在下方），其余滑杆保持横向滑杆
-// 原样，选项保持系统 Picker。深浅色走系统 Form、Theme 与 compatGlass，
-// 不写死颜色。呈现层只改外观与手势，绑定/预设/持久化/DSP 不动。
+// 原样。深浅色走 Theme 与 compatGlass，不写死颜色。呈现层只改外观与
+// 手势，绑定/预设/持久化/DSP 不动。
 import SwiftUI
 
 struct StudioTuningSettingsSection: View {
@@ -41,6 +42,7 @@ struct StudioTuningSettingsSection: View {
                     }
                     Text("自定义").tag(StudioTuningController.customID)
                 }
+                .tint(Theme.accent)
                 Button {
                     advancedPresented = true
                 } label: {
@@ -63,264 +65,170 @@ struct StudioTuningSettingsSection: View {
     }
 }
 
-// MARK: - 高级调节大卡呈现（底部升起、毛玻璃背景不变暗）
-
-/// 把高级调节大卡挂到通用页一级：背景是原界面的毛玻璃（不变暗），大卡从
-/// 底部带轻微弹性升起、关闭反向下滑；下滑卡片顶部或点背景关闭。原生
-/// sheet 做不到不变暗 + 左右小边距的浮卡，所以用页面级浮层；尺寸全部按
-/// 页面实际大小算，小屏/横屏/iPad/Mac 都不裁切、不溢出，内容内部滚动。
-/// iOS 16.0 起可用（不用 16.4 的 presentationBackground 等新 API）。
-struct StudioTuningAdvancedPresentation<CardContent: View>: ViewModifier {
-    @Binding var isPresented: Bool
-    @ViewBuilder var cardContent: () -> CardContent
-
+/// iOS 音效胶囊内容：单胶囊不套胶囊。开关关时预设/高级调节行随之
+/// 收起、展开状态复位，胶囊本身不悬空；高级调节在胶囊内展开，
+/// 全部控件随胶囊滚动，不再升起第二张大卡。
+struct StudioTuningCapsuleContent: View {
+    @ObservedObject private var controller = StudioTuningController.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    /// 下滑关闭时大卡跟手的位移（只向下，上拉带橡皮筋阻尼）。
-    @State private var dragOffset: CGFloat = 0
+    /// 展开状态由通用页持有：胶囊高度随展开/收缩，关胶囊再打开
+    /// 保持原展开状态，关 Studio 开关时在下方复位。
+    @Binding var advancedExpanded: Bool
+    /// Presets grouped once, as in `StudioTuningSettingsSection`.
+    private static let groupedPresets: [(category: AudioEffectCategory, presets: [AudioEffectPreset])] =
+        AudioEffectCategory.allCases.filter { $0 != .custom }.map { category in
+            (category, AudioEffectPreset.builtInPresets.filter { $0.category == category })
+        }
 
-    init(isPresented: Binding<Bool>, @ViewBuilder cardContent: @escaping () -> CardContent) {
-        _isPresented = isPresented
-        self.cardContent = cardContent
+    /// 展开/收缩共用轻微弹性曲线；Reduce Motion 时降级为短淡入淡出。
+    private var expandAnimation: Animation {
+        reduceMotion ? .easeOut(duration: 0.15)
+                     : .spring(response: 0.45, dampingFraction: 0.82)
     }
 
-    /// 升起/收起共用同一条轻微弹性曲线，关闭即反向下滑。
-    private var cardAnimation: Animation {
-        reduceMotion ? .easeOut(duration: 0.2)
-                     : .spring(response: 0.45, dampingFraction: 0.84)
-    }
-
-    func body(content: Content) -> some View {
-        content.overlay {
-            GeometryReader { proxy in
-                ZStack(alignment: .bottom) {
-                    if isPresented {
-                        backdrop
-                            .transition(.opacity)
-                        card(in: proxy)
-                            .transition(reduceMotion ? .opacity : .move(edge: .bottom))
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.component) {
+            Toggle("Studio 调音", isOn: $controller.enabled)
+                .frame(maxWidth: .infinity, minHeight: 36)
+                .accessibilityIdentifier("studioTuningEnabled")
+                .onChange(of: controller.enabled) { enabled in
+                    // 关掉调音时高级调节随行一起收起并复位展开状态，
+                    // 再打开不会停在半展开的悬空状态。
+                    if !enabled { advancedExpanded = false }
+                }
+            if controller.enabled {
+                GeneralCapsulePickerRow("预设", selection: $controller.presetID) {
+                    Text(AudioEffectPreset.flat.name).tag(AudioEffectPreset.flat.id)
+                    ForEach(Self.groupedPresets, id: \.category) { group in
+                        Section(group.category.rawValue) {
+                            ForEach(group.presets) { preset in
+                                Text(preset.name).tag(preset.id)
+                            }
+                        }
                     }
+                    Text("自定义").tag(StudioTuningController.customID)
                 }
-                .frame(width: proxy.size.width, height: proxy.size.height)
-            }
-            .animation(cardAnimation, value: isPresented)
-            // 关闭时浮层是空的，绝不能挡住通用页本身的触摸；关闭动画
-            // 期间也不再接收点按，避免重复关闭。
-            .allowsHitTesting(isPresented)
-            .onChange(of: isPresented) { presented in
-                // 关闭动画中途又打开时，把残留的下滑位移弹回原位，
-                // 大卡不能停在半路。
-                if presented && dragOffset != 0 {
-                    withAnimation(cardAnimation) { dragOffset = 0 }
-                }
-            }
-        }
-    }
-
-    /// 原界面的毛玻璃：只模糊、不变暗，深浅色随系统 material 自适应。
-    /// 点背景关闭。下滑大卡时背景随之变淡，松手关闭则继续淡出。
-    private var backdrop: some View {
-        Button {
-            dismiss()
-        } label: {
-            backdropFill
-                .opacity(1 - Double(min(max(dragOffset, 0) / 500, 0.5)))
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("关闭高级调节")
-        .accessibilityIdentifier("studioTuningAdvancedBackdrop")
-    }
-
-    @ViewBuilder
-    private var backdropFill: some View {
-        if reduceTransparency {
-            Rectangle().fill(Platform.windowBackgroundColor)
-        } else {
-            Rectangle().fill(.thinMaterial)
-        }
-    }
-
-    private func card(in proxy: GeometryProxy) -> some View {
-        // 左右只留 12pt 小边距；大屏封顶宽度居中，拉杆不被拉得过散。
-        let width = min(max(proxy.size.width - 24, 0), 620)
-        // 底部浮起小边距；若页面底部还有播放栏等 chrome 占着安全区，
-        // 再往上让开，避免大卡被 chrome 压住。
-        let bottomMargin = 12 + max(0, proxy.safeAreaInsets.bottom - 34)
-        // 高度占页面大半，顶部留一截毛玻璃背景可点按关闭；横屏/小屏
-        // 按比例缩，内容内部滚动，不裁切。底部让开 chrome 后高度
-        // 还要再钳一层，否则横屏小高时卡顶会溢出页面、抓手被裁。
-        let height = min(max(proxy.size.height * 0.88, 0), 780,
-                         max(proxy.size.height - bottomMargin - 24, 0))
-        let shape = RoundedRectangle(cornerRadius: 32, style: .continuous)
-        return VStack(spacing: 0) {
-            cardHeader
-            Divider()
-                .padding(.horizontal, Theme.Spacing.phonePage)
-            cardContent()
-        }
-        .frame(width: width, height: height)
-        // 卡内透明缝隙的点按也归卡片，不穿透到背景误关闭。
-        .contentShape(shape)
-        .clipShape(shape)
-        .compatGlass(in: shape)
-        .shadow(color: .black.opacity(0.18), radius: 28, y: 10)
-        .padding(.bottom, bottomMargin)
-        .offset(y: dragOffset)
-        // 大卡是独立呈现层，显式带上原版红色，保证 Picker 上下箭头、
-        // 滑杆填充与通用页原行一致。
-        .tint(Theme.accent)
-        .accessibilityAddTraits(.isModal)
-        .accessibilityIdentifier("studioTuningAdvancedCard")
-        .accessibilityAction(.escape) { dismiss() }
-        .onDisappear {
-            // 关闭动画走完后清掉下滑位移，下次打开从原位升起。
-            // 滑杆/拉杆的草稿提交在各自的 onDisappear 里，不受影响。
-            dragOffset = 0
-        }
-    }
-
-    /// 卡片顶部：抓手 + 标题 + 关闭按钮，整条可下滑拖动关闭。
-    /// 拖动区在滚动区之外，不和内部滚动、滑杆抢手势。
-    private var cardHeader: some View {
-        VStack(spacing: Theme.Spacing.small) {
-            Capsule()
-                .fill(Color.secondary.opacity(0.35))
-                .frame(width: 36, height: 5)
-                .accessibilityHidden(true)
-            HStack {
-                Text("高级调节")
-                    .font(Theme.Typography.cardTitle)
-                Spacer()
+                Divider()
                 Button {
-                    dismiss()
+                    withAnimation(expandAnimation) { advancedExpanded.toggle() }
                 } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 32, height: 32)
-                        .compatGlass(interactive: true, in: Circle())
-                        .contentShape(Circle())
+                    HStack {
+                        Text("高级调节")
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .rotationEffect(.degrees(advancedExpanded ? 90 : 0))
+                    }
+                    .frame(minHeight: 36)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .keyboardShortcut(.cancelAction)
-                .accessibilityLabel("关闭")
-                .accessibilityIdentifier("studioTuningAdvancedClose")
-            }
-        }
-        .padding(.horizontal, Theme.Spacing.phonePage)
-        .padding(.top, Theme.Spacing.control)
-        .padding(.bottom, Theme.Spacing.control)
-        .contentShape(Rectangle())
-        .gesture(dismissDrag)
-    }
-
-    private var dismissDrag: some Gesture {
-        DragGesture(minimumDistance: 8)
-            .onChanged { value in
-                let height = value.translation.height
-                // 向下跟手；向上只给一点橡皮筋阻尼，不把卡片顶出原位。
-                dragOffset = height >= 0 ? height : max(height * 0.25, -24)
-            }
-            .onEnded { value in
-                if value.translation.height > 110
-                    || value.predictedEndTranslation.height > 220 {
-                    dismiss()
-                } else {
-                    withAnimation(cardAnimation) { dragOffset = 0 }
+                .accessibilityIdentifier("studioTuningAdvanced")
+                .accessibilityValue(advancedExpanded ? "已展开" : "已收起")
+                .accessibilityHint(advancedExpanded ? "收起高级调节" : "展开高级调节")
+                if advancedExpanded {
+                    StudioTuningAdvancedControls()
+                        .transition(reduceMotion ? .opacity
+                                                 : .opacity.combined(with: .move(edge: .top)))
                 }
             }
-    }
-
-    private func dismiss() {
-        // 不在这里清 dragOffset：关闭的下滑过渡从当前拖动位置继续，
-        // 不跳变；位移在卡片消失后由 onDisappear 清掉。
-        isPresented = false
+        }
+        .capsuleContentPadding()
+        // 开关切换时预设/高级调节行弹性收放；展开动画由按钮的
+        // withAnimation 驱动，两者互不抢同一条曲线。
+        .animation(expandAnimation, value: controller.enabled)
     }
 }
 
-// MARK: - 高级调节大卡内容（内部滚动，全部功能不压缩）
+// MARK: - 高级调节内容（胶囊内滚动，全部功能不压缩）
 
+/// macOS 高级调节大卡内容：滚动与内边距由胶囊呈现层统一提供。
 struct StudioTuningAdvancedCard: View {
+    var body: some View {
+        StudioTuningAdvancedControls()
+            .capsuleContentPadding()
+    }
+}
+
+/// 高级调节全部控件：iOS 在音效胶囊内展开、macOS 在大卡内，
+/// 同一份控件与绑定，功能不分叉。
+struct StudioTuningAdvancedControls: View {
     @ObservedObject private var controller = StudioTuningController.shared
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: Theme.Spacing.group + Theme.Spacing.small) {
-                cardSection {
-                    HStack(alignment: .firstTextBaseline) {
-                        cardHeader("均衡器")
-                        Spacer()
-                        Text("dB")
-                            .font(Theme.Typography.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    HStack(alignment: .top, spacing: 0) {
-                        ForEach(Array(AudioEffectPreset.bandLabels.enumerated()), id: \.offset) { index, label in
-                            StudioEQFader(label: label, value: eqBinding(index))
-                        }
-                    }
-                    slider("前级增益", value: floatBinding(\.preampDB), in: -12...6, step: 0.5) {
-                        String(format: "%+.1f dB", $0)
-                    }
-                    Button("EQ 归零") {
-                        controller.editCustom { $0.eqGains = [Float](repeating: 0, count: 10); $0.preampDB = 0 }
-                    }
-                    .foregroundStyle(Theme.accent)
-                    .frame(minHeight: 36, alignment: .leading)
+        VStack(alignment: .leading, spacing: Theme.Spacing.group + Theme.Spacing.small) {
+            cardSection {
+                HStack(alignment: .firstTextBaseline) {
+                    cardHeader("均衡器")
+                    Spacer()
+                    Text("dB")
+                        .font(Theme.Typography.caption)
+                        .foregroundStyle(.secondary)
                 }
-
-                Divider()
-
-                cardSection {
-                    cardHeader("空间与混响")
-                    pickerRow("混响", selection: reverbBinding) {
-                        ForEach(AudioReverbKind.allCases) { Text($0.rawValue).tag($0) }
-                    }
-                    if controller.preset.reverbKind != .off {
-                        slider("混响混合", value: floatBinding(\.reverbWetMix), in: 0...100, step: 1) {
-                            "\(Int($0))%"
-                        }
-                    }
-                    pickerRow("空间模式", selection: spatialBinding) {
-                        ForEach(AudioSpatialMode.allCases) { Text($0.rawValue).tag($0) }
-                    }
-                    if controller.preset.spatialMode != .off {
-                        slider("空间深度", value: floatBinding(\.spatialDepth), in: 0...1, step: 0.01) {
-                            $0.formatted(.percent.precision(.fractionLength(0)))
-                        }
-                    }
-                    slider("声场宽度", value: floatBinding(\.stereoWidth), in: 0...2, step: 0.01) {
-                        String(format: "%.2f×", $0)
+                HStack(alignment: .top, spacing: 0) {
+                    ForEach(Array(AudioEffectPreset.bandLabels.enumerated()), id: \.offset) { index, label in
+                        StudioEQFader(label: label, value: eqBinding(index))
                     }
                 }
+                slider("前级增益", value: floatBinding(\.preampDB), in: -12...6, step: 0.5) {
+                    String(format: "%+.1f dB", $0)
+                }
+                Button("EQ 归零") {
+                    controller.editCustom { $0.eqGains = [Float](repeating: 0, count: 10); $0.preampDB = 0 }
+                }
+                .foregroundStyle(Theme.accent)
+                .frame(minHeight: 36, alignment: .leading)
+            }
 
-                Divider()
+            Divider()
 
-                cardSection {
-                    cardHeader("音色")
-                    slider("低频增强", value: floatBinding(\.bassPunch), in: 0...1, step: 0.01) {
+            cardSection {
+                cardHeader("空间与混响")
+                GeneralCapsulePickerRow("混响", selection: reverbBinding) {
+                    ForEach(AudioReverbKind.allCases) { Text($0.rawValue).tag($0) }
+                }
+                if controller.preset.reverbKind != .off {
+                    slider("混响混合", value: floatBinding(\.reverbWetMix), in: 0...100, step: 1) {
+                        "\(Int($0))%"
+                    }
+                }
+                GeneralCapsulePickerRow("空间模式", selection: spatialBinding) {
+                    ForEach(AudioSpatialMode.allCases) { Text($0.rawValue).tag($0) }
+                }
+                if controller.preset.spatialMode != .off {
+                    slider("空间深度", value: floatBinding(\.spatialDepth), in: 0...1, step: 0.01) {
                         $0.formatted(.percent.precision(.fractionLength(0)))
                     }
-                    slider("细节激励", value: floatBinding(\.detailExciter), in: 0...1, step: 0.01) {
-                        $0.formatted(.percent.precision(.fractionLength(0)))
-                    }
-                    slider("胆机温暖", value: floatBinding(\.tubeWarmth), in: 0...1, step: 0.01) {
-                        $0.formatted(.percent.precision(.fractionLength(0)))
-                    }
-                    slider("瞬态清晰", value: floatBinding(\.transientClarity), in: 0...1, step: 0.01) {
-                        $0.formatted(.percent.precision(.fractionLength(0)))
-                    }
-                    pickerRow("动态", selection: dynamicsBinding) {
-                        ForEach(DynamicsMode.allCases) { Text($0.rawValue).tag($0) }
-                    }
-                    Button("恢复默认设置", role: .destructive) { controller.resetCustom() }
-                        .frame(minHeight: 36, alignment: .leading)
+                }
+                slider("声场宽度", value: floatBinding(\.stereoWidth), in: 0...2, step: 0.01) {
+                    String(format: "%.2f×", $0)
                 }
             }
-            .padding(.horizontal, Theme.Spacing.phonePage)
-            .padding(.top, Theme.Spacing.component)
-            .padding(.bottom, Theme.Spacing.group)
+
+            Divider()
+
+            cardSection {
+                cardHeader("音色")
+                slider("低频增强", value: floatBinding(\.bassPunch), in: 0...1, step: 0.01) {
+                    $0.formatted(.percent.precision(.fractionLength(0)))
+                }
+                slider("细节激励", value: floatBinding(\.detailExciter), in: 0...1, step: 0.01) {
+                    $0.formatted(.percent.precision(.fractionLength(0)))
+                }
+                slider("胆机温暖", value: floatBinding(\.tubeWarmth), in: 0...1, step: 0.01) {
+                    $0.formatted(.percent.precision(.fractionLength(0)))
+                }
+                slider("瞬态清晰", value: floatBinding(\.transientClarity), in: 0...1, step: 0.01) {
+                    $0.formatted(.percent.precision(.fractionLength(0)))
+                }
+                GeneralCapsulePickerRow("动态", selection: dynamicsBinding) {
+                    ForEach(DynamicsMode.allCases) { Text($0.rawValue).tag($0) }
+                }
+                Button("恢复默认设置", role: .destructive) { controller.resetCustom() }
+                    .frame(minHeight: 36, alignment: .leading)
+            }
         }
     }
 
@@ -335,23 +243,6 @@ struct StudioTuningAdvancedCard: View {
             .font(Theme.Typography.caption.weight(.semibold))
             .foregroundStyle(.secondary)
             .accessibilityAddTraits(.isHeader)
-    }
-
-    /// 选项行：标题左、系统 Picker（menu 样式，值 + 红色上下箭头）右，
-    /// 与原 Form 行一致。
-    private func pickerRow<Selection: Hashable, Content: View>(
-        _ title: LocalizedStringKey, selection: Binding<Selection>,
-        @ViewBuilder content: () -> Content
-    ) -> some View {
-        HStack {
-            Text(title)
-            Spacer()
-            Picker(title, selection: selection, content: content)
-                .labelsHidden()
-                .pickerStyle(.menu)
-                .accessibilityLabel(Text(title))
-        }
-        .frame(minHeight: 36)
     }
 
     // MARK: - Bindings（改动即切自定义，以当前预设为底）
@@ -503,7 +394,7 @@ private struct StudioEQFader: View {
 /// re-encoded the custom preset to UserDefaults, broadcast to every deck and
 /// re-evaluated the whole settings section per tick, which stuttered the
 /// settings scroll/drag. While editing only this row's draft changes.
-private struct StudioSliderRow: View {
+struct StudioSliderRow: View {
     let title: LocalizedStringKey
     let value: Binding<Double>
     let range: ClosedRange<Double>
