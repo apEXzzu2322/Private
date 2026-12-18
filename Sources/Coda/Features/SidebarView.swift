@@ -213,7 +213,10 @@ struct SidebarView: View {
         .accessibilityLabel("管理启用的账号")
         .accessibilityValue(Text("Coda，\(platformCount)"))
         .accessibilityIdentifier("sidebarPlatformMenu")
-        .popover(isPresented: $showAccountSwitcher, arrowEdge: .bottom) { accountSwitcher }
+        // arrowEdge is the popover edge carrying the arrow: .top places
+        // the popover below this top-anchored row (.bottom put it above,
+        // off the top of the screen on iPad).
+        .popover(isPresented: $showAccountSwitcher, arrowEdge: .top) { accountSwitcher }
         .task(id: "\(accountManager.currentID ?? "guest")|\(currentAccount?.credentials.hashValue ?? 0)") {
             try? accountManager.rememberCurrent()
             if let current = currentAccount { await accountManager.refreshStatus(of: current) }
@@ -933,7 +936,9 @@ struct AccountSwitcherGlassPill: View {
         .accessibilityLabel("管理启用的账号")
         .accessibilityValue(Text("Coda，\(platformLabel)"))
         .accessibilityIdentifier("sidebarPlatformMenu")
-        .popover(isPresented: $showPopover, arrowEdge: .bottom) { AccountSwitcherPopover() }
+        // .top: arrow on the popover top edge, popover below the pill.
+        // .bottom presented it above the top-left pill, off-screen.
+        .popover(isPresented: $showPopover, arrowEdge: .top) { AccountSwitcherPopover() }
         .task(id: "\(accountManager.currentID ?? "guest")|\(currentAccount?.credentials.hashValue ?? 0)") {
             try? accountManager.rememberCurrent()
             if let current = currentAccount { await accountManager.refreshStatus(of: current) }
