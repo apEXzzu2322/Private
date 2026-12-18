@@ -131,8 +131,12 @@ private struct CapsuleBackdropFade<Content: View>: View {
     @ViewBuilder var content: Content
 
     var body: some View {
-        let fade: CGFloat = Swift.min(Swift.max(state.offset, 0) / CGFloat(500), 0.5)
-        content.opacity(1 - (fade * 20).rounded() / 20)
+        // 全程显式 CGFloat 且不用除法（乘倒数），避免 / 重载歧义。
+        let clampedOffset: CGFloat = Swift.max(state.offset, CGFloat.zero)
+        let rawFade: CGFloat = clampedOffset * CGFloat(0.002)
+        let fade: CGFloat = Swift.min(rawFade, CGFloat(0.5))
+        let quantizedFade: CGFloat = (fade * CGFloat(20)).rounded() * CGFloat(0.05)
+        content.opacity(Double(CGFloat(1) - quantizedFade))
     }
 }
 
