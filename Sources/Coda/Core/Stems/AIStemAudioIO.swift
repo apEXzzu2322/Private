@@ -18,7 +18,7 @@ enum AIStemAudioIO {
         AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate,
                       channels: AVAudioChannelCount(channels), interleaved: false)
             ?? AVAudioFormat(standardFormatWithSampleRate: sampleRate,
-                             channels: AVAudioChannelCount(channels))
+                             channels: AVAudioChannelCount(channels))!
     }
 
     private static var wavSettings: [String: Any] {
