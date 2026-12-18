@@ -876,18 +876,46 @@ struct AccountSwitcherGlassPill: View {
         return count == 0 ? String(localized: "未启用平台") : String(localized: "\(count) 个平台")
     }
 
+    /// iPad wide windows name the enabled platforms instead of only
+    /// counting them, so the capsule itself shows what is on. Mac
+    /// keeps the shipped count label.
+    private var platformLabel: String {
+        #if os(iOS)
+        if UIDevice.current.userInterfaceIdiom == .pad,
+           !aggregateMode.browsingProviders.isEmpty,
+           aggregateMode.browsingProviders.count <= 3 {
+            return aggregateMode.browsingProviders.map(\.shortName).joined(separator: " · ")
+        }
+        #endif
+        return platformCount
+    }
+
+    private var showsPlatformMarks: Bool {
+        #if os(iOS)
+        UIDevice.current.userInterfaceIdiom == .pad && !aggregateMode.browsingProviders.isEmpty
+        #else
+        false
+        #endif
+    }
+
     var body: some View {
         Button { showPopover = true } label: {
             HStack(spacing: 8) {
-                // Original Coda-Public pill: app icon + "X 个平台"
-                // count + chevron, hugging its content with no
-                // maxWidth frame. Naming the platforms made the
-                // pill roughly twice as wide and, in iPad portrait,
-                // it reached the centered page title (音乐库).
-                AppIconImage(cornerRadius: 6)
-                    .frame(width: height - 14, height: height - 14)
-                    .accessibilityHidden(true)
-                Text(platformCount)
+                if showsPlatformMarks {
+                    PlatformMarkRow(providers: aggregateMode.browsingProviders, size: 16)
+                        .accessibilityHidden(true)
+                } else {
+                    AppIconImage(cornerRadius: 6)
+                        .frame(width: height - 14, height: height - 14)
+                        .accessibilityHidden(true)
+                }
+                // No maxWidth frame here: it stretched the pill to a
+                // fixed 260pt of mostly empty glass, which in iPad
+                // portrait reached the centered page title (音乐库)
+                // and covered it. The label is capped to three short
+                // names above, so hugging the content stays compact
+                // in both orientations.
+                Text(platformLabel)
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
@@ -912,7 +940,7 @@ struct AccountSwitcherGlassPill: View {
         .blocksTouchPassThrough(in: Capsule())
         .disabled(accountManager.isSwitching)
         .accessibilityLabel("管理启用的账号")
-        .accessibilityValue(Text("Coda，\(platformCount)"))
+        .accessibilityValue(Text("Coda，\(platformLabel)"))
         .accessibilityIdentifier("sidebarPlatformMenu")
         // .top: arrow on the popover top edge, popover below the pill.
         // .bottom presented it above the top-left pill, off-screen.
