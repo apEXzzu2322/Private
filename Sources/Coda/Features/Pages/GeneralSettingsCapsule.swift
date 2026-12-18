@@ -414,39 +414,41 @@ struct GeneralCoverMenuRow: View {
     @EnvironmentObject private var settings: SettingsManager
 
     var body: some View {
-        Menu {
-            if #available(iOS 26.0, *) {
-                Toggle("锁屏全屏封面", isOn: $settings.lockScreenFullScreenArtworkEnabled)
+        // 图标标题在 Menu 外、Menu 标签只剩右侧箭头区：
+        // 系统按标签 frame 锚定弹窗，标签占满整行时弹窗居中，
+        // 收窄到箭头处后与主题 Picker 一样靠右原地打开。
+        HStack(spacing: Theme.Spacing.control) {
+            Image(systemName: "photo")
+                .foregroundStyle(.primary)
+                .frame(width: 24, alignment: .center)
+                .accessibilityHidden(true)
+            Text("封面")
+                .foregroundStyle(.primary)
+                .layoutPriority(1)
+            Spacer(minLength: Theme.Spacing.control)
+            Menu {
+                if #available(iOS 26.0, *) {
+                    Toggle("锁屏全屏封面", isOn: $settings.lockScreenFullScreenArtworkEnabled)
+                        .tint(Theme.accent)
+                }
+                Toggle("动态封面", isOn: $settings.motionCoverEnabled)
                     .tint(Theme.accent)
-            }
-            Toggle("动态封面", isOn: $settings.motionCoverEnabled)
-                .tint(Theme.accent)
-        } label: {
-            HStack(spacing: Theme.Spacing.control) {
-                Image(systemName: "photo")
-                    .foregroundStyle(.primary)
-                    .frame(width: 24, alignment: .center)
-                    .accessibilityHidden(true)
-                Text("封面")
-                    .foregroundStyle(.primary)
-                    .layoutPriority(1)
-                Spacer(minLength: Theme.Spacing.control)
-                // palette 渲染不受 Menu tint 覆盖，箭头保持红色。
+            } label: {
+                // palette 渲染不受 Menu tint 覆盖，箭头保持红色；
+                // 宽点击区靠右对齐，锚点仍落在箭头处。
                 Image(systemName: "chevron.up.chevron.down")
                     .font(.system(size: 13, weight: .semibold))
                     .symbolRenderingMode(.palette)
                     .foregroundStyle(Theme.accent)
+                    .frame(width: 56, alignment: .trailing)
+                    .contentShape(Rectangle())
                     .accessibilityHidden(true)
             }
-            .contentShape(Rectangle())
+            .menuIndicator(.hidden)
+            .accessibilityIdentifier("generalEntryCover")
+            .accessibilityLabel("封面")
+            .accessibilityHint("打开封面选项菜单")
         }
-        // Menu label 颜色由 tint 决定、会覆盖 label 内的
-        // foregroundStyle（全局红色 tint 把图标标题整行染红）；
-        // tint 定 primary 后图标标题与主题一致黑白，
-        // 上下箭头靠 palette 保持红，菜单内打勾靠各自 tint 保持红。
-        .tint(.primary)
-        .accessibilityIdentifier("generalEntryCover")
-        .accessibilityHint("打开封面选项菜单")
     }
 }
 
