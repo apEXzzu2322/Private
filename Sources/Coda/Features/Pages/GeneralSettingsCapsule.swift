@@ -106,6 +106,17 @@ struct GeneralCapsulePickerRow<Selection: Hashable, Content: View>: View {
     }
 }
 
+
+/// 胶囊是否打开，上报到设置 sheet 根部：打开期间禁用 sheet 下滑关闭，
+/// 胶囊下滑只收胶囊、不带走整个设置（SwiftUI DragGesture 拦不住
+/// UIKit sheet 的下滑手势，只能临时禁用）。
+struct GeneralCapsulePresentedPreferenceKey: PreferenceKey {
+    static let defaultValue = false
+    static func reduce(value: inout Bool, nextValue: () -> Bool) {
+        value = value || nextValue()
+    }
+}
+
 // MARK: - 底部胶囊大卡呈现（毛玻璃背景不变暗、抓手区下滑关闭）
 
 /// 把胶囊大卡挂到页面一级：背景是原界面的毛玻璃（不变暗），大卡从底部

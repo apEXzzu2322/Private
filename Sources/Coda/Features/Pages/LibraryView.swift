@@ -8,6 +8,10 @@ struct LibraryView: View {
     @EnvironmentObject private var account: AccountStore
     @ObservedObject private var aggregate = AggregateMode.shared
     @State private var showSettings = false
+    /// 通用页底部胶囊打开中：临时禁用设置 sheet 下滑关闭，
+    /// 胶囊下滑只收胶囊。关闭后延迟恢复，防同一次触摸被 sheet 接续。
+    @State private var capsulePresented = false
+    @State private var sheetDismissDisabled = false
 
     var phoneLayout = PhonePageLayout()
     private var isPhone: Bool { phoneLayout.isEnabled }
@@ -53,6 +57,26 @@ struct LibraryView: View {
                 showSettings = false
                 openDestination(destination)
             })
+            .interactiveDismissDisabled(sheetDismissDisabled)
+            .onChange(of: showSettings) { shown in
+                // 设置关掉后复位，下次打开下滑关闭照常可用。
+                if !shown {
+                    capsulePresented = false
+                    sheetDismissDisabled = false
+                }
+            }
+            .onPreferenceChange(GeneralCapsulePresentedPreferenceKey.self) { presented in
+                capsulePresented = presented
+                if presented {
+                    sheetDismissDisabled = true
+                } else {
+                    // 等胶囊关闭动画走完、手指抬起再恢复 sheet 下滑关闭。
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 350_000_000)
+                        if !capsulePresented { sheetDismissDisabled = false }
+                    }
+                }
+            }
         }
     }
 

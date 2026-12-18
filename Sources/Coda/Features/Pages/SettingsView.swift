@@ -270,6 +270,8 @@ private struct GeneralSettingsPage: View {
         .settingsPageTitle("通用")
         // 胶囊打开时不让返回按钮把整页带走，关闭走下滑/点背景/关闭按钮。
         .navigationBarBackButtonHidden(presentedCapsule != nil)
+        .preference(key: GeneralCapsulePresentedPreferenceKey.self,
+                    value: presentedCapsule != nil)
         .modifier(BottomCapsulePresentation(
             item: $presentedCapsule,
             title: { $0.title },
