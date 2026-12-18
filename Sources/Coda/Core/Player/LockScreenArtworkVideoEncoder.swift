@@ -339,21 +339,21 @@ actor LockScreenArtworkVideoEncoder {
         case .neutral: sign = 0; newStartScale = 1
         }
 
-        let blurIn = Self.smoothstep(0, 0.4, progress)
-        let frost = Self.smoothstep(0, 0.35, progress)
-            * (1 - Self.smoothstep(0.45, 0.92, progress))
-        let newFade = Self.smoothstep(0.05, 0.55, progress)
-        let clarity = Self.smoothstep(0.4, 1, progress)
-        let settle = Self.smoothstep(0.05, 1, progress)
-        let veil = 0.14 * Self.smoothstep(0, 0.5, progress)
-            * (1 - Self.smoothstep(0.5, 1, progress))
+        let blurIn = Self.smootherstep(0, 0.4, progress)
+        let frost = Self.smootherstep(0, 0.35, progress)
+            * (1 - Self.smootherstep(0.45, 0.92, progress))
+        let newFade = Self.smootherstep(0.05, 0.55, progress)
+        let clarity = Self.smootherstep(0.4, 1, progress)
+        let settle = Self.smootherstep(0.05, 1, progress)
+        let veil = 0.14 * Self.smootherstep(0, 0.5, progress)
+            * (1 - Self.smootherstep(0.5, 1, progress))
 
         // The old cover grows just enough as it frosts that its
         // opposite drift never reveals an edge: at full frost the
         // 1.04 scale leaves ~22px of margin for a 20px drift, and
         // the margin grows faster than the drift throughout.
         let oldScale = 1 + 0.04 * blurIn
-        let oldShift = -sign * 20 * Self.smoothstep(0, 0.6, progress)
+        let oldShift = -sign * 20 * Self.smootherstep(0, 0.6, progress)
         // Likewise the next-direction start scale leaves ~27px of
         // margin for its 24px shift, shrinking in proportion.
         // Previous starts below full-frame on purpose, frost and
@@ -365,7 +365,7 @@ actor LockScreenArtworkVideoEncoder {
 
         var image = CIImage(color: Self.lerp(
             fromBackground, toBackground,
-            Self.smoothstep(0, 1, progress)))
+            Self.smootherstep(0, 1, progress)))
             .cropped(to: frameRect)
 
         // Layers that are fully transparent, fully covered by an
@@ -496,11 +496,24 @@ actor LockScreenArtworkVideoEncoder {
             alpha: 1)
     }
 
-    private static func smoothstep(
+    /// Quintic ease-in-out (Perlin's smootherstep) for every
+    /// transition channel. The cubic smoothstep it replaces also
+    /// starts with zero slope, but its acceleration jumps at the
+    /// window edge, so the first frames ramped up too fast and
+    /// the onset read as a stutter against the still cover. The
+    /// quintic has zero slope *and* zero curvature at both
+    /// edges: the first frames are near-identical to the held
+    /// cover, change grows gradually, peaks mid-window (the
+    /// frost fully opaque around the middle, as before), and
+    /// eases out into the settle. Window edges are unchanged,
+    /// so every channel still starts and ends at exactly the
+    /// same progress — frame 0 is the old cover untouched and
+    /// the last frame the new cover full-frame.
+    private static func smootherstep(
         _ edge0: CGFloat, _ edge1: CGFloat, _ value: CGFloat
     ) -> CGFloat {
         let t = min(max((value - edge0) / (edge1 - edge0), 0), 1)
-        return t * t * (3 - 2 * t)
+        return t * t * t * (t * (t * 6 - 15) + 10)
     }
 
     private static func lerp(

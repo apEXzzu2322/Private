@@ -242,6 +242,11 @@ actor LockScreenArtworkStore {
     nonisolated static func transitionIdentifier(
         spec: LockScreenArtworkTransitionSpec
     ) -> String {
+        // v4: quintic ease-in-out on every transition channel
+        // (v3's cubic onset ramped up too fast against the still
+        // cover and read as a stutter); same windows, gentler
+        // first frames and settle, so v3 videos must not be
+        // served again.
         // v3: frost transition with a direction cue, replacing
         // the v2 slide; the direction is part of the key, so a
         // pre-warmed next-direction video is never served for a
@@ -250,7 +255,7 @@ actor LockScreenArtworkStore {
         // v2: 60fps, no title/artist drawn into the video (v1 files
         // carry the text and must never be served again).
         var identity = Data(
-            ("3x4-transition-1080x1440-h264-v3-60fps-frost-"
+            ("3x4-transition-1080x1440-h264-v4-60fps-frost-"
                 + spec.direction.cacheKeyComponent).utf8)
         identity.append(spec.fromPreviewData)
         identity.append(spec.toPreviewData)
