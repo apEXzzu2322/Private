@@ -55,6 +55,10 @@ final class AccountStore: ObservableObject {
     private let libraryRefresh = PanelRefreshGate()
     private let sublistsRefresh = PanelRefreshGate()
     @Published private(set) var sublistsError: String?
+    /// Saved-album / followed-artist failures, kept apart so one side's
+    /// failure never brands the other side's empty list as failed.
+    @Published private(set) var savedAlbumsError: String?
+    @Published private(set) var followedArtistsError: String?
     @Published private(set) var libraryRevision = 0
     private var mutationRevision = 0
     private var pendingLikes = 0
@@ -292,6 +296,7 @@ final class AccountStore: ObservableObject {
     func refreshSublists(force: Bool = true) async {
         guard provider.supports(.collectionAlbums) || provider.supports(.collectionArtists), isLoggedIn else {
             likedAlbums = []; likedArtists = []
+            savedAlbumsError = nil; followedArtistsError = nil
             return
         }
         guard profileBinding == currentAuthenticationFingerprint else { return }
@@ -305,13 +310,27 @@ final class AccountStore: ObservableObject {
         let (albumResult, artistResult) = await (albums, artists)
         guard sublistsRefresh.accepts(ticket), scope == offlineScope else { return }
         let fetchedAlbums = try? albumResult.get(), fetchedArtists = try? artistResult.get()
-        success = fetchedAlbums != nil && fetchedArtists != nil
-        // An expired login says so; other failures keep the generic retry hint.
-        let errors: [Error?] = [albumResult.failure, artistResult.failure]
-        let expiredError = errors.compactMap { $0 }.first { ($0 as? PluginError)?.code == "auth-required" }
-        sublistsError = success ? nil : expiredError?.localizedDescription ?? String(localized: "收藏加载失败，请重试")
-        if !success {
-            let reason = errors.compactMap { $0.map(RunLog.describe) }.joined(separator: "；")
+        // A landed side (an empty list included) clears only its own
+        // error; a cancellation or an unsupported/empty collection is
+        // not a failure, and a real failure sets only its own side's.
+        func message(for failure: Error?) -> String? {
+            guard let failure, !(failure is CancellationError), (failure as? PluginError)?.code != "cancelled" else { return nil }
+            if case MusicProviderError.unsupported = failure { return nil }
+            if case MusicProviderError.missingTrack = failure { return nil }
+            // An expired login says so; other failures keep the generic retry hint.
+            return (failure as? PluginError)?.code == "auth-required"
+                ? failure.localizedDescription : String(localized: "收藏加载失败，请重试")
+        }
+        if fetchedAlbums != nil { savedAlbumsError = nil }
+        else if let error = message(for: albumResult.failure) { savedAlbumsError = error }
+        if fetchedArtists != nil { followedArtistsError = nil }
+        else if let error = message(for: artistResult.failure) { followedArtistsError = error }
+        success = savedAlbumsError == nil && followedArtistsError == nil
+            && fetchedAlbums != nil && fetchedArtists != nil
+        let errors = [albumResult.failure, artistResult.failure].compactMap { $0 }
+            .filter { message(for: $0) != nil }
+        if !errors.isEmpty {
+            let reason = errors.map(RunLog.describe).joined(separator: "；")
             RunLog.warning(.library, "收藏的专辑/歌手刷新失败：\(reason)")
         }
         likedAlbums = fetchedAlbums ?? likedAlbums
@@ -477,6 +496,7 @@ final class AccountStore: ObservableObject {
             libraryRefresh.invalidate(); sublistsRefresh.invalidate()
             SidebarResources.resetAccount()
             sublistsError = nil
+            savedAlbumsError = nil; followedArtistsError = nil
             libraryRevision += 1
             cancelPlaylistSync()
             likedTrackIDs = []

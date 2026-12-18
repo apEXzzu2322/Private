@@ -142,9 +142,22 @@ extension ScriptPlatform: PlatformSearching, PlatformLikedSongs, PlatformRecentP
 }
 
 extension ScriptPlatform: PlatformAlbumCollection, PlatformArtistFollowing {
+    /// A collection list the plugin answers `unsupported` or `not-found`
+    /// for is an empty collection, not a load failure: a platform without
+    /// saved albums has an empty list (as when the member is unregistered),
+    /// and some plugins report "nothing saved" that way instead of `[]`.
+    /// Real failures (network, auth, script, timeout…) still throw.
+    private func collectionList(_ member: String) async throws -> JSONValue? {
+        do {
+            return try await checked("library@1", member)
+        } catch MusicProviderError.unsupported, MusicProviderError.missingTrack {
+            RunLog.warning(.library, "\(provider.name) \(member) 返回 unsupported/not-found，按空收藏处理")
+            return nil
+        }
+    }
+
     func savedAlbums() async throws -> [AlbumSummary] {
-        guard has("library@1", "getUserAlbums") else { return [] }
-        let value = try await checked("library@1", "getUserAlbums")
+        guard has("library@1", "getUserAlbums"), let value = try await collectionList("getUserAlbums") else { return [] }
         return try store.registerProviderAlbums(PluginModels.albums(value, provider: provider), provider: provider)
     }
 
@@ -161,8 +174,7 @@ extension ScriptPlatform: PlatformAlbumCollection, PlatformArtistFollowing {
     }
 
     func followedArtists() async throws -> [ArtistSummary] {
-        guard has("library@1", "getFollowedArtists") else { return [] }
-        let value = try await checked("library@1", "getFollowedArtists")
+        guard has("library@1", "getFollowedArtists"), let value = try await collectionList("getFollowedArtists") else { return [] }
         return try store.registerFollowedArtists(PluginModels.artists(value, provider: provider), provider: provider)
     }
 

@@ -76,7 +76,10 @@ final class AggregateCollections: ObservableObject {
         let userID: String
         var albums: [AlbumSummary] = []
         var artists: [ArtistSummary] = []
-        var error: String?
+        /// Per side, so one side's failure never brands the other side's
+        /// (possibly empty) list as failed.
+        var albumError: String?
+        var artistError: String?
     }
 
     @Published private(set) var albums: [CollectedItem<AlbumSummary>] = []
@@ -89,8 +92,12 @@ final class AggregateCollections: ObservableObject {
 
     private init() {}
 
-    var failures: [(provider: MusicProvider, message: String)] {
-        mode.providers.compactMap { provider in libraries[provider]?.error.map { (provider, $0) } }
+    /// Failures of one side only: the albums page never shows an artist
+    /// failure (or the reverse) in place of its empty state.
+    func failures(albums: Bool) -> [(provider: MusicProvider, message: String)] {
+        mode.providers.compactMap { provider in
+            libraries[provider].flatMap { albums ? $0.albumError : $0.artistError }.map { (provider, $0) }
+        }
     }
 
     func isCollected(album id: Int) -> Bool {
@@ -153,8 +160,16 @@ final class AggregateCollections: ObservableObject {
         // AccountStore.refreshSublists does) and retry the failed
         // side once; an expired login and a cancellation (account
         // switch) are not retried.
+        // The plugin runtime reports a cancelled call as PluginError
+        // "cancelled", not CancellationError; both mean "did not settle".
+        func isCancellation(_ error: Error?) -> Bool {
+            error is CancellationError || (error as? PluginError)?.code == "cancelled"
+        }
         func isRetryable(_ error: Error?) -> Bool {
-            guard let error, !(error is CancellationError) else { return false }
+            guard let error, !isCancellation(error) else { return false }
+            // An empty/unsupported collection is not a failure to retry.
+            if case MusicProviderError.unsupported = error { return false }
+            if case MusicProviderError.missingTrack = error { return false }
             return (error as? PluginError)?.code != "auth-required"
         }
         var results = await fetch(albums: true, artists: true)
@@ -173,37 +188,53 @@ final class AggregateCollections: ObservableObject {
         }
         guard gate.accepts(ticket), mode.userID(of: provider) == userID else { return }
         var library = libraries[provider].flatMap { $0.userID == userID ? $0 : nil } ?? Library(userID: userID)
-        var failure: Error?
-        var gotSuccess = false
+        var albumFailure: Error?
+        var artistFailure: Error?
+        var albumsLanded = false
+        var artistsLanded = false
         switch results.0 {
-        case .success(let items): library.albums = items; gotSuccess = true
-        case .failure(let error): failure = error
+        case .success(let items): library.albums = items; albumsLanded = true
+        case .failure(let error): albumFailure = error
         case nil: break
         }
         switch results.1 {
-        case .success(let items): library.artists = items; gotSuccess = true
-        case .failure(let error): failure = failure ?? error
+        case .success(let items): library.artists = items; artistsLanded = true
+        case .failure(let error): artistFailure = error
         case nil: break
         }
-        if failure is CancellationError {
-            // An account switch cancelled one side; keep the side
-            // that did land instead of discarding both, and leave
-            // the gate unmarked so the next refresh completes it.
-            guard gotSuccess else { return }
-            library.error = nil
+        let sideFailures = [albumFailure, artistFailure].compactMap { $0 }
+        if !sideFailures.isEmpty, sideFailures.allSatisfy { isCancellation($0) } {
+            // An account switch cancelled a side; keep the side that did
+            // land (an empty list included) instead of discarding both,
+            // and leave the gate unmarked so the next refresh completes
+            // the cancelled side, whose previous list/error stay as-is.
+            guard albumsLanded || artistsLanded else { return }
+            if albumsLanded { library.albumError = nil }
+            if artistsLanded { library.artistError = nil }
             libraries[provider] = library
             await rebuild()
             return
         }
-        if let failure {
-            RunLog.warning(.library, "\(provider.name) 收藏加载失败：\(RunLog.describe(failure))")
+        // Each side settles on its own: a landed side (empty included)
+        // clears its error, a real failure sets only its own side's, and
+        // a cancelled side keeps its previous error until it settles.
+        func message(for failure: Error?) -> String? {
+            // An expired login says so; other failures keep the generic retry hint.
+            failure.map {
+                ($0 as? PluginError)?.code == "auth-required" ? $0.localizedDescription : String(localized: "收藏加载失败，请重试")
+            }
         }
-        // An expired login says so; other failures keep the generic retry hint.
-        library.error = failure.map {
-            ($0 as? PluginError)?.code == "auth-required" ? $0.localizedDescription : String(localized: "收藏加载失败，请重试")
+        if albumsLanded || results.0 == nil { library.albumError = nil }
+        else if !isCancellation(albumFailure) { library.albumError = message(for: albumFailure) }
+        if artistsLanded || results.1 == nil { library.artistError = nil }
+        else if !isCancellation(artistFailure) { library.artistError = message(for: artistFailure) }
+        for (side, failure) in [("专辑", albumFailure), ("歌手", artistFailure)] {
+            if let failure, !isCancellation(failure) {
+                RunLog.warning(.library, "\(provider.name) 收藏\(side)加载失败：\(RunLog.describe(failure))")
+            }
         }
         libraries[provider] = library
-        success = failure == nil
+        success = sideFailures.isEmpty
         await rebuild()
     }
 

@@ -72,6 +72,13 @@ struct CollectionsView: View {
 
     private var albums: [CollectedItem<AlbumSummary>] { page.filtered(collections.albums) }
     private var artists: [CollectedItem<ArtistSummary>] { page.filtered(collections.artists) }
+    /// Only this tab's failures, and only the filtered platform's when one
+    /// is picked: another side/platform failing must not replace this
+    /// list's empty state with a failure.
+    private var relevantFailures: [(provider: MusicProvider, message: String)] {
+        collections.failures(albums: page.tab == .albums)
+            .filter { page.platform == nil || page.platform == $0.provider }
+    }
     private var isEmpty: Bool { collections.albums.isEmpty && collections.artists.isEmpty }
     private var isLoading: Bool { isEmpty && (!hasLoaded || !collections.loadingProviders.isEmpty) }
 
@@ -185,7 +192,7 @@ struct CollectionsView: View {
             switch page.tab {
             case .albums:
                 if albums.isEmpty {
-                    if collections.failures.isEmpty {
+                    if relevantFailures.isEmpty {
                         EmptyStateView(icon: "square.stack", title: "还没有收藏专辑")
                             .frame(maxWidth: .infinity, minHeight: 300)
                     }
@@ -194,7 +201,7 @@ struct CollectionsView: View {
                 }
             case .artists:
                 if artists.isEmpty {
-                    if collections.failures.isEmpty {
+                    if relevantFailures.isEmpty {
                         EmptyStateView(icon: "music.microphone", title: "还没有关注歌手")
                             .frame(maxWidth: .infinity, minHeight: 300)
                     }
@@ -264,7 +271,7 @@ struct CollectionsView: View {
     }
 
     private var failures: some View {
-        ForEach(collections.failures, id: \.provider) { failure in
+        ForEach(relevantFailures, id: \.provider) { failure in
             HStack(spacing: Theme.Spacing.small) {
                 PlatformMark(provider: failure.provider, size: 20).foregroundStyle(.secondary)
                 Text(failure.message).lineLimit(2).foregroundStyle(.secondary)
@@ -335,8 +342,8 @@ struct LibrarySectionView: View {
             VStack(spacing: Theme.Spacing.section) {
                 if isLoading && isEmpty {
                     MusicLibraryCardLoadingView()
-                } else if let error = account.sublistsError, isEmpty,
-                          section == .albums || section == .artists {
+                } else if let error = section == .albums ? account.savedAlbumsError : account.followedArtistsError,
+                          isEmpty, section == .albums || section == .artists {
                     ErrorStateView(message: error) { Task { await refresh(force: true) } }
                 } else if isEmpty {
                     EmptyStateView(icon: "square.stack", title: "暂无内容")
