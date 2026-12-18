@@ -26,22 +26,36 @@ private struct PageVisibilityObserver: ViewModifier {
     @Environment(\.isMainTabVisible) private var isMainTabVisible
     @Environment(\.tabVisibility) private var tabVisibility
     @State private var wideVisible = true
+    @State private var lastReported: Bool?
     let action: (Bool) -> Void
+
+    /// Reports only on change. The publisher below is recreated on
+    /// every body pass and replays its current value on resubscribe
+    /// (`Just(true)` on iPhone, the subject on wide windows); writing
+    /// the same `@State` back invalidated the leaf, whose redraw
+    /// resubscribed and replayed again — a main-thread self-trigger
+    /// loop that froze the app wherever a leaf (playing indicator,
+    /// skeleton, download arc, status dot) was mounted.
+    private func report(_ visible: Bool) {
+        guard visible != lastReported else { return }
+        lastReported = visible
+        action(visible)
+    }
 
     func body(content: Content) -> some View {
         content
             .onReceive(tabVisibility?.isVisible.eraseToAnyPublisher()
                        ?? Just(true).eraseToAnyPublisher()) { visible in
-                wideVisible = visible
-                action(visible && isMainTabVisible)
+                if visible != wideVisible { wideVisible = visible }
+                report(visible && isMainTabVisible)
             }
             .onChange(of: isMainTabVisible) { visible in
-                action(visible && wideVisible)
+                report(visible && wideVisible)
             }
             .onAppear {
                 let visible = tabVisibility?.isVisible.value ?? true
-                wideVisible = visible
-                action(visible && isMainTabVisible)
+                if visible != wideVisible { wideVisible = visible }
+                report(visible && isMainTabVisible)
             }
     }
 }

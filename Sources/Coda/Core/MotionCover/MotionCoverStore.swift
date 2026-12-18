@@ -32,7 +32,7 @@ final class MotionCoverStore {
     /// Files already proven structurally valid, keyed by path with the
     /// size/mtime they were proven at. `cachedFile` runs during rendering;
     /// re-opening and walking box headers every time was main-thread IO.
-    private var validatedFiles: [String: (size: Int64, modified: Date)] = [:]
+    private var validatedFiles: [String: (size: Int64, modified: Date, valid: Bool)] = [:]
     private var generation = 0
 
     init(directory: URL = CodaPaths.motionCovers, fetcher: MotionCoverFetcher = .init(), now: @escaping () -> Date = Date.init) {
@@ -138,17 +138,16 @@ final class MotionCoverStore {
         let modified = attributes?[.modificationDate] as? Date
         if let size, let modified, let proven = validatedFiles[url.path],
            proven.size == size, proven.modified == modified {
-            return url
+            return proven.valid ? url : nil
         }
-        guard Self.isValidVideoFile(at: url) else {
-            validatedFiles[url.path] = nil
-            return nil
-        }
+        // Cache failures too: a corrupt/truncated file otherwise gets
+        // re-walked synchronously on the main thread on every render.
+        let valid = Self.isValidVideoFile(at: url)
         if let size, let modified {
             if validatedFiles.count > 512 { validatedFiles.removeAll() }
-            validatedFiles[url.path] = (size, modified)
+            validatedFiles[url.path] = (size, modified, valid)
         }
-        return url
+        return valid ? url : nil
     }
 
     /// Whether the file is a structurally complete MP4: top-level
