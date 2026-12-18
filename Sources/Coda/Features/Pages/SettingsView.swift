@@ -209,8 +209,6 @@ private struct GeneralSettingsPage: View {
                 if settings.showDesktopLyrics {
                     Toggle("桌面歌词水平居中", isOn: $settings.desktopLyricsCentered)
                 }
-            } footer: {
-                Text("在屏幕上悬浮显示当前歌词，可拖动调整位置")
             }
             StudioTuningSettingsSection()
         }
@@ -219,10 +217,10 @@ private struct GeneralSettingsPage: View {
         SettingsPageForm {
             Section { themePicker }
             Section {
-                toggle("播放页常亮", detail: "停留在播放页时屏幕不会自动锁定", isOn: $settings.keepNowPlayingAwake)
-                toggle("允许与其他应用同时播放", detail: "锁屏、控制中心与车载将不显示播放的歌曲", isOn: $settings.mixWithOtherApps)
+                Toggle("播放页常亮", isOn: $settings.keepNowPlayingAwake)
+                Toggle("允许与其他应用同时播放", isOn: $settings.mixWithOtherApps)
                 if UIDevice.current.userInterfaceIdiom == .phone {
-                    toggle("摇一摇切换横竖屏", detail: "开启系统竖排方向锁定时也可切换", isOn: $settings.shakeToRotate)
+                    Toggle("摇一摇切换横竖屏", isOn: $settings.shakeToRotate)
                 }
             }
             StudioTuningSettingsSection()
@@ -234,13 +232,11 @@ private struct GeneralSettingsPage: View {
             if UIDevice.current.userInterfaceIdiom == .phone {
                 Section {
                     if #available(iOS 26.0, *) {
-                        toggle("锁屏全屏封面", detail: "iOS 26 锁屏全屏显示封面：有动态封面时优先用动态的，没有时把静态封面生成全屏图", isOn: $settings.lockScreenFullScreenArtworkEnabled)
+                        Toggle("锁屏全屏封面", isOn: $settings.lockScreenFullScreenArtworkEnabled)
                     }
-                    toggle("动态封面", detail: "用歌名、歌手与专辑名在 Apple Music 网页匹配动态封面，在播放页大封面中全屏显示", isOn: $settings.motionCoverEnabled)
+                    Toggle("动态封面", isOn: $settings.motionCoverEnabled)
                 } header: {
                     Text("封面")
-                } footer: {
-                    Text("每张专辑的动态视频约 10 MB，仅下载一次，低数据模式下不下载。匹配不到时显示静态封面。")
                 }
             }
         }
@@ -255,21 +251,6 @@ private struct GeneralSettingsPage: View {
             }
         }
     }
-
-    #if os(iOS)
-    private func toggle(_ title: LocalizedStringKey, detail: LocalizedStringKey, isOn: Binding<Bool>) -> some View {
-        Toggle(isOn: isOn) {
-            VStack(alignment: .leading, spacing: Theme.Spacing.tight) {
-                Text(title)
-                Text(detail)
-                    .font(Theme.Typography.caption)
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .accessibilityLabel(title)
-        .accessibilityHint(detail)
-    }
-    #endif
 }
 
 private struct AudioAndCacheSettingsPage: View {
