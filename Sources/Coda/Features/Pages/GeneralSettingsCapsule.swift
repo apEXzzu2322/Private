@@ -616,10 +616,26 @@ struct GeneralCapsuleEntryRow: View {
 struct GeneralCoverMenuRow: View {
     @EnvironmentObject private var settings: SettingsManager
 
+    /// 入口右侧当前状态，与主题显示当前预设同款（红色值 + 上下箭头）：
+    /// 两开关都开「全屏+动态」，只开一个显示那个，都关「关闭」。
+    /// 锁屏全屏是 iOS 26 功能，低版本菜单里没有该开关，状态不计入。
+    private var statusText: String {
+        var fullScreen = false
+        if #available(iOS 26.0, *) {
+            fullScreen = settings.lockScreenFullScreenArtworkEnabled
+        }
+        switch (fullScreen, settings.motionCoverEnabled) {
+        case (true, true): return "全屏+动态"
+        case (true, false): return "全屏"
+        case (false, true): return "动态"
+        case (false, false): return "关闭"
+        }
+    }
+
     var body: some View {
-        // 标题在 Menu 外、Menu 标签只剩右侧箭头区：
+        // 标题在 Menu 外、Menu 标签只剩右侧状态+箭头区：
         // 系统按标签 frame 锚定弹窗，标签占满整行时弹窗居中，
-        // 收窄到箭头处后与主题 Picker 一样靠右原地打开。
+        // 收窄到右侧后与主题 Picker 一样靠右原地打开。
         HStack(spacing: Theme.Spacing.control) {
             Text("封面")
                 .foregroundStyle(.primary)
@@ -633,19 +649,26 @@ struct GeneralCoverMenuRow: View {
                 Toggle("动态封面", isOn: $settings.motionCoverEnabled)
                     .tint(Theme.accent)
             } label: {
-                // palette 渲染不受 Menu tint 覆盖，箭头保持红色；
-                // 宽点击区靠右对齐，锚点仍落在箭头处。
-                Image(systemName: "chevron.up.chevron.down")
-                    .font(.system(size: 13, weight: .semibold))
-                    .symbolRenderingMode(.palette)
-                    .foregroundStyle(Theme.accent)
-                    .frame(width: 56, alignment: .trailing)
-                    .contentShape(Rectangle())
-                    .accessibilityHidden(true)
+                // 当前状态 + 箭头同在标签里，与主题 Picker 的值+箭头同款；
+                // palette 渲染不受 Menu tint 覆盖，状态与箭头保持红色，
+                // 锚点仍落在右侧状态区，弹窗靠右原地打开。
+                HStack(spacing: 6) {
+                    Text(statusText)
+                        .foregroundStyle(Theme.accent)
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.system(size: 13, weight: .semibold))
+                        .symbolRenderingMode(.palette)
+                        .foregroundStyle(Theme.accent)
+                }
+                // 状态文字短（如「关闭」）时点击区不小于原来的 56。
+                .frame(minWidth: 56, alignment: .trailing)
+                .contentShape(Rectangle())
+                .accessibilityHidden(true)
             }
             .menuIndicator(.hidden)
             .accessibilityIdentifier("generalEntryCover")
             .accessibilityLabel("封面")
+            .accessibilityValue(statusText)
             .accessibilityHint("打开封面选项菜单")
         }
     }
