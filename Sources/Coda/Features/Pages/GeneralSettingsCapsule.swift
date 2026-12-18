@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// 「通用」页胶囊精简：通用页只剩主题/播放/音效/AI 分轨/封面五个入口行，
+// 「通用」页胶囊精简：主题保持原 Picker 行，播放/音效/AI 分轨/封面四个入口行，
 // 点开后全部进底部胶囊大卡（背景是原界面的毛玻璃、不变暗，深浅色随系统
 // material 自适应）。呈现层从原「高级调节大卡」泛化而来，macOS 外观页的
 // 高级调节也走同一呈现层，原表单与功能不动。AI 分轨已接完整管线
@@ -7,10 +7,9 @@
 // 未注入的构建里明确显示不可用，不假装可用。
 import SwiftUI
 
-// MARK: - 通用页五个入口
+// MARK: - 通用页胶囊入口
 
 enum GeneralCapsuleKind: Hashable {
-    case theme
     case playback
     case sound
     case aiStems
@@ -18,7 +17,6 @@ enum GeneralCapsuleKind: Hashable {
 
     var title: LocalizedStringKey {
         switch self {
-        case .theme: return "主题"
         case .playback: return "播放"
         case .sound: return "音效"
         case .aiStems: return "AI 分轨"
@@ -28,7 +26,6 @@ enum GeneralCapsuleKind: Hashable {
 
     var systemImage: String {
         switch self {
-        case .theme: return "paintbrush"
         case .playback: return "play.circle"
         case .sound: return "slider.horizontal.3"
         case .aiStems: return "waveform"
@@ -40,7 +37,6 @@ enum GeneralCapsuleKind: Hashable {
     /// 大字号/横屏时内容在胶囊内部滚动，不裁切功能。
     var heightFraction: CGFloat {
         switch self {
-        case .theme: return 0.32
         case .playback: return 0.46
         // 音效收起高级调节时按此比例，高级展开时页面层升到 0.88，
         // 胶囊随展开/收缩弹性长高/变矮，不留大片空玻璃。
@@ -52,7 +48,6 @@ enum GeneralCapsuleKind: Hashable {
 
     var minHeight: CGFloat {
         switch self {
-        case .theme: return 220
         case .playback: return 300
         case .sound: return 320
         case .aiStems: return 520
@@ -62,7 +57,6 @@ enum GeneralCapsuleKind: Hashable {
 
     var accessibilityID: String {
         switch self {
-        case .theme: return "generalCapsuleTheme"
         case .playback: return "generalCapsulePlayback"
         case .sound: return "generalCapsuleSound"
         case .aiStems: return "generalCapsuleAIStems"
@@ -72,7 +66,6 @@ enum GeneralCapsuleKind: Hashable {
 
     var entryAccessibilityID: String {
         switch self {
-        case .theme: return "generalEntryTheme"
         case .playback: return "generalEntryPlayback"
         case .sound: return "generalEntrySound"
         case .aiStems: return "generalEntryAIStems"
@@ -348,12 +341,11 @@ struct BottomCapsulePresentation<Item: Hashable, CardContent: View>: ViewModifie
 #if os(iOS)
 // MARK: - 通用页入口行与胶囊内容（iOS）
 
-/// 通用页的一个入口行：图标 + 标题 + 当前状态（主题/音效）+ 箭头，
+/// 通用页的一个入口行：图标 + 标题 + 当前状态（音效）+ 箭头，
 /// 点开对应底部胶囊。字体与箭头沿用原高级调节行原值。
 struct GeneralCapsuleEntryRow: View {
     let kind: GeneralCapsuleKind
     @Binding var presented: GeneralCapsuleKind?
-    @EnvironmentObject private var settings: SettingsManager
 
     var body: some View {
         Button {
@@ -362,7 +354,7 @@ struct GeneralCapsuleEntryRow: View {
         } label: {
             HStack(spacing: Theme.Spacing.control) {
                 Image(systemName: kind.systemImage)
-                    .foregroundStyle(Theme.accent)
+                    .foregroundStyle(.primary)
                     .frame(width: 24, alignment: .center)
                     .accessibilityHidden(true)
                 Text(kind.title)
@@ -377,6 +369,10 @@ struct GeneralCapsuleEntryRow: View {
             }
             .contentShape(Rectangle())
         }
+        // 入口是导航行不是动作按钮：plain 样式避免全局红色 tint
+        // 把标题/图标/状态/箭头整行染红；颜色在 label 内显式定：
+        // 标题图标 primary、状态与箭头 secondary，只有选项值才红。
+        .buttonStyle(.plain)
         .accessibilityIdentifier(kind.entryAccessibilityID)
         .accessibilityValue(presented == kind ? "已打开" : "未打开")
         .accessibilityHint("打开底部胶囊")
@@ -385,10 +381,6 @@ struct GeneralCapsuleEntryRow: View {
     @ViewBuilder
     private var status: some View {
         switch kind {
-        case .theme:
-            Text(settings.appearance.displayName)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
         case .sound:
             GeneralSoundEntryStatus()
         case .playback, .aiStems, .cover:
@@ -423,27 +415,11 @@ struct GeneralCapsuleContent: View {
 
     var body: some View {
         switch kind {
-        case .theme: GeneralThemeCapsuleContent()
         case .playback: GeneralPlaybackCapsuleContent()
         case .sound: StudioTuningCapsuleContent(advancedExpanded: $soundAdvancedExpanded)
         case .aiStems: GeneralAIStemsCapsuleContent()
         case .cover: GeneralCoverCapsuleContent()
         }
-    }
-}
-
-private struct GeneralThemeCapsuleContent: View {
-    @EnvironmentObject private var settings: SettingsManager
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: Theme.Spacing.component) {
-            GeneralCapsulePickerRow("主题", selection: $settings.appearance) {
-                ForEach(AppAppearance.allCases) { appearance in
-                    Text(appearance.displayName).tag(appearance)
-                }
-            }
-        }
-        .capsuleContentPadding()
     }
 }
 
