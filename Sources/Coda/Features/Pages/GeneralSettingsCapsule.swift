@@ -441,14 +441,10 @@ struct GeneralCoverMenuRow: View {
     @EnvironmentObject private var settings: SettingsManager
 
     var body: some View {
-        // 图标标题在 Menu 外、Menu 标签只剩右侧箭头区：
+        // 标题在 Menu 外、Menu 标签只剩右侧箭头区：
         // 系统按标签 frame 锚定弹窗，标签占满整行时弹窗居中，
         // 收窄到箭头处后与主题 Picker 一样靠右原地打开。
         HStack(spacing: Theme.Spacing.control) {
-            Image(systemName: "photo")
-                .foregroundStyle(.primary)
-                .frame(width: 24, alignment: .center)
-                .accessibilityHidden(true)
             Text("封面")
                 .foregroundStyle(.primary)
                 .layoutPriority(1)
