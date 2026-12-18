@@ -72,8 +72,9 @@ struct SettingsView: View {
                 SettingsPageLink(page: .playback, title: "播放设置", systemImage: "play.circle")
             }
 
-            // 同步设置与通用平行、不同组（剪贴板 + iCloud）。
+            // 存储空间与同步设置同组，存储在前。
             Section {
+                SettingsPageLink(page: .storage, title: "存储空间", systemImage: "internaldrive")
                 SyncSettingsOverviewLink()
             }
             #else
@@ -86,9 +87,6 @@ struct SettingsView: View {
             // 最后一组：Coda 头部打头，漏掉的都在这里。
             Section {
                 SettingsCodaHeader()
-                #if os(iOS)
-                SettingsPageLink(page: .storage, title: "存储空间", systemImage: "internaldrive")
-                #endif
                 SettingsPageLink(page: .runLog, title: "运行日志", systemImage: "list.bullet.rectangle")
                 SettingsPageLink(page: .about, title: "关于", systemImage: "info.circle")
             }
