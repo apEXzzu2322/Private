@@ -124,7 +124,7 @@ struct StudioTuningAdvancedPresentation<CardContent: View>: ViewModifier {
             dismiss()
         } label: {
             backdropFill
-                .opacity(1 - min(max(dragOffset, 0) / 500, 0.5))
+                .opacity(1 - Double(min(max(dragOffset, 0) / 500, 0.5)))
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

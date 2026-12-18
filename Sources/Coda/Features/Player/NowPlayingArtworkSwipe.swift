@@ -923,12 +923,12 @@ struct ArtworkSwipeCardsLayer<Current: View>: View {
             currentBaseScale: currentBaseScale,
             motionCoverReady: motionCoverReady,
             stillSuppressed: stillSuppressed,
+            presentationBox: model,
+            outgoingBlursWithoutHeading: model.frozen.map { $0.incoming == nil } ?? false,
             previousMotionKnown: previousMotionKnown,
             nextMotionKnown: nextMotionKnown,
             stillOverrideProgress: model.frozen == nil ? stillOverrideProgress : nil,
-            stillOverrideFadesOut: stillOverrideFadesOut,
-            presentationBox: model,
-            outgoingBlursWithoutHeading: model.frozen.map { $0.incoming == nil } ?? false
+            stillOverrideFadesOut: stillOverrideFadesOut
         ) {
             if let frozenCurrent = model.frozen?.current {
                 ArtworkSwipeSnapshotCard(snapshot: frozenCurrent, cardSize: cardSize,
