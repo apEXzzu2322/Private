@@ -607,14 +607,11 @@ struct SearchView: View {
     private var keywordChips: some View {
         ZStack(alignment: .leading) {
             // An invisible chip sizes the row while no keywords are shown.
-            Button("热搜") {}.buttonStyle(.bordered).hidden()
+            keywordChip("热搜") {}.hidden()
             ScenePreservingScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 12) {
                     ForEach(searchKeywords, id: \.self) { keyword in
-                        Button { applyKeyword(keyword) } label: {
-                            Text(keyword).frame(minWidth: 52)
-                        }
-                        .buttonStyle(.bordered)
+                        keywordChip(keyword) { applyKeyword(keyword) }
                     }
                 }
                 .padding(.horizontal, Theme.Layout.contentInset)
@@ -622,6 +619,27 @@ struct SearchView: View {
         }
         .fixedSize(horizontal: false, vertical: true)
         .animation(.easeOut(duration: 0.2), value: searchKeywords)
+    }
+
+    /// Black-and-white liquid-glass capsule, matching the search
+    /// field above it. The system bordered style tinted these
+    /// chips accent-red on a pink fill; the reference look is
+    /// primary text on clear glass. `contentShape` keeps the
+    /// whole capsule tappable where the legacy glass background
+    /// takes no hits (iOS 16-25).
+    private func keywordChip(_ keyword: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(keyword)
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .frame(minWidth: 28)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .background { Color.clear.compatGlass(in: Capsule()) }
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
     }
 
     private func resultsSource(aggregating: Bool) -> SearchKindRoute.Source {

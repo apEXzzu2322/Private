@@ -1,5 +1,17 @@
 import SwiftUI
 
+/// Explore-only rhythm, aligned to the reference layout: smaller
+/// 155pt covers with two-line titles, compact capsules and tighter
+/// section spacing than the home shelves. Kept local so the
+/// recommendation page keeps its 178pt cards and wider rhythm.
+private enum ExploreLayout {
+    static let sectionSpacing: CGFloat = 20
+    static let headerSpacing: CGFloat = 12
+    static let headerHeight: CGFloat = 32
+    static let coverSize: CGFloat = 155
+    static let capsuleSpacing: CGFloat = 10
+}
+
 /// Dedicated Explore tab root: every enabled platform's charts and curated playlist shelves.
 struct ExploreView: View {
     private var phoneLayout = PhonePageLayout()
@@ -41,12 +53,12 @@ struct ExploreShelves: View {
 
     var body: some View {
         let categories = catalog.categories.exploreCategories(in: section)
-        PageSectionStack(spacing: HomeLayout.sectionSpacing) {
+        PageSectionStack(spacing: ExploreLayout.sectionSpacing) {
             capsuleRow
-                .pageSection(kind: "explore-capsules", estimatedHeight: 44)
+                .pageSection(kind: "explore-capsules", estimatedHeight: 34)
             ForEach(categories) { category in
                 ExploreCategoryShelf(category: category)
-                    .pageSection(kind: "explore-category", estimatedHeight: 300)
+                    .pageSection(kind: "explore-category", estimatedHeight: 260)
                     .transition(.opacity)
             }
             if categories.isEmpty, section != .featured {
@@ -76,7 +88,7 @@ struct ExploreShelves: View {
     }
 
     private var capsuleRow: some View {
-        HStack(spacing: Theme.Spacing.control) {
+        HStack(spacing: ExploreLayout.capsuleSpacing) {
             ForEach(ExploreSection.allCases) { capsule in
                 capsuleButton(capsule)
             }
@@ -94,14 +106,14 @@ struct ExploreShelves: View {
             section = capsule
         } label: {
             Text(capsule.title)
-                .font(Theme.Typography.body.weight(selected ? .semibold : .medium))
+                .font(.footnote.weight(selected ? .semibold : .medium))
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
                 .foregroundStyle(selected
                     ? (colorScheme == .dark ? Color.black : Color.white)
                     : Color.primary)
-                .padding(.horizontal, 20)
-                .padding(.vertical, 11)
+                .padding(.horizontal, 15)
+                .padding(.vertical, 8)
                 .background {
                     ZStack {
                         Color.clear.compatGlass(in: Capsule())
@@ -127,7 +139,7 @@ private struct ExploreRadiosSection: View {
     @Environment(\.openDestination) private var openDestination
 
     var body: some View {
-        VStack(alignment: .leading, spacing: HomeLayout.sectionSpacing) {
+        VStack(alignment: .leading, spacing: ExploreLayout.sectionSpacing) {
             ForEach(homeModel.homes) { home in
                 ExploreProviderRadioShelf(home: home)
             }
@@ -151,17 +163,17 @@ private struct ExploreProviderRadioShelf: View {
     var body: some View {
         let radios = home.playlists(in: .radios)
         if !radios.isEmpty {
-            VStack(alignment: .leading, spacing: HomeLayout.headerSpacing) {
+            VStack(alignment: .leading, spacing: ExploreLayout.headerSpacing) {
                 AggregateSectionHeader(provider: home.provider, title: home.provider.homeTitle(for: .radios)) {
                     openDestination(.aggregate(.discovery(home.provider, .radios)))
                 }
-                HomeCoverShelf(items: radios, cardWidth: HomeLayout.coverSize, rows: 1) { playlist in
+                HomeCoverShelf(items: radios, cardWidth: ExploreLayout.coverSize, rows: 1) { playlist in
                     NavigationLink(value: Destination.playlist(playlist.id)) {
                         PlaylistCoverCard(playlist: playlist,
                                           subtitle: playlist.copywriter ?? playlist.creator?.nickname,
-                                          size: HomeLayout.coverSize,
+                                          size: ExploreLayout.coverSize,
                                           cornerRadius: HomeLayout.coverCornerRadius,
-                                          badge: home.provider) {
+                                          badge: home.provider, titleLineLimit: 2) {
                             Task { await ExplorePlayback.play(playlist) }
                         }
                     }
@@ -211,8 +223,7 @@ private struct ExploreCategoryShelf: View {
         model = .shared(category.title)
     }
 
-    /// Same cover size as the home shelves and radar cards.
-    private var cardWidth: CGFloat { HomeLayout.coverSize }
+    private var cardWidth: CGFloat { ExploreLayout.coverSize }
 
     /// Empty and not yet answered — including the first frame
     /// before the entry task runs (`isLoading` still false) and a
@@ -224,11 +235,11 @@ private struct ExploreCategoryShelf: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: HomeLayout.headerSpacing) {
+        VStack(alignment: .leading, spacing: ExploreLayout.headerSpacing) {
             SectionHeader(title: LocalizedStringKey(category.title), action: {
                 openDestination(.exploreCategory(category.title))
             })
-                .frame(maxWidth: .infinity, minHeight: HomeLayout.headerHeight, alignment: .leading)
+                .frame(maxWidth: .infinity, minHeight: ExploreLayout.headerHeight, alignment: .leading)
                 .padding(.horizontal, phoneLayout.contentInset)
 
             if showsSkeleton {
@@ -253,7 +264,8 @@ private struct ExploreCategoryShelf: View {
                         PlaylistCoverCard(playlist: item.playlist,
                                           subtitle: category.title == "电台" ? item.playlist.copywriter ?? item.playlist.creator?.nickname : nil,
                                           size: cardWidth,
-                                          cornerRadius: HomeLayout.coverCornerRadius, badge: item.provider) {
+                                          cornerRadius: HomeLayout.coverCornerRadius, badge: item.provider,
+                                          titleLineLimit: 2) {
                             Task { await ExplorePlayback.play(item.playlist) }
                         }
                     }
@@ -319,7 +331,7 @@ private struct ExploreShelfSkeleton: View {
         .accessibilityHidden(true)
     }
 
-    /// Cover plus the reserved one-line title (and the 电台
+    /// Cover plus the reserved two-line title (and the 电台
     /// subtitle line), mirroring `CoverCardBody`'s spacing.
     private var card: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.small) {
@@ -327,7 +339,7 @@ private struct ExploreShelfSkeleton: View {
                   cornerRadius: HomeLayout.coverCornerRadius)
             VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
                 block(width: cardWidth * 0.8, height: 14, cornerRadius: 4)
-                    .frame(height: 20, alignment: .leading)
+                    .frame(height: 40, alignment: .topLeading)
                 if showsSubtitle {
                     block(width: cardWidth * 0.55, height: 11, cornerRadius: 4)
                         .frame(height: 18, alignment: .leading)
