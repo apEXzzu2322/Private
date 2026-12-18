@@ -237,9 +237,12 @@ private struct GeneralSettingsPage: View {
         // 封面两开关只在 iPhone 上有效，入口条件与原封面 Section
         // 一致，iPad 上不出现无效入口。
         SettingsPageForm {
+            // 主题 + 播放一组，音效 + AI 分轨 + 封面一组。
             Section {
                 themePicker
                 GeneralCapsuleEntryRow(kind: .playback, presented: $presentedCapsule)
+            }
+            Section {
                 GeneralCapsuleEntryRow(kind: .sound, presented: $presentedCapsule)
                 GeneralCapsuleEntryRow(kind: .aiStems, presented: $presentedCapsule)
                 if UIDevice.current.userInterfaceIdiom == .phone {
