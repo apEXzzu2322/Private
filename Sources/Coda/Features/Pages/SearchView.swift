@@ -344,6 +344,10 @@ struct SearchView: View {
     @EnvironmentObject private var account: AccountStore
     @State private var searchText: String = ""
     @State private var searchKeywords: [String] = []
+    /// Last hot keywords loaded for an empty field, per provider.
+    /// Re-entering the tab restores these at once instead of clearing
+    /// the chips and reloading them (appear → hide → appear flicker).
+    @State private var hotKeywords: [MusicProvider: [String]] = [:]
     @FocusState private var searchFocused: Bool
     @Binding private var focusRequested: Bool
     /// Bumped by the tab bar each time the search tab is entered from another
@@ -409,16 +413,39 @@ struct SearchView: View {
         .appTabRootNavigationTitle(String(localized: "搜索"))
         .onChange(of: mode.searchProviders) { session.platformsChanged(to: $0) }
         .task(id: "\(MusicProviderContext.shared.current.rawValue):keywords:\(searchText)") {
-            searchKeywords = []
             let provider = MusicProviderContext.shared.current
             let keyword = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard provider.supports(.searchSuggestions) else { return }
+            guard provider.supports(.searchSuggestions) else {
+                searchKeywords = []
+                return
+            }
+            // Never blank the row while loading: an empty field shows
+            // the cached hot keywords immediately, and typing keeps
+            // the previous suggestions until the new ones replace
+            // them in one swap. Clearing first made the chips
+            // appear, hide, then appear again on every tab entry
+            // and every keystroke.
+            if keyword.isEmpty {
+                let cached = hotKeywords[provider] ?? []
+                if searchKeywords != cached { searchKeywords = cached }
+            }
             do {
                 try await Task.sleep(for: .milliseconds(250))
-                let items = try await SearchKeywords.load(provider: provider, keyword: keyword)
+                let loaded = try await SearchKeywords.load(provider: provider, keyword: keyword)
                 guard !Task.isCancelled, keyword == searchText.trimmingCharacters(in: .whitespacesAndNewlines) else { return }
-                searchKeywords = Array(items.filter { $0 != keyword }.prefix(8))
-            } catch { }
+                let items = SearchKeywords.unique(loaded, excluding: keyword, limit: 8)
+                if keyword.isEmpty {
+                    hotKeywords[provider] = items
+                }
+                if searchKeywords != items { searchKeywords = items }
+            } catch {
+                // A cancelled task is a newer keyword taking over;
+                // only a real failure for the current keyword clears
+                // stale suggestions. Hot keywords keep their cache.
+                guard !Task.isCancelled, keyword == searchText.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !keyword.isEmpty else { return }
+                searchKeywords = []
+            }
         }
     }
 
@@ -428,7 +455,10 @@ struct SearchView: View {
     /// token, so those keep the current search.
     private func resetToInitialState() {
         searchFocused = false
-        searchKeywords = []
+        // Back to the cached hot keywords in one swap, not via an
+        // empty row: clearing here and reloading in the task above
+        // was the appear → hide → appear flicker on tab entry.
+        searchKeywords = hotKeywords[MusicProviderContext.shared.current] ?? []
         if !searchText.isEmpty { searchText = "" }
         session.resetToInitial()
     }
