@@ -8,8 +8,6 @@ struct AboutSections: View {
 
     var body: some View {
         Section {
-            AboutHeader(info: info)
-
             Group {
                 LabeledContent { Text(info.version) } label: { Label("版本", systemImage: "number") }
                 LabeledContent { Text(info.build) } label: { Label("构建号", systemImage: "hammer") }
@@ -88,8 +86,10 @@ private struct AboutUpdateRows: View {
     }
 }
 
-private struct AboutHeader: View {
-    let info: AppAboutInfo
+/// Coda 头部：设置最后一组打头（原关于页头部拉出来），
+/// logo 是当前音乐图标，随深浅主题切换。
+struct SettingsCodaHeader: View {
+    private let info = AppAboutInfo()
 
     var body: some View {
         VStack(spacing: 10) {
@@ -118,35 +118,14 @@ struct AppIconImage: View {
             .resizable()
             .scaledToFit()
         #else
-        if let icon = Self.primaryIcon {
-            Image(uiImage: icon)
-                .resizable()
-                .scaledToFit()
-                .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-        } else {
-            Image(systemName: "music.note")
-                .resizable()
-                .scaledToFit()
-                .foregroundStyle(.tint)
-        }
+        // CodaLogo 带深色变体，Image 按当前 colorScheme 取图，
+        // 深浅主题切换时 logo 跟着换（静态 UIImage 缓存不会）。
+        Image("CodaLogo")
+            .resizable()
+            .scaledToFit()
+            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
         #endif
     }
-
-    #if os(iOS)
-    private static let primaryIcon: UIImage? = {
-        if let logo = UIImage(named: "CodaLogo") {
-            return logo
-        }
-        for key in ["CFBundleIcons", "CFBundleIcons~ipad"] {
-            guard let icons = Bundle.main.object(forInfoDictionaryKey: key) as? [String: Any],
-                  let primary = icons["CFBundlePrimaryIcon"] as? [String: Any],
-                  let name = (primary["CFBundleIconFiles"] as? [String])?.last,
-                  let image = UIImage(named: name) else { continue }
-            return image
-        }
-        return nil
-    }()
-    #endif
 }
 
 private struct AboutLinkRow: View {

@@ -1,12 +1,22 @@
 {
-  "images": [
+  "images" : [
     {
-      "filename": "CodaLogo.png",
-      "idiom": "universal"
+      "filename" : "CodaLogo.png",
+      "idiom" : "universal"
+    },
+    {
+      "appearances" : [
+        {
+          "appearance" : "luminosity",
+          "value" : "dark"
+        }
+      ],
+      "filename" : "CodaLogo-Dark.png",
+      "idiom" : "universal"
     }
   ],
-  "info": {
-    "author": "xcode",
-    "version": 1
+  "info" : {
+    "author" : "xcode",
+    "version" : 1
   }
 }
