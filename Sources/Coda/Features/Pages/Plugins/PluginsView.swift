@@ -135,13 +135,6 @@ enum FoldedPluginCategory: Hashable {
         }
     }
 
-    var systemImage: String {
-        switch self {
-        case .matchOnly: return "arrow.triangle.branch"
-        case .disabled: return "pause.circle"
-        }
-    }
-
     var emptyText: LocalizedStringKey {
         switch self {
         case .matchOnly: return "没有只用于匹配的官方源"
@@ -282,17 +275,13 @@ struct SourceManagementView: View {
         }
     }
 
-    /// 折叠类入口行：图标标题黑白、数量灰色、右箭头红色，
+    /// 折叠类入口行：标题黑白、数量灰色、右箭头红色，
     /// 与通用页底部胶囊入口同一套样式。
     private func foldedEntryRow(_ category: FoldedPluginCategory) -> some View {
         Button {
             foldedCategory = category
         } label: {
             HStack(spacing: Theme.Spacing.control) {
-                Image(systemName: category.systemImage)
-                    .foregroundStyle(.primary)
-                    .frame(width: 24, alignment: .center)
-                    .accessibilityHidden(true)
                 Text(category.title)
                     .foregroundStyle(.primary)
                     .layoutPriority(1)
