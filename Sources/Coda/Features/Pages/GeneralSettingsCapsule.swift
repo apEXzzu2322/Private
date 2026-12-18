@@ -341,7 +341,7 @@ struct BottomCapsulePresentation<Item: Hashable, CardContent: View>: ViewModifie
 #if os(iOS)
 // MARK: - 通用页入口行与胶囊内容（iOS）
 
-/// 通用页的一个入口行：图标 + 标题 + 当前状态（音效）+ 箭头，
+/// 通用页的一个入口行：图标 + 标题 + 箭头（不显示当前状态/预设），
 /// 点开对应底部胶囊。字体与箭头沿用原高级调节行原值。
 struct GeneralCapsuleEntryRow: View {
     let kind: GeneralCapsuleKind
@@ -361,7 +361,6 @@ struct GeneralCapsuleEntryRow: View {
                     .foregroundStyle(.primary)
                     .layoutPriority(1)
                 Spacer(minLength: Theme.Spacing.control)
-                status
                 Image(systemName: "chevron.right")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(.secondary)
@@ -378,33 +377,6 @@ struct GeneralCapsuleEntryRow: View {
         .accessibilityHint("打开底部胶囊")
     }
 
-    @ViewBuilder
-    private var status: some View {
-        switch kind {
-        case .sound:
-            GeneralSoundEntryStatus()
-        case .playback, .aiStems, .cover:
-            EmptyView()
-        }
-    }
-}
-
-/// 音效入口状态单独观察控制器：滑杆提交只重绘这一行，
-/// 不连带整个通用页重排。
-private struct GeneralSoundEntryStatus: View {
-    @ObservedObject private var controller = StudioTuningController.shared
-
-    var body: some View {
-        Group {
-            if controller.enabled {
-                Text(controller.preset.name)
-            } else {
-                Text("关闭")
-            }
-        }
-        .foregroundStyle(.secondary)
-        .lineLimit(1)
-    }
 }
 
 /// 胶囊内容分发：每个入口的全部原功能都在自己的胶囊里。
