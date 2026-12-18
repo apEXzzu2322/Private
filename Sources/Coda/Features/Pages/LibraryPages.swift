@@ -58,24 +58,28 @@ private struct RecentsList: View {
     private var isLoading: Bool { usesCloudHistory ? resource.isLoading : !local.isLoaded }
     private var error: String? { usesCloudHistory ? resource.error : nil }
 
-    private var displayedRecords: [RecentSongPlayRecord] {
+    private func displayedRecords(from records: [RecentSongPlayRecord]) -> [RecentSongPlayRecord] {
         let ids = Dictionary(sort.tracks(records.map(\.song), matching: filter).enumerated().map { ($0.element.id, $0.offset) }, uniquingKeysWith: { first, _ in first })
         return records.filter { ids[$0.song.id] != nil }.sorted { ids[$0.song.id]! < ids[$1.song.id]! }
     }
 
     /// Marks each song with its platform where several are listed together.
-    private var platforms: [Int: [AggregateSearch.Hit<Track>]] {
+    private func platforms(from records: [RecentSongPlayRecord]) -> [Int: [AggregateSearch.Hit<Track>]] {
         guard provider == nil else { return [:] }
         return Dictionary(records.map { ($0.song.id, [.init(provider: $0.song.provider, item: $0.song)]) },
                           uniquingKeysWith: { first, _ in first })
     }
 
     var body: some View {
-        let allSongs = records.map(\.song)
-        let displayed = displayedRecords
+        // One pass over the records per render; the computed property
+        // filters the full history on every access.
+        let currentRecords = records
+        let allSongs = currentRecords.map(\.song)
+        let displayed = displayedRecords(from: currentRecords)
+        let displayedSongs = displayed.map(\.song)
         SongCollectionSplitPage {
             // A platform still loading keeps its header, so another can be chosen.
-            if provider == nil && isLoading && records.isEmpty {
+            if provider == nil && isLoading && currentRecords.isEmpty {
                 MusicLibraryHeaderSkeleton(showsSaveButton: false)
             } else {
                 MusicLibraryHeader(title: String(localized: "最近播放"), icon: "clock.fill",
@@ -83,22 +87,22 @@ private struct RecentsList: View {
                                    subtitle: provider?.name ?? String(localized: "本地"),
                                    filter: $filter, sort: $sort,
                                    historySource: $selection, historyProviders: providers,
-                                   clear: !usesCloudHistory && !records.isEmpty ? { confirmsClear = true } : nil,
+                                   clear: !usesCloudHistory && !currentRecords.isEmpty ? { confirmsClear = true } : nil,
                                    showSearch: $showSearch) {
-                    player.play(tracks: displayed.map(\.song), source: .none, context: .recents)
+                    player.play(tracks: displayedSongs, source: .none, context: .recents)
                 }
             }
         } content: {
-            if isLoading && records.isEmpty {
+            if isLoading && currentRecords.isEmpty {
                 MusicLibraryLoadingView()
-            } else if error != nil && records.isEmpty {
+            } else if error != nil && currentRecords.isEmpty {
                 VStack(spacing: Theme.Spacing.control) {
                     EmptyStateView(icon: "wifi.exclamationmark", title: "最近播放加载失败")
                     Button("重试") { Task { await load() } }
                         .buttonStyle(.borderedProminent)
                 }
                 .frame(maxWidth: .infinity, minHeight: 300)
-            } else if records.isEmpty {
+            } else if currentRecords.isEmpty {
                 EmptyStateView(icon: "clock", title: "暂无播放记录")
                     .frame(minHeight: 300)
             } else if displayed.isEmpty {
@@ -107,7 +111,7 @@ private struct RecentsList: View {
                     .frame(minHeight: 180)
             } else {
                 MusicTrackPanel(
-                    tracks: displayed.map(\.song),
+                    tracks: displayedSongs,
                     rowIDs: displayed.map(\.id),
                     context: .recents,
                     showsLikeButton: false,
@@ -120,11 +124,11 @@ private struct RecentsList: View {
         .environment(\.hidesTopScrollEdgeGlass, trackLayout.phoneLayout.isEnabled)
         .ignoresSafeArea(edges: trackLayout.phoneLayout.isEnabled ? .top : [])
         #endif
-        .environment(\.trackVersions, platforms)
-        .phoneCoverFlow(title: String(localized: "最近播放"), tracks: displayed.map(\.song), isLoading: isLoading && error == nil, cover: nil,
+        .environment(\.trackVersions, platforms(from: currentRecords))
+        .phoneCoverFlow(title: String(localized: "最近播放"), tracks: displayedSongs, isLoading: isLoading && error == nil, cover: nil,
                         source: .none, context: .recents)
-        .loadingCrossfade(isLoading && records.isEmpty)
-        .musicLibraryArtworkBackground(records.first?.song.album.picUrl)
+        .loadingCrossfade(isLoading && currentRecords.isEmpty)
+        .musicLibraryArtworkBackground(currentRecords.first?.song.album.picUrl)
         .musicLibraryNavigationTitle(String(localized: "最近播放"), enabled: trackLayout.usesPanel)
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
@@ -152,7 +156,7 @@ private struct RecentsList: View {
             Button("取消", role: .cancel) {}
         } message: { Text("是否同时删除本地歌曲缓存？若不删除缓存，已缓存歌曲的播放记录将保留。") }
         .safeAreaInset(edge: .top) {
-            PanelRefreshFailure(message: records.isEmpty ? nil : error) { Task { await load() } }
+            PanelRefreshFailure(message: currentRecords.isEmpty ? nil : error) { Task { await load() } }
         }
     }
 
@@ -253,7 +257,7 @@ private struct CloudList: View {
     }
 
     /// Marks each song with its platform where several are listed together.
-    private var platforms: [Int: [AggregateSearch.Hit<Track>]] {
+    private func platforms(from tracks: [Track]) -> [Int: [AggregateSearch.Hit<Track>]] {
         guard provider == nil, drives.count > 1 else { return [:] }
         return Dictionary(tracks.map { ($0.id, [.init(provider: $0.provider, item: $0)]) },
                           uniquingKeysWith: { first, _ in first })
@@ -327,7 +331,7 @@ private struct CloudList: View {
         .environment(\.hidesTopScrollEdgeGlass, trackLayout.phoneLayout.isEnabled)
         .ignoresSafeArea(edges: trackLayout.phoneLayout.isEnabled ? .top : [])
         #endif
-        .environment(\.trackVersions, platforms)
+        .environment(\.trackVersions, platforms(from: tracks))
         .onReceive(Publishers.MergeMany(drives.map { $0.resource.objectWillChange })) { _ in revision &+= 1 }
         .phoneCoverFlow(title: String(localized: "音乐云盘"), tracks: displayed, isLoading: isLoading, cover: nil, source: .cloud, context: .cloud)
         .loadingCrossfade(isLoading && isEmpty)

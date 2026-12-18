@@ -138,9 +138,9 @@ private struct SplitDetailSidebarHeader<Actions: View>: View {
                     if isLoading {
                         SkeletonView(cornerRadius: circularArtwork ? cover / 2 : 16)
                     } else if circularArtwork {
-                        CachedAsyncImage(url: artworkURL?.resizedImageURL(1024), animated: false)
+                        CachedAsyncImage(url: artworkURL?.resizedImageURL(640), animated: false)
                     } else {
-                        CachedAsyncImage(url: artworkURL?.resizedImageURL(1024), animated: false) {
+                        CachedAsyncImage(url: artworkURL?.resizedImageURL(640), animated: false) {
                             Theme.LikedMusic.cover
                         }
                     }

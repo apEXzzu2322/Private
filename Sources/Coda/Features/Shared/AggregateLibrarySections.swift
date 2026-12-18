@@ -540,8 +540,8 @@ struct AggregateLibrarySections: View {
     /// the aggregate card shows as a placeholder instead of vanishing until
     /// the first load lands. Once every library is in and none has a liked
     /// list, there is no placeholder.
-    private var aggregatePlaceholder: Bool {
-        guard aggregateLiked == nil, !mode.providers.isEmpty else { return false }
+    private func aggregatePlaceholder(liked: (coverURL: String?, trackCount: Int?)?) -> Bool {
+        guard liked == nil, !mode.providers.isEmpty else { return false }
         // Only while a library is genuinely still loading. A platform that
         // answered with no liked list (or failed) must not keep the card —
         // and its +1 in the playlist count — in 加载中 forever.
@@ -565,13 +565,16 @@ struct AggregateLibrarySections: View {
                                                  to: defaults.filter { !hidden.contains($0.id) })
         // The aggregate liked playlist shows in both layouts: leading the
         // merged grid, and as its own 「聚合漫游」 shelf when grouped.
-        let showAggregate = aggregateLiked != nil || aggregatePlaceholder
+        // Computed once: the card/shelf below reuse this instead of
+        // rescanning every platform's liked list per access.
+        let liked = aggregateLiked
+        let showAggregate = liked != nil || aggregatePlaceholder(liked: liked)
         return VStack(alignment: .leading, spacing: sectionSpacing) {
             controls(count: entries.count + (showAggregate ? 1 : 0), hiddenEmpty: hidden.isEmpty)
                 .padding(.horizontal, inset)
             Group {
                 if layout == .byPlatform {
-                    platformShelves(entries, showAggregate: showAggregate)
+                    platformShelves(entries, showAggregate: showAggregate, liked: liked, customNames: customNames)
                 } else if entries.isEmpty && !showAggregate {
                     emptyState
                 } else {
@@ -579,7 +582,7 @@ struct AggregateLibrarySections: View {
                         // The aggregate 「我喜欢的音乐」 leads the merged grid;
                         // grouped, it gets the 「聚合漫游」 shelf instead. The
                         // reorder sheet never shows it.
-                        if showAggregate { aggregateCard }
+                        if showAggregate { aggregateCard(liked: liked) }
                         ForEach(entries) { entry in
                             Button { openDestination(.playlist(entry.playlist.id)) } label: {
                                 // The platform icon and song count share the cover's corner mark.
@@ -663,9 +666,9 @@ struct AggregateLibrarySections: View {
 
     /// The aggregate card, or its placeholder while libraries load. The
     /// corner badge keeps the track count only, without a heart.
-    private var aggregateCard: some View {
+    private func aggregateCard(liked: (coverURL: String?, trackCount: Int?)?) -> some View {
         Button { openDestination(.aggregateLiked) } label: {
-            CoverCardBody(coverURL: (aggregateLiked?.coverURL
+            CoverCardBody(coverURL: (liked?.coverURL
                                      ?? AggregateLikedPlaylist.storedCover(
                                         aggregateStoredCover, scope: AggregateLikedPlaylist.coverScope))?.resizedImageURL(384),
                           playlistID: nil,
@@ -675,7 +678,7 @@ struct AggregateLibrarySections: View {
                           cornerRadius: Theme.Radius.cover,
                           reservesTitleSpace: true,
                           badge: nil,
-                          badgeLabel: aggregateLiked?.trackCount.map { String(localized: "\($0) 首") }
+                          badgeLabel: liked?.trackCount.map { String(localized: "\($0) 首") }
                               ?? String(localized: "加载中"),
                           showsBadgeHeart: false)
         }
@@ -696,16 +699,20 @@ struct AggregateLibrarySections: View {
     /// The 「聚合漫游」 shelf, then one shelf per signed-in platform in the
     /// user's order, so the first platform shelf always matches the first
     /// platform in settings (and the library header's front avatar).
-    private func platformShelves(_ entries: [LibraryPlaylistEntry], showAggregate: Bool) -> some View {
+    private func platformShelves(_ entries: [LibraryPlaylistEntry], showAggregate: Bool,
+                                 liked: (coverURL: String?, trackCount: Int?)?,
+                                 customNames: [String: String]) -> some View {
+        // One grouping pass instead of a full filter per platform shelf.
+        let byProvider = Dictionary(grouping: entries, by: \.provider)
         VStack(alignment: .leading, spacing: Theme.Spacing.section) {
             // The aggregate group always leads and never moves in a reorder,
             // so it lives outside the animated subtree altogether (an
             // `.animation(nil)` inside was not enough: animating its card
             // with the siblings left a white frame around the cover).
-            if showAggregate { aggregateShelf }
+            if showAggregate { aggregateShelf(liked: liked) }
             VStack(alignment: .leading, spacing: Theme.Spacing.section) {
                 ForEach(mode.providers) { provider in
-                    platformShelf(provider, entries: entries.filter { $0.provider == provider })
+                    platformShelf(provider, entries: byProvider[provider] ?? [], customNames: customNames)
                 }
             }
             // Keyed to the order, not the providers: reordering (settings
@@ -718,20 +725,20 @@ struct AggregateLibrarySections: View {
 
     /// The aggregate liked playlist as its own group, with the same card,
     /// menu and rename as in the merged grid.
-    private var aggregateShelf: some View {
+    private func aggregateShelf(liked: (coverURL: String?, trackCount: Int?)?) -> some View {
         VStack(alignment: .leading, spacing: sectionSpacing) {
             AggregateRoamSectionHeader(count: 1) { openDestination(.aggregateLiked) }
                 .padding(.horizontal, inset)
-            aggregateCard
+            aggregateCard(liked: liked)
                 .frame(width: Theme.Layout.cardSize, alignment: .leading)
                 .padding(.horizontal, inset)
         }
         .accessibilityElement(children: .contain)
     }
 
-    private func platformShelf(_ provider: MusicProvider, entries: [LibraryPlaylistEntry]) -> some View {
+    private func platformShelf(_ provider: MusicProvider, entries: [LibraryPlaylistEntry],
+                               customNames: [String: String]) -> some View {
         let error = mode.libraries[provider]?.error
-        let customNames = LibraryPlaylistCustomNames.decode(storedCustomNames)
         return VStack(alignment: .leading, spacing: sectionSpacing) {
             PlatformSectionHeader(provider: provider, count: entries.count) {
                 openDestination(.platformPlaylists(provider))
@@ -793,8 +800,10 @@ struct AggregateLibrarySections: View {
             if entry.playlist.isLikedSongsList || entry.playlist.id == likedID(of: entry.provider) { return 0 }
             return mode.isCreated(entry.playlist, on: entry.provider) ? 1 : 2
         }
-        let ranked = all.map { (entry: $0, rank: rank($0)) }
-        return (0...2).flatMap { value in ranked.filter { $0.rank == value }.map(\.entry) }
+        // Single bucketing pass, preserving the original stable order.
+        var buckets: [[LibraryPlaylistEntry]] = [[], [], []]
+        for entry in all { buckets[rank(entry)].append(entry) }
+        return buckets.flatMap { $0 }
     }
 
     private func likedID(of provider: MusicProvider) -> Int? {

@@ -646,7 +646,24 @@ extension String {
     static func qqImageIdentityPath(_ path: String) -> String {
         path.replacingOccurrences(of: qqPhotoPattern, with: "$1$2", options: .regularExpression)
     }
+    /// Bounded memo for the pure resize below: rows/cards re-derive the same
+    /// cover URL on every body pass. Only successes are kept, so failure
+    /// behaviour is unchanged; NSCache evicts under memory pressure.
+    private static let resizedImageURLCache: NSCache<NSString, NSURL> = {
+        let cache = NSCache<NSString, NSURL>()
+        cache.countLimit = 768
+        return cache
+    }()
+
     func resizedImageURL(_ size: Int) -> URL? {
+        let key = "\(size)|\(self)" as NSString
+        if let cached = Self.resizedImageURLCache.object(forKey: key) { return cached as URL }
+        guard let url = resizedImageURLUncached(size) else { return nil }
+        Self.resizedImageURLCache.setObject(url as NSURL, forKey: key)
+        return url
+    }
+
+    private func resizedImageURLUncached(_ size: Int) -> URL? {
         // Empty / scheme-less strings (missing covers from some platforms)
         // must not become relative URLs with a CDN `param=` glued on: those
         // later trap or load garbage in image pipelines.

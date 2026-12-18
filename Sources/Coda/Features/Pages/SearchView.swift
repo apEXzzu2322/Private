@@ -670,6 +670,9 @@ struct SearchView: View {
         }
         .pickerStyle(.segmented)
         .labelsHidden()
+        // Wide windows align with the capped search field instead of
+        // stretching the segments across the whole screen.
+        .frame(maxWidth: phoneLayout.isEnabled ? nil : 720, alignment: .leading)
         .padding(.horizontal, Theme.Layout.contentInset)
         .accessibilityIdentifier("searchScopePicker")
     }
@@ -930,7 +933,7 @@ private struct SearchResultsView: View {
     }
 
     private func artistCards(_ items: some Collection<ArtistSummary>) -> some View {
-        ForEach(Array(items)) { artist in
+        ForEach(items) { artist in
             // Use the shared route so pushed pages receive iPad clearance,
             // the back row, and navigation-path lifecycle handling.
             NavigationLink(value: Destination.artist(artist.id)) {
@@ -951,7 +954,7 @@ private struct SearchResultsView: View {
     }
 
     private func albumCards(_ items: some Collection<AlbumSummary>) -> some View {
-        ForEach(Array(items)) { album in
+        ForEach(items) { album in
             NavigationLink(value: Destination.album(album.id)) {
                 CoverCardBody(
                     coverURL: album.picUrl?.resizedImageURL(384),
@@ -965,7 +968,7 @@ private struct SearchResultsView: View {
     }
 
     private func playlistCards(_ items: some Collection<PlaylistSummary>) -> some View {
-        ForEach(Array(items)) { playlist in
+        ForEach(items) { playlist in
             NavigationLink(value: Destination.playlist(playlist.id)) {
                 PlaylistCoverCard(playlist: playlist, badge: merged == nil ? nil : PlatformCatalogStore.shared.provider(ofID: playlist.id))
             }

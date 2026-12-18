@@ -291,6 +291,7 @@ struct StatusDot: View {
     let accessibilityLabel: String
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.isMainTabVisible) private var isMainTabVisible
+    @State private var pageVisible = true
 
     var body: some View {
         // The timeline is paused unless the dot is breathing.
@@ -306,9 +307,10 @@ struct StatusDot: View {
         .help(help)
         .accessibilityElement()
         .accessibilityLabel(accessibilityLabel)
+        .onPageVisibilityChange { pageVisible = $0 }
     }
 
-    private var isPulsing: Bool { isChecking && !reduceMotion && isMainTabVisible && !ProcessInfo.processInfo.isLowPowerModeEnabled }
+    private var isPulsing: Bool { isChecking && !reduceMotion && isMainTabVisible && pageVisible && !ProcessInfo.processInfo.isLowPowerModeEnabled }
 
     private func opacity(at date: Date) -> Double {
         guard isChecking else { return 1 }

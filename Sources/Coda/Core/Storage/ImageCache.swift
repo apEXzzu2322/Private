@@ -66,7 +66,9 @@ actor ImageCache {
     }
 
     private static func loadOfflineArtwork(for url: URL) async -> Data? {
-        let scope = await MainActor.run { DownloadManager.scope }
+        // `scope` is a nonisolated constant; hopping to the main actor for it
+        // queued a task per cover miss against scrolling.
+        let scope = DownloadManager.scope
         return OfflineMetadataStore.shared.cachedArtworkData(url: url, scope: scope)
     }
 

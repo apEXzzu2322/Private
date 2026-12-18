@@ -86,10 +86,33 @@ private final class DownloadNetworkObserver: ObservableObject {
 /// own expiry; foreground/network transitions merely ask it to check freshness.
 private struct PanelRefreshModifier: ViewModifier {
     @Environment(\.scenePhase) private var phase
+    @Environment(\.isMainTabVisible) private var isMainTabVisible
+    @Environment(\.tabVisibility) private var tabVisibility
     @EnvironmentObject private var account: AccountStore
     @ObservedObject private var networkObserver = DownloadNetworkObserver.shared
     @State private var revision = 0
     @State private var inflight = Inflight()
+    @State private var visibility = Visibility()
+
+    /// Reference box so becoming invisible does not re-evaluate the page:
+    /// only the periodic loop reads it. Becoming visible again bumps
+    /// `revision`, which restarts the loop for an immediate freshness check
+    /// (the gate's lifetime/in-flight rules still prevent duplicate work).
+    @MainActor private final class Visibility {
+        // True until onDisappear: the task can start before onAppear runs,
+        // and the first load must not be skipped for a whole cycle.
+        var appeared = true
+        var hasAppeared = false
+        var tabVisible = true
+        var mainTabVisible = true
+        var isVisible: Bool { appeared && tabVisible && mainTabVisible }
+    }
+
+    private func updateVisibility(mainTabVisible: Bool) {
+        let wasVisible = visibility.isVisible
+        visibility.mainTabVisible = mainTabVisible
+        if visibility.isVisible && !wasVisible { revision += 1 }
+    }
     let key: String
 
     /// Models skip a request while an identical one is in flight. A context change
@@ -116,13 +139,33 @@ private struct PanelRefreshModifier: ViewModifier {
         content
             .refreshable { await action(true) }
             .onReceive(NotificationCenter.default.publisher(for: .panelDataChanged)) { _ in revision += 1 }
+            .onReceive(tabVisibility?.isVisible.eraseToAnyPublisher()
+                       ?? Just(true).eraseToAnyPublisher()) { visible in
+                let wasVisible = visibility.isVisible
+                visibility.tabVisible = visible
+                if visibility.isVisible && !wasVisible { revision += 1 }
+            }
+            .onChange(of: isMainTabVisible) { visible in updateVisibility(mainTabVisible: visible) }
+            .onAppear {
+                let wasVisible = visibility.isVisible
+                visibility.appeared = true
+                visibility.tabVisible = tabVisibility?.isVisible.value ?? true
+                visibility.mainTabVisible = isMainTabVisible
+                // The first appearance starts the task anyway; only a return
+                // from covered/parked needs the immediate re-check.
+                if visibility.isVisible && !wasVisible && visibility.hasAppeared { revision += 1 }
+                visibility.hasAppeared = true
+            }
+            .onDisappear { visibility.appeared = false }
             .task(id: context) {
                 guard phase == .active else { return }
                 repeat {
                     #if DEBUG
                     guard await SkeletonLayoutUITestGate.waitIfRequested(key: key) else { return }
                     #endif
-                    await run()
+                    // Parked/covered pages neither wake the radio nor decode
+                    // data nobody sees; returning bumps `revision` above.
+                    if visibility.isVisible { await run() }
                     guard !Task.isCancelled else { return }
                     guard !networkObserver.network.isKnown || networkObserver.network.connected else { return }
                     do { try await Task.sleep(nanoseconds: 60_000_000_000) }

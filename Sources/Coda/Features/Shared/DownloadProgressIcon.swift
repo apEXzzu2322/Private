@@ -83,9 +83,10 @@ private struct DownloadSpinningArc: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.isMainTabVisible) private var isMainTabVisible
     @State private var rotating = false
+    @State private var pageVisible = true
 
     private var animating: Bool {
-        !reduceMotion && isMainTabVisible && !ProcessInfo.processInfo.isLowPowerModeEnabled
+        !reduceMotion && isMainTabVisible && pageVisible && !ProcessInfo.processInfo.isLowPowerModeEnabled
     }
 
     var body: some View {
@@ -99,5 +100,6 @@ private struct DownloadSpinningArc: View {
                 rotating = false
                 if active { DispatchQueue.main.async { rotating = true } }
             }
+            .onPageVisibilityChange { pageVisible = $0 }
     }
 }

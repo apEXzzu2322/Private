@@ -122,6 +122,7 @@ struct TrackRow: View {
     @ScaledMetric(relativeTo: .body) private var denseArtworkSize: CGFloat = Theme.Layout.denseTrackArtworkSize
     @ScaledMetric(relativeTo: .body) private var denseRowHeight: CGFloat = Theme.Layout.denseTrackRowHeight
     @Environment(\.denseTrackRows) private var denseRows
+    private var phoneLayout = PhonePageLayout()
     @Environment(\.trackVersions) private var trackVersions
     @Environment(\.showsTrackPlatformMarks) private var showsPlatformMarks
     @ScaledMetric(relativeTo: .body) private var compactAlbumRowHeight: CGFloat = 50
@@ -388,7 +389,9 @@ struct TrackRow: View {
     @ViewBuilder
     private var artworkImage: some View {
         if isCompact {
-            CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(160), animated: false)
+            // Wide windows show far more rows; 96px still covers the 44pt
+            // artwork at @2x. Phone/compact keep the original 160px.
+            CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(phoneLayout.isEnabled ? 160 : 96), animated: false)
                 .frame(width: artworkSize, height: artworkSize)
                 .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.small, style: .continuous))
         } else {
@@ -795,6 +798,7 @@ struct PlayingIndicator: View {
     var animating: Bool
     var color: Color
     @Environment(\.isMainTabVisible) private var isMainTabVisible
+    @State private var pageVisible = true
 
     init(animating: Bool, color: Color = Theme.accent) {
         self.animating = animating
@@ -802,8 +806,9 @@ struct PlayingIndicator: View {
     }
 
     var body: some View {
-        SpectrumBars(animating: animating && isMainTabVisible, color: color)
+        SpectrumBars(animating: animating && isMainTabVisible && pageVisible, color: color)
             .frame(width: SpectrumBarsView.width, height: SpectrumBarsView.maxHeight)
+            .onPageVisibilityChange { pageVisible = $0 }
     }
 }
 

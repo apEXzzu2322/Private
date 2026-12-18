@@ -6,15 +6,21 @@ final class PlaylistContent: ObservableObject {
     let playlistID: Int
     @Published var detail: PlaylistDetail?
     @Published var tracks: [Track] = [] {
-        didSet { orderedTracks = sortOrder.sorted(tracks) }
+        didSet {
+            orderedTracks = sortOrder.sorted(tracks)
+            orderedRevision &+= 1
+        }
     }
     @Published var sortOrder: PlaylistTrackSort {
         didSet {
             UserDefaults.standard.set(sortOrder.rawValue, forKey: Self.sortStorageKey(for: playlistID))
             orderedTracks = sortOrder.sorted(tracks)
+            orderedRevision &+= 1
         }
     }
     private(set) var orderedTracks: [Track] = []
+    private var orderedRevision = 0
+    private var filteredCache: (revision: Int, query: String, tracks: [Track])?
     @Published var privileges: [Int: TrackPrivilege] = [:]
     @Published var isLoading = true
     @Published var isLoadingMore = false
@@ -56,11 +62,19 @@ final class PlaylistContent: ObservableObject {
     var filteredTracks: [Track] {
         let query = filter.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return orderedTracks }
-        return orderedTracks.filter {
+        // Unrelated publishes (loading, privileges) re-read this; only a new
+        // query or a new ordered list needs the full localized scan again.
+        if let filteredCache, filteredCache.revision == orderedRevision,
+           filteredCache.query == query {
+            return filteredCache.tracks
+        }
+        let filtered = orderedTracks.filter {
             $0.name.localizedStandardContains(query)
                 || $0.artistNames.localizedStandardContains(query)
                 || $0.album.name.localizedStandardContains(query)
         }
+        filteredCache = (orderedRevision, query, filtered)
+        return filtered
     }
 
     func load(allowNetwork: Bool = true, summary: PlaylistSummary? = nil, background: Bool = false) async {
@@ -152,6 +166,10 @@ final class PlaylistContent: ObservableObject {
         let loadedIDs = Set(tracks.map(\.id))
         let remaining = detail.trackIds.map(\.id).filter { !loadedIDs.contains($0) && !reducedRecommendationIDs.contains($0) }
         var unsavedPages = false
+        // Built once and extended per page; rebuilding it from the whole
+        // list for every 500-song page made loading quadratic.
+        var known = Dictionary<Int, Track>(minimumCapacity: detail.trackIds.count)
+        for song in tracks { known[song.id] = song }
         do {
             for chunk in stride(from: 0, to: remaining.count, by: 500)
                 .map({ Array(remaining.dropFirst($0).prefix(500)) }) {
@@ -164,9 +182,12 @@ final class PlaylistContent: ObservableObject {
                     if unsavedPages { await save(scope: scope, token: token) }
                     return
                 }
-                var known = Dictionary<Int, Track>(minimumCapacity: tracks.count + response.songs.count)
-                for song in tracks { known[song.id] = song }
                 for song in response.songs { known[song.id] = song }
+                // A recommendation replaced mid-load keeps its membership
+                // slot, exactly as rebuilding from `tracks` used to do.
+                for (rejectedID, replacement) in recommendationReplacements {
+                    known[rejectedID] = replacement
+                }
                 tracks = (self.detail?.trackIds ?? []).compactMap { known[$0.id] }
                     .filter { !reducedRecommendationIDs.contains($0.id) && !removedTrackIDs.contains($0.id) }
                 merge(privileges: response.privileges)

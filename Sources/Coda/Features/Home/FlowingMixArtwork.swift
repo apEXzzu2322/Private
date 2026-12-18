@@ -42,6 +42,7 @@ struct FlowingMixArtwork: View {
     var cornerRadius: CGFloat = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.tabVisibility) private var tabVisibility
+    @Environment(\.isMainTabVisible) private var isMainTabVisible
 
     /// Qishui's clouds rest where the design places them.
     private var flows: Bool { provider != .qishui }
@@ -52,7 +53,7 @@ struct FlowingMixArtwork: View {
         ZStack {
             LinearGradient(colors: [palette[1], palette[3]], startPoint: .top, endPoint: .bottom)
                 .clipShape(shape)
-            MixClouds(provider: provider, variant: variant % 2, reduceMotion: reduceMotion || !flows, cornerRadius: cornerRadius, tabVisibility: tabVisibility)
+            MixClouds(provider: provider, variant: variant % 2, reduceMotion: reduceMotion || !flows, cornerRadius: cornerRadius, tabVisibility: tabVisibility, pageVisible: isMainTabVisible)
             LinearGradient(stops: [.init(color: palette[0].opacity(0), location: 0.5), .init(color: palette[2].opacity(0.55), location: 1)],
                            startPoint: .top, endPoint: .bottom)
                 .clipShape(shape)
@@ -68,6 +69,7 @@ private struct MixClouds: PlatformViewRepresentable {
     let reduceMotion: Bool
     let cornerRadius: CGFloat
     let tabVisibility: TabVisibility?
+    let pageVisible: Bool
 
     #if os(macOS)
     func makeNSView(context: Context) -> MixCloudsView { MixCloudsView() }
@@ -78,7 +80,7 @@ private struct MixClouds: PlatformViewRepresentable {
     #endif
 
     private func update(_ view: MixCloudsView) {
-        view.update(provider: provider, variant: variant, reduceMotion: reduceMotion, cornerRadius: cornerRadius, tabVisibility: tabVisibility)
+        view.update(provider: provider, variant: variant, reduceMotion: reduceMotion, cornerRadius: cornerRadius, tabVisibility: tabVisibility, pageVisible: pageVisible)
     }
 }
 
@@ -149,6 +151,7 @@ private final class MixCloudsView: PlatformView {
     private var reduceMotion = false
     private var cornerRadius: CGFloat = 0
     private var tabVisibility: TabVisibility?
+    private var pageVisible = true
     private var tabObserver: AnyCancellable?
     private var isTabVisible: Bool { tabVisibility?.isVisible.value ?? true }
     /// The drift animations are attached.
@@ -219,7 +222,7 @@ private final class MixCloudsView: PlatformView {
         #endif
     }
 
-    func update(provider: MusicProvider, variant: Int, reduceMotion: Bool, cornerRadius: CGFloat, tabVisibility: TabVisibility?) {
+    func update(provider: MusicProvider, variant: Int, reduceMotion: Bool, cornerRadius: CGFloat, tabVisibility: TabVisibility?, pageVisible: Bool) {
         if cornerRadius != self.cornerRadius {
             self.cornerRadius = cornerRadius
             let host: CALayer? = layer
@@ -230,8 +233,10 @@ private final class MixCloudsView: PlatformView {
         }
         let artworkChanged = provider != self.provider || variant != self.variant
         let visibilityChanged = tabVisibility !== self.tabVisibility
-        guard artworkChanged || reduceMotion != self.reduceMotion || visibilityChanged else { return }
+        guard artworkChanged || reduceMotion != self.reduceMotion || visibilityChanged
+                || pageVisible != self.pageVisible else { return }
         self.reduceMotion = reduceMotion
+        self.pageVisible = pageVisible
         if visibilityChanged {
             self.tabVisibility = tabVisibility
             // The subject stores its value before sending it.
@@ -415,9 +420,9 @@ private final class MixCloudsView: PlatformView {
             return
         }
         #if os(macOS)
-        let still = scrolling || offscreen || !isTabVisible || !MainWindowVisibility.shared.isVisible || PlayerService.shared.showNowPlaying
+        let still = scrolling || offscreen || !isTabVisible || !pageVisible || !MainWindowVisibility.shared.isVisible || PlayerService.shared.showNowPlaying
         #else
-        let still = scrolling || !isTabVisible || !MainWindowVisibility.shared.isVisible || PlayerService.shared.showNowPlaying
+        let still = scrolling || !isTabVisible || !pageVisible || !MainWindowVisibility.shared.isVisible || PlayerService.shared.showNowPlaying
         #endif
         // A card that appears mid-scroll starts anyway: holding needs its
         // animations' presentation, or the clouds would jump when it resumes.

@@ -42,9 +42,10 @@ private struct SkeletonShimmer: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.isMainTabVisible) private var isMainTabVisible
     @State private var sweeping = false
+    @State private var pageVisible = true
 
     private var animating: Bool {
-        !reduceMotion && isMainTabVisible && !ProcessInfo.processInfo.isLowPowerModeEnabled
+        !reduceMotion && isMainTabVisible && pageVisible && !ProcessInfo.processInfo.isLowPowerModeEnabled
     }
 
     var body: some View {
@@ -71,6 +72,7 @@ private struct SkeletonShimmer: View {
             }
             .allowsHitTesting(false)
         }
+        .onPageVisibilityChange { pageVisible = $0 }
     }
 }
 #endif

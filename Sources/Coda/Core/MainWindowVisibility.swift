@@ -17,6 +17,41 @@ extension EnvironmentValues {
     }
 }
 
+/// Reports whether the enclosing page is actually on screen, combining the
+/// iPhone parked-tab signal (`isMainTabVisible`) with the wide-window
+/// reference signal (`tabVisibility`, iPad/Mac). Leaf animations observe this
+/// so parked pages stop compositing on both form factors; only the leaf
+/// re-evaluates, never the whole tab.
+private struct PageVisibilityObserver: ViewModifier {
+    @Environment(\.isMainTabVisible) private var isMainTabVisible
+    @Environment(\.tabVisibility) private var tabVisibility
+    @State private var wideVisible = true
+    let action: (Bool) -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .onReceive(tabVisibility?.isVisible.eraseToAnyPublisher()
+                       ?? Just(true).eraseToAnyPublisher()) { visible in
+                wideVisible = visible
+                action(visible && isMainTabVisible)
+            }
+            .onChange(of: isMainTabVisible) { visible in
+                action(visible && wideVisible)
+            }
+            .onAppear {
+                let visible = tabVisibility?.isVisible.value ?? true
+                wideVisible = visible
+                action(visible && isMainTabVisible)
+            }
+    }
+}
+
+extension View {
+    func onPageVisibilityChange(_ action: @escaping (Bool) -> Void) -> some View {
+        modifier(PageVisibilityObserver(action: action))
+    }
+}
+
 /// Whether the main window is actually on screen.
 ///
 /// The now-playing page runs several per-frame animations — the spinning

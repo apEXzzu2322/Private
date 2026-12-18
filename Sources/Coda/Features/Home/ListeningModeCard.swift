@@ -305,17 +305,32 @@ enum ListeningModeIcons {
     }
     #else
     static func image(for mode: String) -> Image {
-        images[mode] ?? images["scene_mode_\(mode)"] ?? images["default"] ?? Image(systemName: "music.note")
+        decodedImage(named: mode) ?? decodedImage(named: "scene_mode_\(mode)")
+            ?? decodedImage(named: "default") ?? Image(systemName: "music.note")
     }
 
-    private static let images: [String: Image] = {
-        var images: [String: Image] = [:]
+    /// URLs are indexed once; each icon decodes on first use instead of
+    /// synchronously decoding the whole bundled set on the home page's
+    /// first render.
+    private static let urlsByName: [String: URL] = {
+        var urls: [String: URL] = [:]
         for url in resourceURLs {
-            guard let file = UIImage(contentsOfFile: url.path) else { continue }
-            let image = Image(uiImage: file.preparingForDisplay() ?? file)
-            images[url.deletingPathExtension().lastPathComponent] = image
+            urls[url.deletingPathExtension().lastPathComponent] = url
         }
-        return images
+        return urls
     }()
+    private static var decodedImages: [String: Image] = [:]
+    private static let decodedLock = NSLock()
+
+    private static func decodedImage(named name: String) -> Image? {
+        decodedLock.lock()
+        defer { decodedLock.unlock() }
+        if let cached = decodedImages[name] { return cached }
+        guard let url = urlsByName[name],
+              let file = UIImage(contentsOfFile: url.path) else { return nil }
+        let image = Image(uiImage: file.preparingForDisplay() ?? file)
+        decodedImages[name] = image
+        return image
+    }
     #endif
 }

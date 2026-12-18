@@ -43,8 +43,9 @@ struct AlbumDetailView: View {
 
     private var displayedTracks: [Track] {
         let query = filter.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return tracks }
         return tracks.filter {
-            query.isEmpty || $0.name.localizedCaseInsensitiveContains(query)
+            $0.name.localizedCaseInsensitiveContains(query)
                 || $0.artistNames.localizedCaseInsensitiveContains(query)
                 || $0.album.name.localizedCaseInsensitiveContains(query)
         }
@@ -141,18 +142,21 @@ struct AlbumDetailView: View {
     }
 
     private var onlineContent: some View {
-        Group {
+        // Filter/partition once per render instead of per access below.
+        let displayed = displayedTracks
+        let others = otherAlbums
+        return Group {
             if let album {
                 SongCollectionSplitPage {
                     albumHeader(album)
                 } content: {
                     if !tracks.isEmpty {
-                        if displayedTracks.isEmpty && !filter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        if displayed.isEmpty && !filter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                             EmptyStateView(icon: "magnifyingglass", title: "没有匹配的歌曲",
                                            subtitle: "试试其他歌名、歌手或专辑")
                                 .frame(minHeight: 180)
-                        } else if !displayedTracks.isEmpty {
-                            MusicTrackPanel(tracks: displayedTracks,
+                        } else if !displayed.isEmpty {
+                            MusicTrackPanel(tracks: displayed,
                                             scrollsHorizontally: false,
                                             source: .album(albumID),
                                             context: .album(id: albumID, name: album.name),
@@ -163,14 +167,14 @@ struct AlbumDetailView: View {
                                             omittedArtistName: albumArtistName)
                         }
                     }
-                    if !otherAlbums.isEmpty {
+                    if !others.isEmpty {
                         VStack(alignment: .leading, spacing: Theme.Spacing.section) {
                             SectionHeader(title: "该歌手的其他专辑")
                                 .padding(.horizontal, Theme.Layout.contentInset)
                                 .padding(.top, Theme.Spacing.control)
 
-                            ProfileDetailCoverShelf(itemCount: otherAlbums.count, resetKey: albumID, loading: otherAlbumLoading) { visibleCount in
-                                ForEach(otherAlbums.prefix(visibleCount)) { item in
+                            ProfileDetailCoverShelf(itemCount: others.count, resetKey: albumID, loading: otherAlbumLoading) { visibleCount in
+                                ForEach(others.prefix(visibleCount)) { item in
                                     NavigationLink(value: Destination.album(item.id)) {
                                         CoverCardBody(coverURL: item.picUrl?.resizedImageURL(384),
                                                       title: item.name,

@@ -138,22 +138,26 @@ struct ArtistDetailView: View {
     /// Album, single, and similar-artist shelves below the hot songs.
     @ViewBuilder
     private var shelves: some View {
-        if !albums.isEmpty {
+        // One partition pass; `isEPOrSingle` string-matches per album.
+        let partitioned = partitionedAlbums
+        let albumList = partitioned.albums
+        let eps = partitioned.eps
+        if !albumList.isEmpty {
             SectionHeader(title: "专辑", action: {
                 openDestination(.artistSection(artistID, .albums))
             })
                 .padding(.horizontal, layout.contentInset)
-            ProfileDetailCoverShelf(itemCount: albums.count, resetKey: artistID, loading: albumLoading) { visibleCount in
-                ForEach(albums.prefix(visibleCount)) { album in albumCard(album) }
+            ProfileDetailCoverShelf(itemCount: albumList.count, resetKey: artistID, loading: albumLoading) { visibleCount in
+                ForEach(albumList.prefix(visibleCount)) { album in albumCard(album) }
             }
         }
-        if !epsAndSingles.isEmpty {
+        if !eps.isEmpty {
             SectionHeader(title: "EP 与单曲", action: {
                 openDestination(.artistSection(artistID, .singles))
             })
                 .padding(.horizontal, layout.contentInset)
-            ProfileDetailCoverShelf(itemCount: epsAndSingles.count, resetKey: artistID, loading: albumLoading) { visibleCount in
-                ForEach(epsAndSingles.prefix(visibleCount)) { album in albumCard(album) }
+            ProfileDetailCoverShelf(itemCount: eps.count, resetKey: artistID, loading: albumLoading) { visibleCount in
+                ForEach(eps.prefix(visibleCount)) { album in albumCard(album) }
             }
         }
         if !similar.isEmpty {
@@ -170,6 +174,15 @@ struct ArtistDetailView: View {
                 }
             }
         }
+    }
+
+    private var partitionedAlbums: (albums: [AlbumSummary], eps: [AlbumSummary]) {
+        var albums: [AlbumSummary] = []
+        var eps: [AlbumSummary] = []
+        for album in albumPages.items {
+            if album.isEPOrSingle { eps.append(album) } else { albums.append(album) }
+        }
+        return (albums, eps)
     }
 
     private var albumLoading: HorizontalPageLoading {
