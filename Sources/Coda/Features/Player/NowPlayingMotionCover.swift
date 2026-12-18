@@ -399,7 +399,7 @@ final class MotionCoverModel: ObservableObject {
             swipeGateGeneration += 1
             let gate = swipeGateGeneration
             Task { [weak self] in
-                try? await Task.sleep(for: .seconds(self.swipeKnownMotion ? 0 : 0.30))
+                try? await Task.sleep(for: .seconds(self?.swipeKnownMotion == true ? 0 : 0.30))
                 guard let self, self.swipeGateGeneration == gate,
                       self.swipeLandingPending else { return }
                 // Unknown landing still resolving: keep the gate
