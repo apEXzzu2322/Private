@@ -628,11 +628,20 @@ struct NowPlayingView: View {
         switch phase {
         case .crossing, .takeover:
             // Dynamic clearing in: stack up, placeholder down,
-            // on the reveal's own clock (`revealProgress` is
-            // already at its destination value here).
-            let remaining = phase == .takeover
-                ? MotionCoverModel.takeoverDuration
-                : MotionCoverModel.crossingDuration
+            // on the reveal's own clock. The reveal now overlaps
+            // the settle tail, so by landing it is part-way
+            // through: animate over the remaining clock only,
+            // and start the placeholder at the opacity matching
+            // the reveal fraction — restarting a full clock, or
+            // snapping the placeholder back to opaque at
+            // landing, was the second settle.
+            let remaining = motionCover.revealRemainingDuration
+            var jump = Transaction()
+            jump.disablesAnimations = true
+            withTransaction(jump) {
+                artworkSwipeOffset.landedMotionPlaceholderOpacity =
+                    1 - motionCover.revealFraction
+            }
             withAnimation(.easeInOut(duration: remaining)) {
                 artworkSwipeOffset.motionStackHandoffOpacity = 1
                 artworkSwipeOffset.landedMotionPlaceholderOpacity = 0

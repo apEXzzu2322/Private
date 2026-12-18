@@ -110,6 +110,9 @@ final class MotionCoverModel: ObservableObject {
     /// While pending, first-frame readiness and release requests
     /// are remembered and started by `noteSwipeLanded`.
     private var swipeLandingPending = false
+    /// Invalidates the early-overlap timer below when the card
+    /// lands, is grabbed or cancelled first.
+    private var swipeGateGeneration = 0
     private var swipeRevealPending = false
     private var swipeReleasePending = false
     /// Whether the outgoing hold is a known-static landing
@@ -174,6 +177,28 @@ final class MotionCoverModel: ObservableObject {
         return clamped * clamped * (3 - 2 * clamped)
     }
 
+    /// Crossing visibility, front-loaded: with the frost peak
+    /// near-solid, a symmetric curve kept the incoming video
+    /// invisible for the first half of the crossing, so the
+    /// placeholder sat still and the dynamic cover then
+    /// arrived as a second, separate settle.
+    var revealFraction: Double {
+        phase == .crossing
+            ? Self.smoothstep(min(revealProgress * 1.25, 1))
+            : Self.smoothstep(revealProgress)
+    }
+
+    /// Seconds left on the reveal/release clock, so a handoff
+    /// that starts mid-crossing (swipe landing after the
+    /// overlap below) animates over the remainder instead of
+    /// restarting a full second clock.
+    var revealRemainingDuration: Double {
+        guard let presentationStartedAt else { return presentationDuration }
+        return min(max(presentationDuration
+                       - Date().timeIntervalSince(presentationStartedAt), 0.12),
+                   presentationDuration)
+    }
+
     /// The incoming layer is only ever shown once its first frame
     /// is ready (crossing/takeover), or settled. While holding or
     /// waiting it prerolls at opacity 0, so no black/base-colour
@@ -181,7 +206,7 @@ final class MotionCoverModel: ObservableObject {
     var incomingOpacity: Double {
         switch phase {
         case .idle: return isReady ? 1 : 0
-        case .crossing, .takeover: return Self.smoothstep(revealProgress)
+        case .crossing, .takeover: return revealFraction
         case .holding, .takeoverWaiting, .holdingOutgoing, .releasing:
             return 0
         }
@@ -215,7 +240,7 @@ final class MotionCoverModel: ObservableObject {
     /// over the still cover only settles a touch, with no shift:
     /// the song did not change, only its cover came alive.
     var incomingScale: CGFloat {
-        let reveal = CGFloat(Self.smoothstep(revealProgress))
+        let reveal = CGFloat(revealFraction)
         if phase == .takeover { return 1.05 - 0.05 * reveal }
         let start: CGFloat = revealIsNext ? 1.08 : 0.92
         return start + (1 - start) * reveal
@@ -223,7 +248,7 @@ final class MotionCoverModel: ObservableObject {
 
     var incomingX: CGFloat {
         guard phase == .crossing else { return 0 }
-        let reveal = CGFloat(Self.smoothstep(revealProgress))
+        let reveal = CGFloat(revealFraction)
         return (revealIsNext ? 16 : -16) * (1 - reveal)
     }
 
@@ -327,6 +352,33 @@ final class MotionCoverModel: ObservableObject {
             swipeLandingPending = true
             swipeRevealPending = false
             swipeReleasePending = false
+            // Overlap the reveal with the settle's tail instead
+            // of serialising them: the card spring is visually
+            // landed well before the fixed 0.55s landing timer,
+            // and only then starting a 0.68s crossing read as
+            // two settles — placeholder lands, sits, then the
+            // dynamic cover settles in again (the reported
+            // 二次回位, still present after the gate fixes
+            // because the gate itself was the delay). Starting
+            // the deferred transition at 0.30s lets the frost,
+            // placeholder and video exchange as the card
+            // arrives, one continuous motion; the landing
+            // handoff then animates over the remaining clock.
+            swipeGateGeneration += 1
+            let gate = swipeGateGeneration
+            Task { [weak self] in
+                try? await Task.sleep(for: .seconds(0.30))
+                guard let self, self.swipeGateGeneration == gate,
+                      self.swipeLandingPending else { return }
+                // Unknown landing still resolving: keep the gate
+                // so the lookup gets the full settle, exactly as
+                // before; only a ready/known transition overlaps.
+                if self.phase == .holdingOutgoing,
+                   !self.holdingOutgoingKnownStatic,
+                   !self.swipeReleasePending { return }
+                self.swipeLandingPending = false
+                self.startDeferredSwipeTransition()
+            }
         }
         // Same album keeps its video running; nothing to take over.
         if let track, let saved = store.cached(for: track), saved == cover?.url {
@@ -379,6 +431,7 @@ final class MotionCoverModel: ObservableObject {
     /// square, dynamic layer and frost all exchange from the
     /// landing frame instead of ahead of it.
     func noteSwipeLanded() {
+        swipeGateGeneration += 1
         guard swipeLandingPending else { return }
         swipeLandingPending = false
         startDeferredSwipeTransition()
@@ -390,6 +443,7 @@ final class MotionCoverModel: ObservableObject {
     /// exactly as it was; otherwise the landed song's transition
     /// simply starts now.
     func noteSwipeCancelled(currentTrack: Track?) {
+        swipeGateGeneration += 1
         guard swipeLandingPending else { return }
         swipeLandingPending = false
         if let currentTrack, preparedFromAlbumKey == Self.key(for: currentTrack),
@@ -592,6 +646,8 @@ final class MotionCoverModel: ObservableObject {
             }
             withAnimation(.easeInOut(duration: Self.crossingDuration)) {
                 revealProgress = 1
+            }
+            withAnimation(.easeOut(duration: Self.crossingDuration * 0.72)) {
                 frostStrength = 0
             }
             schedulePresentation(after: Self.crossingDuration + 0.08) { [weak self] in
@@ -786,6 +842,11 @@ final class MotionCoverModel: ObservableObject {
         // start and settle together.
         withAnimation(.easeInOut(duration: Self.crossingDuration)) {
             revealProgress = 1
+        }
+        // Frost lifts ahead of the reveal tail: holding it to
+        // the full crossing hid the incoming video until late,
+        // then let it pop clear as its own settle.
+        withAnimation(.easeOut(duration: Self.crossingDuration * 0.72)) {
             frostStrength = 0
         }
         schedulePresentation(after: Self.crossingDuration + 0.08) { [weak self] in
@@ -925,6 +986,7 @@ final class MotionCoverModel: ObservableObject {
         cancelStillRelease()
         stillSuppressionKey = nil
         stillSuppressionValue = false
+        swipeGateGeneration += 1
         swipeLandingPending = false
         swipeRevealPending = false
         swipeReleasePending = false

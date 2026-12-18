@@ -395,9 +395,14 @@ final class ButtonSkipTransitionModel: ObservableObject {
         // clock — the longer crossing when a dynamic cover is
         // clearing in, the release otherwise — so the single
         // frost layer and the cover exchange stay in step.
+        // Incoming-dynamic frost clears on the motion frost's
+        // own shortened leg (crossing * 0.72), not the full
+        // crossing: the video is already front-loaded visible
+        // by then, and holding this pulse to the full clock
+        // read as a second settle after the cover arrived.
         let duration = isMotionPulse
             ? (incomingKnownMotion
-               ? MotionCoverModel.crossingDuration
+               ? MotionCoverModel.crossingDuration * 0.72
                : MotionCoverModel.releaseDuration)
             : max(0.30, 0.62 * remaining)
         // Ease-in-out both ways: the frost clears gradually and
