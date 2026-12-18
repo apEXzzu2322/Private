@@ -19,7 +19,7 @@ enum GeneralCapsuleKind: Hashable {
         switch self {
         case .playback: return "播放"
         case .sound: return "音效"
-        case .aiStems: return "AI 分轨"
+        case .aiStems: return "分轨"
         case .cover: return "封面"
         }
     }
