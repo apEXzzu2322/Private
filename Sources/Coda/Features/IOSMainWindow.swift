@@ -1650,7 +1650,7 @@ private enum TabSwipeMetrics {
     /// blurred snapshot, see `apply`): quantized in coarse steps,
     /// so the live page is re-filtered at most a few times per
     /// swipe instead of at a new radius every frame.
-    static let maxBlur: CGFloat = 10
+    static let maxBlur: CGFloat = 15
     /// Fraction of the finger's travel the outgoing page drifts
     /// against the push (the native push parallax).
     static let outgoingParallax: CGFloat = 0.28
@@ -1676,11 +1676,11 @@ private enum TabSwipeMetrics {
     /// monotonically as the outgoing page is covered and
     /// reversing on a cancel.
     static func veilAlpha(_ progress: CGFloat) -> CGFloat {
-        ramp(progress, from: 0, to: 1) * 0.12
+        ramp(progress, from: 0, to: 1) * 0.20
     }
 
     static func dimAlpha(_ progress: CGFloat) -> CGFloat {
-        ramp(progress, from: 0, to: 1) * 0.18
+        ramp(progress, from: 0, to: 1) * 0.26
     }
 
     // Layer alphas: the outgoing page stays opaque underneath
@@ -1690,7 +1690,10 @@ private enum TabSwipeMetrics {
     static func outgoingSharpAlpha(_ progress: CGFloat) -> CGFloat { 1 }
 
     static func outgoingBlurredAlpha(_ progress: CGFloat) -> CGFloat {
-        ramp(progress, from: 0, to: 1) * 0.9
+        // Fully frosted before the push lands, so the exposed
+        // strip of the outgoing page reads as heavy frosted
+        // glass instead of a still-readable page.
+        ramp(progress, from: 0, to: 0.85)
     }
 
     /// Custom pages have one live layer instead of sharp/blurred
@@ -1708,7 +1711,7 @@ private enum TabSwipeMetrics {
 
     /// Blur amount 0…1 for the outgoing side (custom pages).
     static func outgoingBlur(_ progress: CGFloat) -> CGFloat {
-        ramp(progress, from: 0, to: 1)
+        ramp(progress, from: 0, to: 0.85)
     }
 
     static func incomingBlur(_ progress: CGFloat) -> CGFloat { 0 }
@@ -2972,7 +2975,7 @@ private struct TabSwipeGestureView: UIViewRepresentable {
         }
 
         /// A pre-rendered blurred twin of a page: the page drawn
-        /// once into a bitmap ~8x smaller, scaled back up by the
+        /// once into a bitmap ~12x smaller, scaled back up by the
         /// image view's interpolation. That is the whole blur —
         /// a static texture the compositor crossfades by opacity
         /// and translation, with no per-frame filter work. (The
@@ -2983,7 +2986,7 @@ private struct TabSwipeGestureView: UIViewRepresentable {
         private static func blurredImageView(of view: UIView) -> UIImageView? {
             guard view.bounds.width > 0, view.bounds.height > 0 else { return nil }
             let format = UIGraphicsImageRendererFormat()
-            format.scale = 1.0 / 8.0
+            format.scale = 1.0 / 12.0
             format.opaque = true
             let image = UIGraphicsImageRenderer(size: view.bounds.size,
                                                 format: format).image { _ in
