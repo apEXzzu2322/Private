@@ -8,11 +8,13 @@ import SwiftUI
 // MARK: - 通用页胶囊入口
 
 enum GeneralCapsuleKind: Hashable {
+    case quality
     case sound
     case autoMix
 
     var title: LocalizedStringKey {
         switch self {
+        case .quality: return "音质"
         case .sound: return "音效"
         case .autoMix: return "歌曲过渡"
         }
@@ -20,6 +22,7 @@ enum GeneralCapsuleKind: Hashable {
 
     var systemImage: String {
         switch self {
+        case .quality: return "hifispeaker"
         case .sound: return "slider.horizontal.3"
         case .autoMix: return "point.topleft.down.to.point.bottomright.curvepath"
         }
@@ -31,6 +34,7 @@ enum GeneralCapsuleKind: Hashable {
         switch self {
         // 音效收起高级调节时按此比例，高级展开时页面层升到 0.88，
         // 胶囊随展开/收缩弹性长高/变矮，不留大片空玻璃。
+        case .quality: return 0.42
         case .sound: return 0.46
         case .autoMix: return 0.78
         }
@@ -38,6 +42,7 @@ enum GeneralCapsuleKind: Hashable {
 
     var minHeight: CGFloat {
         switch self {
+        case .quality: return 300
         case .sound: return 320
         case .autoMix: return 520
         }
@@ -45,6 +50,7 @@ enum GeneralCapsuleKind: Hashable {
 
     var accessibilityID: String {
         switch self {
+        case .quality: return "generalCapsuleQuality"
         case .sound: return "generalCapsuleSound"
         case .autoMix: return "generalCapsuleAutoMix"
         }
@@ -52,6 +58,7 @@ enum GeneralCapsuleKind: Hashable {
 
     var entryAccessibilityID: String {
         switch self {
+        case .quality: return "generalEntryQuality"
         case .sound: return "generalEntrySound"
         case .autoMix: return "generalEntryAutoMix"
         }
@@ -480,9 +487,41 @@ struct GeneralCapsuleContent: View {
 
     var body: some View {
         switch kind {
+        case .quality: GeneralQualityCapsuleContent()
         case .sound: StudioTuningCapsuleContent(advancedExpanded: $soundAdvancedExpanded)
         case .autoMix: GeneralAutoMixCapsuleContent()
         }
+    }
+}
+
+/// 音质胶囊：原音质与缓存页的播放音质组搬入（Wi-Fi/移动网络
+/// 两个 Picker 红色上下箭头 + 优先全景声），绑定不变。
+private struct GeneralQualityCapsuleContent: View {
+    @EnvironmentObject private var settings: SettingsManager
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.component) {
+            GeneralCapsulePickerRow("Wi-Fi 播放音质", selection: $settings.wifiPlaybackQuality) {
+                ForEach(PlaybackQualityLevel.allCases) { level in
+                    Text(level.title).tag(level)
+                }
+            }
+            Divider()
+            GeneralCapsulePickerRow("移动网络播放音质", selection: $settings.cellularPlaybackQuality) {
+                ForEach(PlaybackQualityLevel.allCases) { level in
+                    Text(level.title).tag(level)
+                }
+            }
+            Divider()
+            Toggle(isOn: $settings.preferSpatialAudio) {
+                Label("优先全景声", systemImage: "headphones")
+            }
+            .accessibilityIdentifier("preferSpatialAudio")
+            Text("按当前网络环境自动选择期望音质；音源达不到期望音质时，自动选用可播放的最高音质。")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
+        .capsuleContentPadding()
     }
 }
 

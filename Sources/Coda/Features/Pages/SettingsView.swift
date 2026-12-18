@@ -10,6 +10,8 @@ enum SettingsPage: Hashable {
     case shortcuts
     #endif
     case audioAndCache
+    case playback
+    case syncSettings
     case autoMix
     case sourceManagement
     case storage
@@ -53,22 +55,40 @@ struct SettingsView: View {
                 // 源管理与通用同组：官方源、自定义源、安装官方源都在这一页，
                 // 原「插件」与「自定义源管理」两个入口已完全取代并删除。
                 SourceManagementSettingsLink()
+                #if os(macOS)
                 SettingsPageLink(page: .audioAndCache, title: "音质与缓存", systemImage: "hifispeaker") {
                     Text(settings.usesCellularQuality ? settings.cellularPlaybackQuality.title : settings.wifiPlaybackQuality.title)
                 }
-                #if os(macOS)
-                // iOS 歌曲过渡已提到通用页底部胶囊，设置根入口移除；
+
+                // iOS 音质/音效/歌曲过渡在播放设置页底部胶囊，设置根入口移除；
                 // Mac 通用页是外观页，歌曲过渡仍从这里进，功能不丢失。
                 AutoMixSettingsLink()
                 #endif
             }
 
+            #if os(iOS)
+            // 播放设置与通用/源管理平行、不同组。
+            Section {
+                SettingsPageLink(page: .playback, title: "播放设置", systemImage: "play.circle")
+            }
+
+            // 同步设置与通用平行、不同组（剪贴板 + iCloud）。
+            Section {
+                SyncSettingsOverviewLink()
+            }
+            #else
             Section {
                 SettingsPageLink(page: .storage, title: "存储空间", systemImage: "internaldrive")
                 SyncSettingsLink()
             }
+            #endif
 
+            // 最后一组：Coda 头部打头，漏掉的都在这里。
             Section {
+                SettingsCodaHeader()
+                #if os(iOS)
+                SettingsPageLink(page: .storage, title: "存储空间", systemImage: "internaldrive")
+                #endif
                 SettingsPageLink(page: .runLog, title: "运行日志", systemImage: "list.bullet.rectangle")
                 SettingsPageLink(page: .about, title: "关于", systemImage: "info.circle")
             }
@@ -92,6 +112,8 @@ struct SettingsPageView: View {
         case .shortcuts: ShortcutSettingsView()
         #endif
         case .audioAndCache: AudioAndCacheSettingsPage()
+        case .playback: PlaybackSettingsPage()
+        case .syncSettings: SyncSettingsOverviewPage()
         case .autoMix: AutoMixSettingsPage()
         case .sourceManagement: SourceManagementView()
         case .storage: StorageSettingsPage()
@@ -136,6 +158,23 @@ private struct AutoMixSettingsLink: View {
     var body: some View {
         SettingsPageLink(page: .autoMix, title: "歌曲过渡", systemImage: "point.topleft.down.to.point.bottomright.curvepath") {
             Text(settings.gaplessPlaybackEnabled ? "无缝播放" : (settings.automixEnabled ? "AutoMix" : "已关闭"))
+        }
+    }
+}
+
+/// 同步设置根入口：状态与异常标记同原 iCloud 同步入口。
+private struct SyncSettingsOverviewLink: View {
+    @ObservedObject private var sync = SyncService.shared
+    @ObservedObject private var plugins = PluginManager.shared
+
+    var body: some View {
+        SettingsPageLink(page: .syncSettings, title: "同步设置", systemImage: "arrow.triangle.2.circlepath") {
+            if sync.errorMessage != nil || (sync.connected && !plugins.pluginsAwaitingApproval.isEmpty) {
+                Image(systemName: "exclamationmark.circle.fill")
+                    .foregroundStyle(.orange)
+                    .accessibilityLabel("需要处理")
+            }
+            Text(sync.enabled ? "已开启" : "已关闭")
         }
     }
 }
@@ -201,15 +240,6 @@ private struct GeneralSettingsPage: View {
     /// macOS「高级调节」大卡是否打开。状态放在页面一级，大卡浮层才能
     /// 盖满整页从底部升起，而不是锚定在行内原地展开。
     @State private var advancedTuningPresented = false
-    /// iOS 通用页当前打开的胶囊（音效/歌曲过渡），
-    /// 同一时间只开一个，连点入口只重复赋值同一值。
-    @State private var presentedCapsule: GeneralCapsuleKind?
-    /// 音效胶囊高级调节是否展开，决定音效胶囊高度。
-    @State private var soundAdvancedExpanded = false
-    /// 胶囊高度只依赖 Studio 开关与混音方式两个值：只订阅这两个
-    /// 发布者并去重，胶囊内拖滑杆/拉杆时整页 Form 不跟着重建。
-    @State private var studioEnabled = StudioTuningController.shared.enabled
-    @State private var autoMixMode = AutoMixPreferences.shared.mode
 
     var body: some View {
         #if os(macOS)
@@ -234,20 +264,16 @@ private struct GeneralSettingsPage: View {
             StudioTuningAdvancedCard()
         })
         #else
-        // 主题/封面菜单弹窗、播放三开关单独拉出、音效/歌曲过渡
-        // 进底部胶囊大卡。封面两开关只在 iPhone 上有效，入口条件
-        // 与原封面 Section 一致，iPad 上不出现无效入口。
+        // 主题/封面菜单弹窗、播放三开关单独拉出。音质/音效/歌曲过渡
+        // 已移到播放设置页底部胶囊。封面两开关只在 iPhone 上有效，
+        // 入口条件与原封面 Section 一致，iPad 上不出现无效入口。
         SettingsPageForm {
-            // 主题 + 封面一组（菜单弹窗、上下箭头），播放一组，
-            // 音效 + 歌曲过渡一组（底部胶囊、右箭头）。
             Section {
                 themePicker
                 if UIDevice.current.userInterfaceIdiom == .phone {
                     GeneralCoverMenuRow()
                 }
             }
-            // 播放三项单独拉出来，保持开关按钮，不进胶囊/菜单。
-            // 摇一摇切换横竖屏只在 iPhone 上有意义，条件与原通用页一致。
             Section {
                 Toggle("播放页常亮", isOn: $settings.keepNowPlayingAwake)
                 Toggle("与其他应用同播", isOn: $settings.mixWithOtherApps)
@@ -255,56 +281,8 @@ private struct GeneralSettingsPage: View {
                     Toggle("摇一摇横竖屏", isOn: $settings.shakeToRotate)
                 }
             }
-            // 音效 + 歌曲过渡一组，底部胶囊、右箭头。
-            Section {
-                GeneralCapsuleEntryRow(kind: .sound, presented: $presentedCapsule)
-                GeneralCapsuleEntryRow(kind: .autoMix, presented: $presentedCapsule)
-            }
-        }
-        .onReceive(StudioTuningController.shared.$enabled.removeDuplicates()) {
-            studioEnabled = $0
-        }
-        .onReceive(AutoMixPreferences.shared.$mode.removeDuplicates()) {
-            autoMixMode = $0
         }
         .settingsPageTitle("通用")
-        // 胶囊打开时不让返回按钮把整页带走，关闭走下滑/点背景/关闭按钮。
-        .navigationBarBackButtonHidden(presentedCapsule != nil)
-        .preference(key: GeneralCapsulePresentedPreferenceKey.self,
-                    value: presentedCapsule != nil)
-        .modifier(BottomCapsulePresentation(
-            item: $presentedCapsule,
-            title: { $0.title },
-            heightFraction: { kind in
-                switch kind {
-                case .sound:
-                    if !studioEnabled { return 0.32 }
-                    return soundAdvancedExpanded ? 0.88 : kind.heightFraction
-                case .autoMix:
-                    // 关时只剩两个开关不留空玻璃；智能全开最高，
-                    // 固定模式居中。高度变化走胶囊同一条弹性曲线。
-                    if !settings.automixEnabled { return 0.34 }
-                    return autoMixMode == .smart ? 0.88 : 0.66
-                default:
-                    return kind.heightFraction
-                }
-            },
-            minHeight: { kind in
-                switch kind {
-                case .sound:
-                    if !studioEnabled { return 220 }
-                    return soundAdvancedExpanded ? 480 : kind.minHeight
-                case .autoMix:
-                    if !settings.automixEnabled { return 260 }
-                    return autoMixMode == .smart ? 560 : 460
-                default:
-                    return kind.minHeight
-                }
-            },
-            accessibilityID: { $0.accessibilityID }
-        ) { kind in
-            GeneralCapsuleContent(kind: kind, soundAdvancedExpanded: $soundAdvancedExpanded)
-        })
         #endif
     }
 
@@ -327,14 +305,96 @@ private struct GeneralSettingsPage: View {
     }
 }
 
+/// 播放设置（与通用/源管理平行、不同组）：缓存两项一组直接拉出，
+/// 音质/音效/歌曲过渡一组，依次进底部胶囊。音源分段在源管理顶部。
+private struct PlaybackSettingsPage: View {
+    @EnvironmentObject private var settings: SettingsManager
+    /// 当前打开的胶囊，同一时间只开一个。
+    @State private var presentedCapsule: GeneralCapsuleKind?
+    @State private var soundAdvancedExpanded = false
+    /// 胶囊高度只依赖 Studio 开关与混音方式：只订阅这两个发布者
+    /// 并去重，胶囊内拖滑杆/拉杆时整页 Form 不跟着重建。
+    @State private var studioEnabled = StudioTuningController.shared.enabled
+    @State private var autoMixMode = AutoMixPreferences.shared.mode
+
+    var body: some View {
+        #if os(iOS)
+        SettingsPageForm {
+            Section {
+                Picker("Wi-Fi 预缓存", selection: $settings.wifiPrefetchCount) {
+                    ForEach(SettingsManager.prefetchCountChoices, id: \.self) { count in
+                        Text(count == 0 ? "关闭" : "\(count) 首").tag(count)
+                    }
+                }
+                .disabled(!settings.enableAudioCache)
+                Picker("移动网络预缓存", selection: $settings.cellularPrefetchCount) {
+                    ForEach(SettingsManager.prefetchCountChoices, id: \.self) { count in
+                        Text(count == 0 ? "关闭" : "\(count) 首").tag(count)
+                    }
+                }
+                .disabled(!settings.enableAudioCache)
+            } footer: {
+                Text("播放时按队列顺序提前缓存接下来的歌曲；关闭音频缓存或低电量模式下不触发。")
+            }
+            Section {
+                GeneralCapsuleEntryRow(kind: .quality, presented: $presentedCapsule)
+                GeneralCapsuleEntryRow(kind: .sound, presented: $presentedCapsule)
+                GeneralCapsuleEntryRow(kind: .autoMix, presented: $presentedCapsule)
+            }
+        }
+        .onReceive(StudioTuningController.shared.$enabled.removeDuplicates()) {
+            studioEnabled = $0
+        }
+        .onReceive(AutoMixPreferences.shared.$mode.removeDuplicates()) {
+            autoMixMode = $0
+        }
+        .settingsPageTitle("播放设置")
+        .navigationBarBackButtonHidden(presentedCapsule != nil)
+        .preference(key: GeneralCapsulePresentedPreferenceKey.self,
+                    value: presentedCapsule != nil)
+        .modifier(BottomCapsulePresentation(
+            item: $presentedCapsule,
+            title: { $0.title },
+            heightFraction: { kind in
+                switch kind {
+                case .sound:
+                    if !studioEnabled { return 0.32 }
+                    return soundAdvancedExpanded ? 0.88 : kind.heightFraction
+                case .autoMix:
+                    if !settings.automixEnabled { return 0.34 }
+                    return autoMixMode == .smart ? 0.88 : 0.66
+                default:
+                    return kind.heightFraction
+                }
+            },
+            minHeight: { kind in
+                switch kind {
+                case .sound:
+                    if !studioEnabled { return 220 }
+                    return soundAdvancedExpanded ? 480 : kind.minHeight
+                case .autoMix:
+                    if !settings.automixEnabled { return 260 }
+                    return autoMixMode == .smart ? 560 : 460
+                default:
+                    return kind.minHeight
+                }
+            },
+            accessibilityID: { $0.accessibilityID }
+        ) { kind in
+            GeneralCapsuleContent(kind: kind, soundAdvancedExpanded: $soundAdvancedExpanded)
+        })
+        #else
+        AudioAndCacheSettingsPage()
+        #endif
+    }
+}
+
 private struct AudioAndCacheSettingsPage: View {
     @ObservedObject private var settings = SettingsManager.shared
 
     var body: some View {
         SettingsPageForm {
             SettingsPageHeader("音质与缓存")
-
-            PlaybackSourceModeSection()
 
             Section {
                 Picker("Wi-Fi 播放音质", selection: $settings.wifiPlaybackQuality) {
@@ -408,13 +468,87 @@ private struct StorageSettingsPage: View {
     }
 }
 
+/// 同步设置（与通用平行、不同组）：剪贴板四项一组，iCloud 一组
+/// （开关 + 同步设置详情入口）。登录两项从账号管理搬来，
+/// 插件两项是清单式同步（列表+状态+索引）。
+private struct SyncSettingsOverviewPage: View {
+    @StateObject private var fileImporter = FilePicker()
+    @ObservedObject private var accounts = MusicAccountManager.shared
+    @ObservedObject private var aggregate = AggregateMode.shared
+    @ObservedObject private var sync = SyncService.shared
+    @State private var errorMessage: String?
+
+    var body: some View {
+        SettingsPageForm {
+            Section("剪贴板") {
+                clipboardButton("导出登录数据到剪贴板", systemImage: "square.and.arrow.up") {
+                    Platform.copyToPasteboard(string: try accounts.exportLoginData())
+                    ToastCenter.shared.show(String(localized: "登录数据已复制到剪贴板"))
+                }
+                .disabled(accounts.isSwitching)
+                clipboardButton("从剪贴板导入登录数据", systemImage: "square.and.arrow.down") {
+                    let count = try accounts.importLoginData(Platform.pasteboardString ?? "")
+                    Task {
+                        if !AccountStore.shared.hasAuthCookie { await aggregate.adoptBase() }
+                        await aggregate.refresh(force: true)
+                    }
+                    ToastCenter.shared.show(count > 0
+                        ? String(localized: "已导入 \(count) 个账号，可在列表中启用")
+                        : String(localized: "当前账号已登录，无需重复导入"))
+                }
+                .disabled(accounts.isSwitching)
+                clipboardButton("导出插件数据到剪贴板", systemImage: "square.and.arrow.up") {
+                    Platform.copyToPasteboard(string: try PluginManager.shared.exportPluginManifest())
+                    ToastCenter.shared.show(String(localized: "插件清单已复制到剪贴板"))
+                }
+                clipboardButton("从剪贴板导入插件数据", systemImage: "square.and.arrow.down") {
+                    let result = try PluginManager.shared.importPluginManifest(Platform.pasteboardString ?? "")
+                    var message = String(localized: "已应用 \(result.applied) 个插件状态")
+                    if result.indexesAdded > 0 {
+                        message += String(localized: "，新增 \(result.indexesAdded) 个插件源")
+                    }
+                    if !result.missing.isEmpty {
+                        message += String(localized: "；尚未安装：\(result.missing.joined(separator: "、"))，可在源管理里安装")
+                    }
+                    ToastCenter.shared.show(message)
+                }
+            }
+            Section("iCloud") {
+                SyncToggleRow()
+                SettingsPageLink(page: .sync, title: "iCloud 同步设置", systemImage: "icloud") {
+                    Text(sync.enabled ? "已开启" : "已关闭")
+                }
+            }
+        }
+        .filePickerHost(fileImporter)
+        .settingsPageTitle("同步设置")
+        .alert("同步操作失败", isPresented: Binding(get: { errorMessage != nil },
+                                                     set: { if !$0 { errorMessage = nil } })) {
+            Button("好", role: .cancel) { errorMessage = nil }
+        } message: { Text(errorMessage ?? "") }
+    }
+
+    private func clipboardButton(_ title: LocalizedStringKey, systemImage: String,
+                                 action: @escaping () throws -> Void) -> some View {
+        Button {
+            do { try action() } catch { errorMessage = error.localizedDescription }
+        } label: {
+            Label(title, systemImage: systemImage)
+                .foregroundStyle(Theme.accent)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
 private struct SyncSettingsPage: View {
     @StateObject private var fileImporter = FilePicker()
 
     var body: some View {
         SettingsPageForm { SyncSettingsSection() }
             .filePickerHost(fileImporter)
-            .settingsPageTitle("iCloud 同步")
+            .settingsPageTitle("iCloud 同步设置")
     }
 }
 
