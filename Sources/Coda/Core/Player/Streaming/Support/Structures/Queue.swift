@@ -61,7 +61,7 @@ final class Queue<Element: Equatable>: Sequence, CustomDebugStringConvertible {
     func insert(item: Element, at index: Int) {
         // Clamp instead of trapping: callers compute the index from queue
         // state that may have changed (dequeue/clear) since it was derived.
-        _storage.insert(item, at: min(max(index, 0), count))
+        _storage.insert(item, at: Swift.min(Swift.max(index, 0), count))
     }
 
     func remove(item: Element) {
