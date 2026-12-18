@@ -104,7 +104,7 @@ final class CustomSourcesPresentation: ObservableObject {
     }
 }
 
-/// Settings → 自定义源管理: scripts the user imports in the LX Music custom-source
+/// Settings → 源管理 → 自定义源组: scripts the user imports in the LX Music custom-source
 /// format. Coda ships none. Enabled scripts are listed first, disabled ones
 /// after them; the order is kept automatically and cannot be changed by hand.
 struct CustomSourcesSection: View {
@@ -115,6 +115,10 @@ struct CustomSourcesSection: View {
 
     var body: some View {
         Section {
+            if store.sources.isEmpty {
+                Text("尚未添加自定义源")
+                    .foregroundStyle(.secondary)
+            }
             ForEach(store.sources) { source in
                 row(source)
             }
@@ -147,7 +151,7 @@ struct CustomSourcesSection: View {
             .modifier(AccountActionStyle())
             if presentation.isImporting { ProgressView("正在导入音源…") }
         } header: {
-            SettingsPageHeader("自定义源管理")
+            Text("自定义源")
         }
         .disabled(presentation.isImporting)
         .task { await store.loadEnabled() }

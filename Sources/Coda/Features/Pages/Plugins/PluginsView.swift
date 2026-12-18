@@ -121,91 +121,249 @@ final class PluginInstallFlow: ObservableObject {
     }
 }
 
-/// Settings → 插件. Coda ships no plugin: everything here was added by the user.
-struct PluginsView: View {
+/// 官方源里折叠起来的两类：只用于匹配、停用/未启用。
+/// 启用的直接列在「官方源」组里，这两类点开底部胶囊再看，
+/// 胶囊里仍可进每个插件的详情页，功能不丢失。
+enum FoldedPluginCategory: Hashable {
+    case matchOnly
+    case disabled
+
+    var title: LocalizedStringKey {
+        switch self {
+        case .matchOnly: return "只用于匹配"
+        case .disabled: return "停用 / 未启用"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .matchOnly: return "arrow.triangle.branch"
+        case .disabled: return "pause.circle"
+        }
+    }
+
+    var emptyText: LocalizedStringKey {
+        switch self {
+        case .matchOnly: return "没有只用于匹配的官方源"
+        case .disabled: return "没有停用或未启用的官方源"
+        }
+    }
+}
+
+/// Settings → 源管理（与通用同组）。三组灰色组名：
+/// 「官方源」只列启用的插件，只用于匹配与停用/未启用两类折叠进底部胶囊；
+/// 「自定义源」是原自定义源管理的全部内容；「安装官方源」是从文件/网址
+/// 安装与插件源。原「插件」与「自定义源管理」入口已被本页完全取代。
+struct SourceManagementView: View {
     @ObservedObject private var manager = PluginManager.shared
     @StateObject private var flow = PluginInstallFlow()
+    @StateObject private var customPresentation = CustomSourcesPresentation()
+    /// 插件安装与自定义源导入共用一个文件选择器，呈现时各自带类型与回调。
     @StateObject private var fileImporter = FilePicker()
+    /// 当前打开的折叠类胶囊，同一时间只开一个。
+    @State private var foldedCategory: FoldedPluginCategory?
+
+    /// 启用的官方源：已确认权限且至少一个音源处于启用状态。
+    private var enabledPlugins: [InstalledPlugin] {
+        manager.plugins.filter { plugin in
+            plugin.isApproved
+                && plugin.manifest.sources.contains { manager.state(of: $0.id) == .enabled }
+        }
+    }
+
+    private func foldedPlugins(_ category: FoldedPluginCategory) -> [InstalledPlugin] {
+        let enabledIDs = Set(enabledPlugins.map(\.id))
+        return manager.plugins.filter { plugin in
+            guard !enabledIDs.contains(plugin.id) else { return false }
+            switch category {
+            case .matchOnly:
+                return plugin.isApproved
+                    && plugin.manifest.sources.contains { manager.state(of: $0.id) == .matchOnly }
+            case .disabled:
+                // 其余全部归这里：音源全停用、没有音源、或尚未确认权限，
+                // 一个插件都不会因为分类被藏掉。
+                return !(plugin.isApproved
+                    && plugin.manifest.sources.contains { manager.state(of: $0.id) == .matchOnly })
+            }
+        }
+    }
 
     var body: some View {
-        Form {
-            Group {
-                if !manager.crashedPlugins.isEmpty {
-                    Section {
-                        Label("上次启动插件时应用意外退出，以下插件已暂停：\(manager.crashedPlugins.compactMap { manager.plugin($0)?.manifest.name.localized }.joined(separator: "、"))",
-                              systemImage: "exclamationmark.triangle")
-                            .foregroundStyle(.orange)
-                    }
-                }
-
-                Section("已安装") {
-                    if manager.plugins.isEmpty {
-                        Text("尚未安装插件")
-                            .foregroundStyle(.secondary)
-                    }
-                    ForEach(manager.plugins) { plugin in
-                        NavigationLink {
-                            PluginDetailView(pluginID: plugin.id, flow: flow)
-                        } label: {
-                            PluginRow(plugin: plugin)
+        // Alerts/sheets hang off the container, not the Form, so they
+        // survive List updates (与原插件页/自定义源页一致)。
+        VStack(spacing: 0) {
+            Form {
+                Group {
+                    if !manager.crashedPlugins.isEmpty {
+                        Section {
+                            Label("上次启动插件时应用意外退出，以下插件已暂停：\(manager.crashedPlugins.compactMap { manager.plugin($0)?.manifest.name.localized }.joined(separator: "、"))",
+                                  systemImage: "exclamationmark.triangle")
+                                .foregroundStyle(.orange)
                         }
                     }
-                }
 
-                Section("安装插件") {
-                    Button {
-                        fileImporter.present(PluginInstallFlow.packageContentTypes, asCopy: true,
-                                             allowsMultipleSelection: true) { [flow] in flow.importFiles($0) }
-                    } label: {
-                        Label("从文件安装…", systemImage: "doc.badge.plus")
-                    }
-                    Button {
-                        flow.link = ""
-                        flow.showsLinkPrompt = true
-                    } label: {
-                        Label("从网址安装…", systemImage: "link.badge.plus")
-                    }
-                    NavigationLink {
-                        PluginIndexesView(flow: flow)
-                    } label: {
-                        Label("插件源", systemImage: "tray.full")
-                    }
-                    if flow.isWorking { ProgressView("正在读取插件…") }
-                }
-                .disabled(flow.isWorking)
+                    officialSourcesSection
 
-                if !manager.updates.isEmpty {
-                    Section("可更新") {
-                        ForEach(manager.updates.values.sorted { $0.id < $1.id }) { entry in
-                            HStack {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(entry.name)
-                                    Text("\(manager.plugin(entry.id)?.manifest.version ?? "") → \(entry.version)")
-                                        .font(Theme.Typography.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                Button("更新") { flow.install(entry, from: nil) }
-                                    .buttonStyle(.borderless)
-                            }
-                        }
-                    }
+                    CustomSourcesSection(presentation: customPresentation)
+
+                    installSection
                 }
+                .pageFormRows()
             }
-            .pageFormRows()
+            .pageFormStyle()
+            .filePickerHost(fileImporter)
         }
-        .pageFormStyle()
-        .navigationTitle("插件")
+        .navigationTitle("源管理")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
+        // 胶囊打开时不让返回按钮把整页带走，关闭走下滑/点背景/关闭按钮。
+        .navigationBarBackButtonHidden(foldedCategory != nil)
         #endif
-        .filePickerHost(fileImporter)
+        // 胶囊打开期间禁用设置 sheet 下滑关闭，胶囊下滑只收胶囊。
+        .preference(key: GeneralCapsulePresentedPreferenceKey.self,
+                    value: foldedCategory != nil)
         .modifier(PluginInstallPresenter(flow: flow))
+        .modifier(CustomSourcesPresenter(presentation: customPresentation))
+        .modifier(BottomCapsulePresentation(
+            item: $foldedCategory,
+            title: { $0.title },
+            heightFraction: { _ in 0.62 },
+            minHeight: { _ in 320 },
+            accessibilityID: { category in
+                category == .matchOnly ? "foldedMatchOnlyPlugins" : "foldedDisabledPlugins"
+            }
+        ) { category in
+            foldedCapsuleContent(category)
+        })
         .task {
             await PluginManager.shared.bootstrap()
             await manager.refreshIndexes()
             await manager.checkUpdateURLs()
         }
+    }
+
+    /// 官方源组：只列启用的；另两类折叠成入口行，点开底部胶囊。
+    /// 可更新的官方源也留在这组里，不另起一组。
+    private var officialSourcesSection: some View {
+        Section("官方源") {
+            if enabledPlugins.isEmpty {
+                if manager.plugins.isEmpty {
+                    Text("尚未安装插件").foregroundStyle(.secondary)
+                } else {
+                    Text("尚未启用官方源").foregroundStyle(.secondary)
+                }
+            }
+            ForEach(enabledPlugins) { plugin in
+                NavigationLink {
+                    PluginDetailView(pluginID: plugin.id, flow: flow)
+                } label: {
+                    PluginRow(plugin: plugin)
+                }
+            }
+            foldedEntryRow(.matchOnly)
+            foldedEntryRow(.disabled)
+            ForEach(manager.updates.values.sorted { $0.id < $1.id }) { entry in
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(entry.name)
+                        Text("\(manager.plugin(entry.id)?.manifest.version ?? "") → \(entry.version)")
+                            .font(Theme.Typography.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("更新") { flow.install(entry, from: nil) }
+                        .buttonStyle(.borderless)
+                }
+            }
+        }
+    }
+
+    /// 折叠类入口行：图标标题黑白、数量灰色、右箭头红色，
+    /// 与通用页底部胶囊入口同一套样式。
+    private func foldedEntryRow(_ category: FoldedPluginCategory) -> some View {
+        Button {
+            foldedCategory = category
+        } label: {
+            HStack(spacing: Theme.Spacing.control) {
+                Image(systemName: category.systemImage)
+                    .foregroundStyle(.primary)
+                    .frame(width: 24, alignment: .center)
+                    .accessibilityHidden(true)
+                Text(category.title)
+                    .foregroundStyle(.primary)
+                    .layoutPriority(1)
+                Spacer(minLength: Theme.Spacing.control)
+                Text("\(foldedPlugins(category).count)")
+                    .foregroundStyle(.secondary)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Theme.accent)
+                    .accessibilityHidden(true)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint("打开底部胶囊")
+    }
+
+    /// 折叠类胶囊内容：该类全部插件，点任意一行进详情页；
+    /// 返回后胶囊仍在，可继续看同类其他插件。
+    private func foldedCapsuleContent(_ category: FoldedPluginCategory) -> some View {
+        let plugins = foldedPlugins(category)
+        return VStack(alignment: .leading, spacing: 0) {
+            if plugins.isEmpty {
+                Text(category.emptyText)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, Theme.Spacing.control)
+            }
+            ForEach(Array(plugins.enumerated()), id: \.element.id) { index, plugin in
+                if index > 0 {
+                    Divider()
+                }
+                NavigationLink {
+                    PluginDetailView(pluginID: plugin.id, flow: flow)
+                } label: {
+                    HStack(spacing: Theme.Spacing.control) {
+                        PluginRow(plugin: plugin)
+                        Spacer(minLength: Theme.Spacing.control)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.tertiary)
+                            .accessibilityHidden(true)
+                    }
+                    .contentShape(Rectangle())
+                    .padding(.vertical, Theme.Spacing.control)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .capsuleContentPadding()
+    }
+
+    /// 安装官方源组：原插件页「安装插件」三行原样搬入。
+    private var installSection: some View {
+        Section("安装官方源") {
+            Button {
+                fileImporter.present(PluginInstallFlow.packageContentTypes, asCopy: true,
+                                     allowsMultipleSelection: true) { [flow] in flow.importFiles($0) }
+            } label: {
+                Label("从文件安装…", systemImage: "doc.badge.plus")
+            }
+            Button {
+                flow.link = ""
+                flow.showsLinkPrompt = true
+            } label: {
+                Label("从网址安装…", systemImage: "link.badge.plus")
+            }
+            NavigationLink {
+                PluginIndexesView(flow: flow)
+            } label: {
+                Label("插件源", systemImage: "tray.full")
+            }
+            if flow.isWorking { ProgressView("正在读取插件…") }
+        }
+        .disabled(flow.isWorking)
     }
 }
 
@@ -750,17 +908,21 @@ struct PluginIndexesView: View {
     }
 }
 
-/// The Settings row that opens the plugin page.
-struct PluginsSettingsLink: View {
+/// The Settings row that opens 源管理, in the same group as 通用.
+/// Flags plugin updates and plugins waiting for approval.
+struct SourceManagementSettingsLink: View {
     @ObservedObject private var manager = PluginManager.shared
 
     var body: some View {
-        SettingsPageLink(page: .plugins, title: "插件", systemImage: "puzzlepiece.extension") {
-            if !manager.plugins.isEmpty {
-                Text("\(manager.plugins.count)")
+        SettingsPageLink(page: .sourceManagement, title: "源管理", systemImage: "waveform.badge.plus") {
+            if !manager.pluginsAwaitingApproval.isEmpty {
+                Image(systemName: "exclamationmark.circle.fill")
+                    .foregroundStyle(.orange)
+                    .accessibilityLabel("有插件待确认")
             }
             if !manager.updates.isEmpty {
                 Circle().fill(.red).frame(width: 8, height: 8)
+                    .accessibilityLabel("有官方源可更新")
             }
         }
     }

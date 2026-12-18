@@ -11,8 +11,7 @@ enum SettingsPage: Hashable {
     #endif
     case audioAndCache
     case autoMix
-    case customSources
-    case plugins
+    case sourceManagement
     case storage
     case sync
     case runLog
@@ -51,6 +50,9 @@ struct SettingsView: View {
                 #else
                 SettingsPageLink(page: .general, title: "通用", systemImage: "gearshape")
                 #endif
+                // 源管理与通用同组：官方源、自定义源、安装官方源都在这一页，
+                // 原「插件」与「自定义源管理」两个入口已完全取代并删除。
+                SourceManagementSettingsLink()
                 SettingsPageLink(page: .audioAndCache, title: "音质与缓存", systemImage: "hifispeaker") {
                     Text(settings.usesCellularQuality ? settings.cellularPlaybackQuality.title : settings.wifiPlaybackQuality.title)
                 }
@@ -59,11 +61,6 @@ struct SettingsView: View {
                 // Mac 通用页是外观页，歌曲过渡仍从这里进，功能不丢失。
                 AutoMixSettingsLink()
                 #endif
-            }
-
-            Section {
-                SettingsPageLink(page: .customSources, title: "自定义源管理", systemImage: "waveform.badge.plus")
-                PluginsSettingsLink()
             }
 
             Section {
@@ -96,8 +93,7 @@ struct SettingsPageView: View {
         #endif
         case .audioAndCache: AudioAndCacheSettingsPage()
         case .autoMix: AutoMixSettingsPage()
-        case .customSources: CustomSourcesSettingsPage()
-        case .plugins: PluginsView()
+        case .sourceManagement: SourceManagementView()
         case .storage: StorageSettingsPage()
         case .sync: SyncSettingsPage()
         case .runLog: RunLogView()
@@ -390,21 +386,6 @@ private struct AutoMixSettingsPage: View {
     var body: some View {
         SettingsPageForm { AutoMixSettingsSection() }
             .settingsPageTitle("歌曲过渡")
-    }
-}
-
-private struct CustomSourcesSettingsPage: View {
-    @StateObject private var presentation = CustomSourcesPresentation()
-    @StateObject private var fileImporter = FilePicker()
-
-    var body: some View {
-        // Alerts hang off the container, not the Form, so they survive List updates.
-        VStack(spacing: 0) {
-            SettingsPageForm { CustomSourcesSection(presentation: presentation) }
-                .filePickerHost(fileImporter)
-        }
-        .modifier(CustomSourcesPresenter(presentation: presentation))
-        .settingsPageTitle("自定义源管理")
     }
 }
 
