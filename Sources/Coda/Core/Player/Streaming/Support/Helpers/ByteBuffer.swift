@@ -90,11 +90,13 @@ struct ByteBuffer {
             offset = storage.count
             return self
         }
-        // Otherwise, write the value into the buffer at the current offset
-        let length: Int = min(storage.count, value.count)
-        storage[offset ..< offset + length] = value[0 ..< length]
+        // Otherwise, write the value into the buffer at the current offset.
+        // Clamp the offset first: a stale offset past the end would trap.
+        let start = min(max(offset, 0), storage.count)
+        let length: Int = min(storage.count - start, value.count)
+        if length > 0 { storage[start ..< start + length] = value[0 ..< length] }
         // If the value is longer than the remaining space, append the rest to the data
-        if length == storage.count {
+        if length < value.count {
             storage.append(value[length ..< value.count])
         }
         offset += value.count

@@ -10,6 +10,13 @@ import Foundation
 /// plugin with their old flat fields in `data` (docs/architecture/plugin-system.md §6).
 enum PluginModels {
     static let artistsKey = "_artists"
+
+    /// Plugin durations are external input: NaN/negative/huge values must
+    /// degrade to a sane length instead of trapping a later Int conversion.
+    static func durationSeconds(_ milliseconds: Double?) -> TimeInterval {
+        guard let milliseconds, milliseconds.isFinite else { return 0 }
+        return min(max(milliseconds, 0), 604_800_000) / 1000
+    }
     static let albumKey = "_album"
     static let likedKey = "_liked"
     static let dailyKey = "_daily"
@@ -44,7 +51,7 @@ enum PluginModels {
         return ProviderSong(
             id: Int(id) ?? 0, name: object["title"]?.string ?? object["name"]?.string ?? "",
             artists: artists.map(\.name).joined(separator: " / "), album: albumName,
-            coverURL: url(object["coverUrl"]), duration: (object["durationMs"]?.double ?? 0) / 1000,
+            coverURL: url(object["coverUrl"]), duration: Self.durationSeconds(object["durationMs"]?.double),
             reference: .plugin(provider, data), fee: fee)
     }
 

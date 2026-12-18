@@ -81,14 +81,23 @@ struct DownloadButtonIcon: View {
 
 private struct DownloadSpinningArc: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isMainTabVisible) private var isMainTabVisible
     @State private var rotating = false
+
+    private var animating: Bool {
+        !reduceMotion && isMainTabVisible && !ProcessInfo.processInfo.isLowPowerModeEnabled
+    }
 
     var body: some View {
         Circle()
             .trim(from: 0, to: 0.28)
             .stroke(style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
-            .rotationEffect(.degrees(rotating && !reduceMotion ? 270 : -90))
-            .animation(reduceMotion ? nil : .linear(duration: 1).repeatForever(autoreverses: false), value: rotating)
+            .rotationEffect(.degrees(rotating && animating ? 270 : -90))
+            .animation(animating ? .linear(duration: 1).repeatForever(autoreverses: false) : nil, value: rotating)
             .onAppear { rotating = true }
+            .onChange(of: animating) { active in
+                rotating = false
+                if active { DispatchQueue.main.async { rotating = true } }
+            }
     }
 }

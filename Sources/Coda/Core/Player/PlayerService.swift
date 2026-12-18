@@ -1116,8 +1116,8 @@ final class PlayerService: ObservableObject {
     }
 
     func seek(to seconds: TimeInterval, completion: (@MainActor () -> Void)? = nil) {
-        RunLog.info(.playback, "跳转 \(currentTrack?.id ?? 0) \(Int(progress))s → \(Int(seconds))s")
         guard seconds.isFinite else { return }
+        RunLog.info(.playback, "跳转 \(currentTrack?.id ?? 0) \(Int(min(max(progress.isFinite ? progress : 0, 0), 604_800)))s → \(Int(min(max(seconds, 0), 604_800)))s")
         scheduleLyricsResync()
         cancelQishuiFeedLoad()
         qishuiFeedDrained = false

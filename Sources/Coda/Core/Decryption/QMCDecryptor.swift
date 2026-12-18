@@ -63,6 +63,7 @@ struct QMCDecryptor: Sendable {
     }
 
     private func decrypt(_ bytes: UnsafeMutableBufferPointer<UInt8>, offset: Int) {
+        guard offset >= 0 else { return }
         switch cipher {
         case .map(let key): Self.mapDecrypt(bytes, offset: offset, key: key)
         case .rc4(let key, let box, let hash): Self.rc4Decrypt(bytes, offset: offset, key: key, box: box, hash: hash)

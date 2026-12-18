@@ -81,7 +81,7 @@ struct Track: Codable, Hashable, Identifiable {
         platformSong = song
         self.artists = artists
         self.album = album
-        durationMS = Int(song.duration * 1000)
+        durationMS = song.duration.isFinite ? Int(min(max(song.duration, 0), 604_800) * 1000) : 0
         alias = []
         transNames = []
         fee = song.fee == 0 ? 0 : 1

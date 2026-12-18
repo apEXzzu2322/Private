@@ -96,6 +96,9 @@ private final class TTMLDocumentBuilder: NSObject, XMLParserDelegate {
 
     func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?,
                 qualifiedName qName: String?, attributes attributeDict: [String: String] = [:]) {
+        // External lyric files: bound nesting so recursive walks cannot
+        // overflow the stack on a pathological document.
+        guard stack.count < 64 else { parser.abortParsing(); return }
         let node = TTMLNode(name: qName ?? elementName, attributes: attributeDict)
         if let parent = stack.last {
             parent.contents.append(.child(node))

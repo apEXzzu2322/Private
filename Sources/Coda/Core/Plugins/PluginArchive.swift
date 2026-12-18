@@ -47,6 +47,9 @@ enum PluginArchive {
             guard !relative.hasPrefix("/"), !parts.contains(".."), !parts.isEmpty, !relative.contains("\\") else {
                 throw Failure.unsafePath(entry.name)
             }
+            // Pre-check the declared size before inflating: a zip bomb must
+            // be rejected without first allocating its expanded contents.
+            guard entry.size >= 0, total <= sizeLimit * 2 - entry.size else { throw Failure.tooLarge }
             let content = try contents(of: entry, in: data)
             total += content.count
             guard total <= sizeLimit * 2 else { throw Failure.tooLarge }

@@ -110,10 +110,14 @@ enum QishuiAudio {
     static func headerLength(_ bytes: Data) -> Int? {
         var cursor = 0
         while cursor + 8 <= bytes.count {
-            var size = Int(read(bytes, bytes.startIndex + cursor))
+            var rawSize = read(bytes, bytes.startIndex + cursor)
             let type = String(decoding: bytes[(bytes.startIndex + cursor + 4)..<(bytes.startIndex + cursor + 8)], as: UTF8.self)
-            if size == 1, cursor + 16 <= bytes.count { size = Int(read(bytes, bytes.startIndex + cursor + 8, 8)) }
-            guard size >= 8 else { return nil }
+            if rawSize == 1 {
+                guard cursor + 16 <= bytes.count else { return nil }
+                rawSize = read(bytes, bytes.startIndex + cursor + 8, 8)
+            }
+            guard rawSize >= 8, rawSize <= UInt64(Int.max - cursor) else { return nil }
+            let size = Int(rawSize)
             if type == "moov" { return cursor + size }
             if type == "mdat" { return nil }
             cursor += size
@@ -377,7 +381,7 @@ enum QishuiAudio {
                 guard seenMoov else { return nil }
                 if rawSize != 0, size < UInt64(headerLen) { return nil }
                 let payloadStart = cursor + headerLen
-                let end: Int? = rawSize == 0 ? nil : cursor + Int(size)
+                let end: Int? = rawSize == 0 ? nil : (size <= UInt64(Int.max - cursor) ? cursor + Int(size) : nil)
                 return StreamHeader(data: data, mdatPayloadStart: payloadStart, mdatEnd: end)
             }
             guard size >= UInt64(headerLen), size <= UInt64(data.count - cursor) else { return nil }
@@ -428,10 +432,10 @@ enum QishuiAudio {
                 let type = String(decoding: boxHeader[boxHeader.startIndex + 4..<boxHeader.startIndex + 8], as: UTF8.self)
                 if type == "mdat" {
                     if rawSize != 0, size < UInt64(headerLen) { return nil }
-                    let end: Int? = rawSize == 0 ? nil : cursor + Int(size)
+                    let end: Int? = rawSize == 0 ? nil : (size <= UInt64(Int.max - cursor) ? cursor + Int(size) : nil)
                     return StreamHeader(data: data, mdatPayloadStart: cursor + headerLen, mdatEnd: end)
                 }
-                guard rawSize != 0, size >= UInt64(headerLen) else { return nil }
+                guard rawSize != 0, size >= UInt64(headerLen), size <= UInt64(Int.max - cursor) else { return nil }
                 cursor += Int(size)
             }
         }

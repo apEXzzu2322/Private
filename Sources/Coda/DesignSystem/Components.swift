@@ -40,10 +40,15 @@ struct SkeletonView: View {
 /// every frame competed with scrolling.
 private struct SkeletonShimmer: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isMainTabVisible) private var isMainTabVisible
     @State private var sweeping = false
 
+    private var animating: Bool {
+        !reduceMotion && isMainTabVisible && !ProcessInfo.processInfo.isLowPowerModeEnabled
+    }
+
     var body: some View {
-        if !reduceMotion {
+        if animating {
             GeometryReader { geo in
                 LinearGradient(colors: [.clear, .primary.opacity(0.08), .clear],
                                startPoint: .leading, endPoint: .trailing)
@@ -56,7 +61,12 @@ private struct SkeletonShimmer: View {
                     .animation(.linear(duration: 1.5).repeatForever(autoreverses: false), value: sweeping)
             }
             .onAppear {
-                // Start on the next run loop, outside the inserting transaction.
+                // Start on the next run loop, outside the inserting
+                // transaction. Reset first so a page becoming visible
+                // again restarts the sweep instead of sitting at its end;
+                // parked pages keep a static placeholder instead of
+                // compositing dozens of repeating animations unseen.
+                sweeping = false
                 DispatchQueue.main.async { sweeping = true }
             }
             .allowsHitTesting(false)

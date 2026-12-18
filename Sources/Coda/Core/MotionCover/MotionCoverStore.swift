@@ -29,6 +29,10 @@ final class MotionCoverStore {
     /// Network failures are only held for a while, and never saved.
     private var failures: [String: Date] = [:]
     private var inflight: [String: Task<URL?, Error>] = [:]
+    /// Files already proven structurally valid, keyed by path with the
+    /// size/mtime they were proven at. `cachedFile` runs during rendering;
+    /// re-opening and walking box headers every time was main-thread IO.
+    private var validatedFiles: [String: (size: Int64, modified: Date)] = [:]
     private var generation = 0
 
     init(directory: URL = CodaPaths.motionCovers, fetcher: MotionCoverFetcher = .init(), now: @escaping () -> Date = Date.init) {
@@ -126,8 +130,25 @@ final class MotionCoverStore {
         let url = directory.appendingPathComponent(file)
         // Existence is not validity: a zero-byte or truncated file
         // left behind must read as a miss so it gets re-downloaded,
-        // not be handed to the player forever.
-        return Self.isValidVideoFile(at: url) ? url : nil
+        // not be handed to the player forever. A file proven valid at
+        // this exact size/mtime is not re-walked on every render; any
+        // change (re-download, truncation, deletion) re-validates.
+        let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
+        let size = (attributes?[.size] as? NSNumber)?.int64Value
+        let modified = attributes?[.modificationDate] as? Date
+        if let size, let modified, let proven = validatedFiles[url.path],
+           proven.size == size, proven.modified == modified {
+            return url
+        }
+        guard Self.isValidVideoFile(at: url) else {
+            validatedFiles[url.path] = nil
+            return nil
+        }
+        if let size, let modified {
+            if validatedFiles.count > 512 { validatedFiles.removeAll() }
+            validatedFiles[url.path] = (size, modified)
+        }
+        return url
     }
 
     /// Whether the file is a structurally complete MP4: top-level
@@ -243,7 +264,13 @@ final class MotionCoverStore {
                          logLabel: String,
                          lookup: @escaping @Sendable () async throws -> MotionCoverMatcher.Outcome) async -> URL? {
         if let url = cachedFile(forKey: cacheKey) {
-            try? FileManager.default.setAttributes([.modificationDate: now()], ofItemAtPath: url.path)
+            // The mtime only feeds LRU trimming on a 30-day scale;
+            // touching it on every resolve was a metadata write (and a
+            // validation-memo invalidation) per play. Once a day is plenty.
+            let modified = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
+            if modified.map({ now().timeIntervalSince($0) >= 86_400 }) ?? true {
+                try? FileManager.default.setAttributes([.modificationDate: now()], ofItemAtPath: url.path)
+            }
             return url
         }
         if isCurrent(entries[cacheKey]) || isCurrent(entries[unmatchedKey]) { return nil }

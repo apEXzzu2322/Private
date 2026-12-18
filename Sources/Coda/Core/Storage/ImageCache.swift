@@ -33,7 +33,7 @@ actor ImageCache {
     }
     private var inflight: [String: Request] = [:]
 
-    init(directory: URL = CodaPaths.imageCache, session: URLSession = .shared,
+    init(directory: URL = CodaPaths.imageCache, session: URLSession = ImageCache.makeSession(),
          lifetime: TimeInterval = 30 * 86_400, maximumDiskBytes: Int64 = 256 * 1_024 * 1_024,
          now: @escaping @Sendable () -> Date = { Date() },
          offlineArtwork: @escaping @Sendable (URL) async -> Data? = { await ImageCache.loadOfflineArtwork(for: $0) }) {
@@ -53,6 +53,16 @@ actor ImageCache {
         memory.totalCostLimit = 64 * 1024 * 1024
         #endif
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    }
+
+    /// Own session without URLCache: this cache already owns disk storage,
+    /// and a second copy in URLCache doubled disk use and could resurrect
+    /// images after `clear()`.
+    static func makeSession() -> URLSession {
+        let config = URLSessionConfiguration.default
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: config)
     }
 
     private static func loadOfflineArtwork(for url: URL) async -> Data? {
@@ -117,6 +127,7 @@ actor ImageCache {
             if stale != nil { request.cachePolicy = .reloadIgnoringLocalCacheData }
             guard let (data, response) = try? await session.data(for: request),
                   (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? true,
+                  data.count <= 32 * 1024 * 1024,
                   let image = await Self.decoded(data, for: url) else { return stale }
             if generation == requestGeneration {
                 write(data, to: fileURL)
@@ -299,7 +310,7 @@ actor ImageCache {
         } else if let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
                   let width = properties[kCGImagePropertyPixelWidth] as? Int,
                   let height = properties[kCGImagePropertyPixelHeight] as? Int {
-            options[kCGImageSourceThumbnailMaxPixelSize] = max(width, height)
+            options[kCGImageSourceThumbnailMaxPixelSize] = min(max(width, height), 3072)
         } else {
             return PlatformImage(data: data)
         }

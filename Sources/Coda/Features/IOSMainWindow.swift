@@ -3924,11 +3924,11 @@ private final class TabAccessoryGlassSync {
         guard locate != nil else { return }
         refresh()
         guard timer == nil else { return }
-        let timer = Timer(timeInterval: 0.4, repeats: true) { [weak self] timer in
+        let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] timer in
             guard let self else { return timer.invalidate() }
             MainActor.assumeIsolated { self.refresh() }
         }
-        timer.tolerance = 0.1
+        timer.tolerance = 0.25
         // Common modes: the bar switches while the page is being scrolled.
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer

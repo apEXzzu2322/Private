@@ -112,6 +112,12 @@ enum PluginServices {
 /// `queue`; the host calls capabilities with `invoke` and gets Swift values
 /// back. See docs/architecture/plugin-system.md §4.
 final class PluginRuntime: @unchecked Sendable {
+
+    /// JS numbers are external input: NaN/huge values must not trap Int().
+    static func clampedInt(_ value: Double) -> Int {
+        guard value.isFinite else { return 0 }
+        return Int(min(max(value, -9_007_199_254_740_992), 9_007_199_254_740_992))
+    }
     static let activationTimeout: TimeInterval = 5
     static let callTimeout: TimeInterval = 20
     /// The most a plugin may ask for itself (`timeoutMs`).
@@ -445,7 +451,8 @@ final class PluginRuntime: @unchecked Sendable {
             return JSValue(undefinedIn: context)
         case "timer":
             let id = Int(arg(0)?.toInt32() ?? 0)
-            let delay = max(0, min(arg(1)?.toDouble() ?? 0, 24 * 3600 * 1000))
+            let rawDelay = arg(1)?.toDouble() ?? 0
+            let delay = rawDelay.isFinite ? max(0, min(rawDelay, 24 * 3600 * 1000)) : 0
             queue.asyncAfter(deadline: .now() + .milliseconds(Int(delay))) { [weak self] in
                 guard let self, let context = self.context, !self.isClosed else { return }
                 context.objectForKeyedSubscript("__coda_timer__")?.call(withArguments: [id])
@@ -558,7 +565,7 @@ final class PluginRuntime: @unchecked Sendable {
             }
         case "decrypt.lrcxFactors": return value(ContentDecryption.lrcxFactors(in: string(0) ?? ""))
         case "decrypt.lrcxTiming":
-            guard let timing = ContentDecryption.lrcxWordTiming(Int(arg(0)?.toDouble() ?? 0), Int(arg(1)?.toDouble() ?? 0),
+            guard let timing = ContentDecryption.lrcxWordTiming(Self.clampedInt(arg(0)?.toDouble() ?? 0), Self.clampedInt(arg(1)?.toDouble() ?? 0),
                                                                   factors: Int(arg(2)?.toInt32() ?? 11)) else { return JSValue(nullIn: context) }
             return value(["start": timing.start, "duration": timing.duration])
 
@@ -694,9 +701,10 @@ final class PluginRuntime: @unchecked Sendable {
                 }
             case "files.read":
                 guard let handle = args.first?.toString(), let file = files[handle] else { throw HostFailure("invalid-argument", "Unknown file handle") }
-                let offset = UInt64(max(0, args.count > 1 ? args[1].toDouble() : 0))
+                let rawOffset = args.count > 1 ? args[1].toDouble() : 0
+                let offset = UInt64(rawOffset.isFinite ? min(max(rawOffset, 0), 9_007_199_254_740_992) : 0)
                 let requested = args.count > 2 ? args[2].toDouble() : -1
-                let length = requested < 0 ? 4 * 1024 * 1024 : min(Int(requested), 16 * 1024 * 1024)
+                let length = !requested.isFinite || requested < 0 ? 4 * 1024 * 1024 : min(Int(requested), 16 * 1024 * 1024)
                 Task.detached { [weak self] in
                     do {
                         let handle = try FileHandle(forReadingFrom: file)
@@ -915,7 +923,7 @@ final class PluginRuntime: @unchecked Sendable {
                 let handle = try FileHandle(forReadingFrom: file)
                 defer { try? handle.close() }
                 try handle.seek(toOffset: offset)
-                let count = length < 0 ? size - Int(offset) : Int(length)
+                let count = length < 0 ? size - Int(min(offset, UInt64(max(size, 0)))) : Int(min(length, Int64(max(size, 0))))
                 let chunk = try handle.read(upToCount: max(0, count)) ?? Data()
                 (data, response) = try await session.upload(for: request, from: chunk, delegate: progress)
             }

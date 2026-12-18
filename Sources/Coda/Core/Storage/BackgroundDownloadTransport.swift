@@ -54,7 +54,7 @@ final class DownloadSessionDelegate: NSObject, URLSessionDownloadDelegate, @unch
     /// Called instead of reporting a failure when the system refuses the
     /// background session itself, so the transfer can move to a foreground one.
     var backgroundUnavailable: (@Sendable (_ token: String, _ request: URLRequest?) -> Void)?
-    private var progressDates: [String: Date] = [:]
+    private let progressDates = OSAllocatedUnfairLock(initialState: [String: Date]())
     /// Background transfers whose finished file this process could not take;
     /// read on whichever session queue completes the task.
     private let handoffFailures = OSAllocatedUnfairLock(initialState: Set<String>())
@@ -153,8 +153,12 @@ final class DownloadSessionDelegate: NSObject, URLSessionDownloadDelegate, @unch
                     didWriteData bytesWritten: Int64, totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
         guard let token = downloadTask.taskDescription else { return }
         let now = Date()
-        guard now.timeIntervalSince(progressDates[token] ?? .distantPast) >= 0.25 || totalBytesWritten == totalBytesExpectedToWrite else { return }
-        progressDates[token] = now
+        let shouldReport = progressDates.withLock { dates in
+            guard now.timeIntervalSince(dates[token] ?? .distantPast) >= 0.25 || totalBytesWritten == totalBytesExpectedToWrite else { return false }
+            dates[token] = now
+            return true
+        }
+        guard shouldReport else { return }
         continuation.yield(.progress(token: token, received: totalBytesWritten, expected: totalBytesExpectedToWrite))
     }
 
@@ -164,7 +168,7 @@ final class DownloadSessionDelegate: NSObject, URLSessionDownloadDelegate, @unch
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         guard let token = task.taskDescription else { return }
-        progressDates[token] = nil
+        progressDates.withLock { $0[token] = nil }
         if let url = task.response?.url { NeteaseCDNHost.markReachable(url) }
         let handoffFailed = handoffFailures.withLock { $0.remove(token) != nil }
         if handoffFailed, error == nil, let fallback = backgroundUnavailable {

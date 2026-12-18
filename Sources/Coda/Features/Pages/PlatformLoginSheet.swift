@@ -111,9 +111,15 @@ private struct PhoneLoginForm: View {
                     #if os(iOS)
                     .keyboardType(.numberPad).textContentType(.oneTimeCode)
                     #endif
-                // Recomputed every second, so it keeps time while the app was away.
-                TimelineView(.periodic(from: .now, by: 1)) { context in
-                    sendButton(wait: login.resendDate.map { Int($0.timeIntervalSince(context.date).rounded(.up)) } ?? 0)
+                // Recomputed every second while a countdown runs, so it
+                // keeps time while the app was away; no timer at all
+                // before the first code is sent.
+                if login.resendDate != nil {
+                    TimelineView(.periodic(from: .now, by: 1)) { context in
+                        sendButton(wait: login.resendDate.map { Int($0.timeIntervalSince(context.date).rounded(.up)) } ?? 0)
+                    }
+                } else {
+                    sendButton(wait: 0)
                 }
             }
             .loginFieldChrome()

@@ -34,7 +34,12 @@ enum JSONValue: Hashable, Sendable, Codable {
     }
 
     /// From a `JSONSerialization` value; nil for anything JSON cannot hold.
-    init?(any value: Any?) {
+    /// Depth is bounded: plugin data is external input, and a deeply nested
+    /// value must not overflow the stack converting it.
+    init?(any value: Any?) { self.init(any: value, depth: 0) }
+
+    private init?(any value: Any?, depth: Int) {
+        guard depth <= 64 else { return nil }
         switch value {
         case nil, is NSNull: self = .null
         case let number as NSNumber:
@@ -42,32 +47,35 @@ enum JSONValue: Hashable, Sendable, Codable {
         case let string as String: self = .string(string)
         case let array as [Any]:
             var items: [JSONValue] = []
-            for item in array { guard let mapped = JSONValue(any: item) else { return nil }; items.append(mapped) }
+            for item in array { guard let mapped = JSONValue(any: item, depth: depth + 1) else { return nil }; items.append(mapped) }
             self = .array(items)
         case let object as [String: Any]:
             var items: [String: JSONValue] = [:]
-            for (key, item) in object { guard let mapped = JSONValue(any: item) else { return nil }; items[key] = mapped }
+            for (key, item) in object { guard let mapped = JSONValue(any: item, depth: depth + 1) else { return nil }; items[key] = mapped }
             self = .object(items)
         default: return nil
         }
     }
 
     /// As a `JSONSerialization` value.
-    var any: Any {
+    var any: Any { any(depth: 0) }
+
+    private func any(depth: Int) -> Any {
+        guard depth <= 64 else { return NSNull() }
         switch self {
         case .null: return NSNull()
         case .bool(let value): return value
         case .number(let value): return value.rounded() == value && abs(value) < 1e15 ? Int(value) as Any : value
         case .string(let value): return value
-        case .array(let value): return value.map(\.any)
-        case .object(let value): return value.mapValues(\.any)
+        case .array(let value): return value.map { $0.any(depth: depth + 1) }
+        case .object(let value): return value.mapValues { $0.any(depth: depth + 1) }
         }
     }
 
     var string: String? {
         switch self {
         case .string(let value): return value
-        case .number(let value): return value.rounded() == value ? String(Int64(value)) : String(value)
+        case .number(let value): return value.rounded() == value ? (Int64(exactly: value).map(String.init) ?? String(value)) : String(value)
         default: return nil
         }
     }
@@ -88,7 +96,7 @@ extension JSONValue {
         default: nil
         }
     }
-    var int: Int? { double.flatMap { $0.isFinite ? Int($0) : nil } }
+    var int: Int? { double.flatMap { $0.isFinite && $0 >= -9_223_372_036_854_775_808.0 && $0 < 9_223_372_036_854_775_808.0 ? Int($0) : nil } }
     var isNull: Bool { self == .null }
 
     subscript(key: String) -> JSONValue? { object?[key] }

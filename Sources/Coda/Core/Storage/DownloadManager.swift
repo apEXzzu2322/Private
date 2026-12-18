@@ -1594,7 +1594,7 @@ final class DownloadManager: ObservableObject {
                 ].compactMap { $0 }
                 for url in candidates {
                     if let cachedImage = ImageCache.shared.cachedImage(for: url),
-                       let encoded = Self.encodeArtworkJPEG(cachedImage) {
+                       let encoded = await Self.encodeArtworkJPEG(cachedImage) {
                         artworkData = encoded
                         break
                     }
@@ -1632,14 +1632,17 @@ final class DownloadManager: ObservableObject {
         return AudioTagMetadata(track: effectiveTrack, artworkData: artworkData)
     }
 
-    private static func encodeArtworkJPEG(_ image: PlatformImage) -> Data? {
-        #if os(iOS)
-        return image.jpegData(compressionQuality: 0.9)
-        #else
-        guard let cgImage = image.cgImageRef else { return nil }
-        let rep = NSBitmapImageRep(cgImage: cgImage)
-        return rep.representation(using: .jpeg, properties: [.compressionFactor: 0.9])
-        #endif
+    /// JPEG-encoding a full-size cover must not hitch the main thread.
+    private static func encodeArtworkJPEG(_ image: PlatformImage) async -> Data? {
+        await Task.detached(priority: .utility) {
+            #if os(iOS)
+            return image.jpegData(compressionQuality: 0.9)
+            #else
+            guard let cgImage = image.cgImageRef else { return nil }
+            let rep = NSBitmapImageRep(cgImage: cgImage)
+            return rep.representation(using: .jpeg, properties: [.compressionFactor: 0.9])
+            #endif
+        }.value
     }
 
     private func observeForeground() {
