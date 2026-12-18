@@ -1231,13 +1231,16 @@ public struct IOSMainWindow: View {
                     page(.explore, width: width) { tabStack(.explore) { ExploreView().id(account.sessionRevision) } }
                     page(.library, width: width) { tabStack(.library) { LibraryView(showLogin: $showLogin) } }
                     page(.search, width: width) { tabStack(.search) { SearchView(query: "", tabEntryToken: searchEntryToken).id(account.sessionRevision) } }
-                    // Frosted-glass veil over both pages mid-swipe,
-                    // peaking as they exchange underneath it (native
-                    // pages get the same from the recognizer's
-                    // overlay). Inside the page stack, so the tab
-                    // bar and mini player above it are never veiled.
+                    // Frosted-glass veil over the outgoing page
+                    // only, under the incoming push (native pages
+                    // get the same from the recognizer's overlay).
+                    // Inside the page stack, so the tab bar and
+                    // mini player above it are never veiled.
                     TabSwipeFrostVeil(model: tabSwipeModel, pagerTab: pagerTab,
                                       width: width, reduceMotion: reduceMotion)
+                        // Over the outgoing page, under the incoming
+                        // push (see `TabSwipePageEffect` z-indices).
+                        .zIndex(1.5)
                 }
             }
             // Changes made under Cover Flow's own row push follow at once.
@@ -1626,49 +1629,31 @@ public struct IOSMainWindow: View {
     }
 }
 
-/// Shared geometry/feel for the blank-area tab swipe: a
-/// frosted-glass crossfade, not pages travelling side by side.
-/// The two pages stack full-frame — no gap, no feathered strip,
-/// no background showing between them. Progress is signed
-/// travel toward the target over one page width, so it follows
-/// the finger 1:1; the settle spring is critically damped and
-/// every visual channel clamps progress to 0…1, so nothing
-/// overshoots or rebounds past rest. As progress runs, the outgoing
-/// page blurs into frosted glass, shrinks a touch, dims under
-/// the veil and drifts a parallax fraction of the finger's
-/// travel; the incoming page fades in behind the frost,
-/// blurred, then sharpens and settles to full size as the
-/// frost clears. The veil (system background plus a whisper
-/// of dimming, so it adapts to both themes) peaks at the
-/// midpoint, covering the exchange: the outgoing sharp layer
-/// (its title) is gone before the incoming sharp layer (its
-/// title) starts, and neither page ever ends at a hard edge
-/// against bare background. Direction reads in the incoming
-/// page's settle: swiping left it comes from the right
-/// slightly small and grows back to rest; swiping right it
-/// comes from the left slightly large and shrinks back. On
-/// native pages the blur is a pre-rendered snapshot crossfaded
-/// by opacity; per frame only translation, scale and opacity
-/// move — all compositor properties on static textures, never
-/// a re-blurred backdrop.
+/// Shared geometry/feel for the blank-area tab swipe: an
+/// Apple-native push with a frosted veil. The incoming page is
+/// opaque and follows the finger 1:1 from its own side
+/// (left swipe: in from the right; right swipe: in from the
+/// left), stacked over the outgoing page with a shadow on its
+/// leading edge. The outgoing page drifts a 0.28 parallax
+/// fraction against the push and frosts/dims under the veil
+/// (pre-rendered blurred twin + system-background wash +
+/// dimming, adapting to either theme) as it is covered; on a
+/// cancel everything reverses exactly. Progress is signed
+/// travel toward the target over one page width; the settle
+/// spring is critically damped and every visual channel
+/// clamps progress to 0…1, so nothing overshoots or rebounds
+/// past rest and the incoming page never crosses centre.
+/// Per frame only translation and opacity move — compositor
+/// properties on static textures, never a re-blurred backdrop.
 private enum TabSwipeMetrics {
     /// Custom pages only (native pages crossfade to a pre-rendered
     /// blurred snapshot, see `apply`): quantized in coarse steps,
     /// so the live page is re-filtered at most a few times per
     /// swipe instead of at a new radius every frame.
     static let maxBlur: CGFloat = 10
-    /// The outgoing page's slight shrink into the frost.
-    static let outgoingScale: CGFloat = 0.96
-    /// Incoming start scale by direction: left swipe (next tab)
-    /// grows back from slightly small, right swipe (previous
-    /// tab) shrinks back from slightly large.
-    static let incomingScaleForward: CGFloat = 0.965
-    static let incomingScaleBackward: CGFloat = 1.03
-    /// Fraction of the finger's travel the outgoing page drifts;
-    /// the rest of the follow is the frost progress itself.
-    static let outgoingParallax: CGFloat = 0.35
-    /// How far toward its own side the incoming page starts.
-    static let incomingTravel: CGFloat = 64
+    /// Fraction of the finger's travel the outgoing page drifts
+    /// against the push (the native push parallax).
+    static let outgoingParallax: CGFloat = 0.28
 
     static func quantized(_ value: CGFloat, step: CGFloat) -> CGFloat {
         (value / step).rounded() * step
@@ -1681,128 +1666,71 @@ private enum TabSwipeMetrics {
         return t * t * (3 - 2 * t)
     }
 
-    /// Visual progress for the frost exchange. Raw progress is
-    /// finger travel over a full page width, so a normal swipe
-    /// (a quarter to a third of the width) left both pages
-    /// ghosting over each other at quarter-frost, and the
-    /// settle spring then had to traverse the remaining
-    /// progress slowly before the incoming page sharpened —
-    /// the sluggish, washed-out feel. Easing the exchange
-    /// ahead of the finger (1.5x at first, settling to 0.5x)
-    /// completes most of it within a natural swipe while
-    /// staying fully reversible mid-drag. Scale/offset clamp
-    /// progress to 0…1 so the settle never draws past rest.
-    static func eased(_ progress: CGFloat) -> CGFloat {
-        let t = min(max(progress, 0), 1)
-        return t * (1.5 - 0.5 * t)
+    static func clamped(_ progress: CGFloat) -> CGFloat {
+        min(max(progress, 0), 1)
     }
 
-    /// Frost strength 0…1: nothing at either rest, peaking as
-    /// the pages exchange underneath it.
-    static func frost(_ progress: CGFloat) -> CGFloat {
-        sin(eased(progress) * .pi)
-    }
-
-    /// Veil alphas at the frost peak: the system background
-    /// (white in light mode, black in dark, so the background
-    /// colour hands over with the pages) plus a slight dimming
-    /// pressing the outgoing page down in either theme.
+    /// Veil alphas over the outgoing page only (the incoming
+    /// push covers the veil): a system-background wash (white
+    /// in light mode, black in dark) plus dimming, both rising
+    /// monotonically as the outgoing page is covered and
+    /// reversing on a cancel.
     static func veilAlpha(_ progress: CGFloat) -> CGFloat {
-        // Middle of the exchange the frost is full: a strong
-        // system-background wash (white in light, black in
-        // dark) covers the hand-over so neither page's text
-        // ghosts through; gone at both rests.
-        frost(progress) * 0.5
+        ramp(progress, from: 0, to: 1) * 0.12
     }
 
     static func dimAlpha(_ progress: CGFloat) -> CGFloat {
-        frost(progress) * 0.10
+        ramp(progress, from: 0, to: 1) * 0.18
     }
 
-    // Layer alphas, sequenced so text never ghosts: the
-    // outgoing sharp layer (its title) is gone by 0.38 and
-    // its blurred twin by 0.58; only then does the incoming
-    // sharp layer start (0.62). Between them the frost veil
-    // is at full strength, covering the hand-over — the dip
-    // in page presence reads as frosted glass, never as two
-    // titles overlapping or bare background.
-    static func outgoingSharpAlpha(_ progress: CGFloat) -> CGFloat {
-        1 - ramp(eased(progress), from: 0, to: 0.38)
-    }
+    // Layer alphas: the outgoing page stays opaque underneath
+    // (its blurred twin frosts over it), and the incoming
+    // page is opaque from the first frame of the push — its
+    // leading edge, not a fade, is what reveals it.
+    static func outgoingSharpAlpha(_ progress: CGFloat) -> CGFloat { 1 }
 
-    /// The blurred twin sits under its sharp layer, so it can
-    /// reach full presence almost at once: crossfading the
-    /// sharp layer out then mixes sharp -> frosted at constant
-    /// total presence instead of dipping toward the background.
     static func outgoingBlurredAlpha(_ progress: CGFloat) -> CGFloat {
-        ramp(eased(progress), from: 0, to: 0.08)
-            * (1 - ramp(eased(progress), from: 0.38, to: 0.58))
+        ramp(progress, from: 0, to: 1) * 0.9
     }
 
     /// Custom pages have one live layer instead of sharp/blurred
-    /// twins: its blur (below) takes the title away on the same
-    /// schedule, and its total fade matches the blurred twin's.
-    static func outgoingAlpha(_ progress: CGFloat) -> CGFloat {
-        1 - ramp(eased(progress), from: 0.38, to: 0.58)
-    }
+    /// twins: it stays opaque and its blur (below) frosts it.
+    static func outgoingAlpha(_ progress: CGFloat) -> CGFloat { 1 }
 
-    static func incomingBlurredAlpha(_ progress: CGFloat) -> CGFloat {
-        ramp(eased(progress), from: 0.48, to: 0.68)
-    }
+    static func incomingBlurredAlpha(_ progress: CGFloat) -> CGFloat { 0 }
 
-    static func incomingSharpAlpha(_ progress: CGFloat) -> CGFloat {
-        ramp(eased(progress), from: 0.62, to: 1)
-    }
+    static func incomingSharpAlpha(_ progress: CGFloat) -> CGFloat { 1 }
 
     /// The incoming page's total presence, for the custom live
     /// page and the native real-page fallback before its
-    /// snapshot lands: rises behind the full frost only after
-    /// the outgoing page has gone, so capture landing swaps
-    /// it for its blurred twin at matching presence.
-    static func incomingAlpha(_ progress: CGFloat) -> CGFloat {
-        incomingBlurredAlpha(progress)
-    }
+    /// snapshot lands: fully opaque, pushed in by its offset.
+    static func incomingAlpha(_ progress: CGFloat) -> CGFloat { 1 }
 
-    /// Blur amount 0…1 for each side (custom pages), on the
-    /// sharp layers' schedule above.
+    /// Blur amount 0…1 for the outgoing side (custom pages).
     static func outgoingBlur(_ progress: CGFloat) -> CGFloat {
-        ramp(eased(progress), from: 0, to: 0.38)
+        ramp(progress, from: 0, to: 1)
     }
 
-    static func incomingBlur(_ progress: CGFloat) -> CGFloat {
-        1 - ramp(eased(progress), from: 0.62, to: 1)
-    }
+    static func incomingBlur(_ progress: CGFloat) -> CGFloat { 0 }
 
-    /// Reduce Motion: a plain opacity crossfade — no blur, no
-    /// scale, no parallax, no veil, and the settle spring is
+    /// Reduce Motion: a plain opacity crossfade — no push, no
+    /// blur, no parallax, no veil, and the settle spring is
     /// critically damped so there is no overshoot either.
     static func outgoingReducedAlpha(_ progress: CGFloat) -> CGFloat {
-        1 - ramp(progress, from: 0.1, to: 0.45)
+        1 - ramp(progress, from: 0.35, to: 0.65)
     }
 
     static func incomingReducedAlpha(_ progress: CGFloat) -> CGFloat {
-        ramp(progress, from: 0.55, to: 0.9)
+        ramp(progress, from: 0.35, to: 0.65)
     }
 
-    static func outgoingScaleValue(_ progress: CGFloat) -> CGFloat {
-        1 - (1 - outgoingScale) * ramp(eased(progress), from: 0, to: 0.65)
-    }
-
-    /// Linear in progress, clamped to 0…1: the scale settles
-    /// exactly to rest and never past it — no rebound, even
-    /// on a hard fling whose spring velocity is large.
-    static func incomingScaleValue(_ progress: CGFloat, direction: Int) -> CGFloat {
-        let start = direction > 0 ? incomingScaleForward : incomingScaleBackward
-        let t = min(max(progress, 0), 1)
-        return start + (1 - start) * t
-    }
-
-    /// Incoming offset from centre: starts toward its own side
-    /// and settles exactly to 0, clamped so it never crosses
-    /// centre and bounces back.
-    static func incomingOffsetX(_ progress: CGFloat, direction: Int) -> CGFloat {
-        let t = min(max(progress, 0), 1)
-        return CGFloat(direction) * incomingTravel * (1 - t)
+    /// Incoming offset from centre: starts one page width
+    /// toward its own side and follows the finger 1:1 to
+    /// exactly 0, clamped so it never crosses centre and
+    /// bounces back.
+    static func incomingOffsetX(_ progress: CGFloat, direction: Int,
+                                pageDistance: CGFloat) -> CGFloat {
+        CGFloat(direction) * pageDistance * (1 - clamped(progress))
     }
 
     /// Outgoing parallax drift, clamped to the same 0…1
@@ -1810,8 +1738,8 @@ private enum TabSwipeMetrics {
     /// page past its rest drift and rebound.
     static func outgoingOffsetX(_ progress: CGFloat, direction: Int,
                                 pageDistance: CGFloat) -> CGFloat {
-        let t = min(max(progress, 0), 1)
-        return -CGFloat(direction) * pageDistance * t * outgoingParallax
+        -CGFloat(direction) * pageDistance * clamped(progress)
+            * outgoingParallax
     }
 }
 
@@ -1897,15 +1825,15 @@ private struct TabSwipeFrostVeil: View {
     }
 }
 
-/// Custom tab pages following a blank-area swipe as a frosted
-/// crossfade (see `TabSwipeMetrics`): the current page stays
-/// stacked over the adjacent one, blurring, shrinking a touch
-/// and drifting a parallax fraction of the finger's travel
-/// before fading out under the veil, while the adjacent page
-/// is present behind it, blurred, then sharpens and settles
-/// to full size. At rest this is exactly the old
-/// offset/opacity/z-index arrangement, and at the edge tabs
-/// (no target) the current page rubber-bands whole.
+/// Custom tab pages following a blank-area swipe as a native
+/// push (see `TabSwipeMetrics`): the adjacent page is opaque,
+/// stacked over the current one (veil between them), and
+/// follows the finger in from its own side with a leading-edge
+/// shadow, while the current page drifts the 0.28 parallax
+/// fraction against it, frosting and dimming under the veil.
+/// At rest this is exactly the old offset/opacity arrangement,
+/// and at the edge tabs (no target) the current page
+/// rubber-bands whole.
 private struct TabSwipePageEffect: ViewModifier {
     @ObservedObject var model: TabSwipeDragModel
     let tab: IOSTab
@@ -1943,20 +1871,16 @@ private struct TabSwipePageEffect: ViewModifier {
                     pageDistance: width))
             : isTarget
             ? (reduceMotion ? 0
-               : TabSwipeMetrics.incomingOffsetX(progress, direction: model.direction))
+               : TabSwipeMetrics.incomingOffsetX(
+                    progress, direction: model.direction,
+                    pageDistance: width))
             : side * width
-        let scale: CGFloat = (reduceMotion || !moving) ? 1
-            : isCurrent ? TabSwipeMetrics.outgoingScaleValue(progress)
-            : TabSwipeMetrics.incomingScaleValue(progress, direction: model.direction)
-        let blur: CGFloat = (reduceMotion || !moving) ? 0
+        // Only the outgoing page frosts; the incoming push is
+        // sharp and opaque from its leading edge.
+        let blur: CGFloat = (reduceMotion || !moving || !isCurrent) ? 0
             : TabSwipeMetrics.quantized(
-                (isCurrent ? TabSwipeMetrics.outgoingBlur(progress)
-                           : TabSwipeMetrics.incomingBlur(progress))
+                TabSwipeMetrics.outgoingBlur(progress)
                     * TabSwipeMetrics.maxBlur, step: 2)
-        // Sequenced sharpness, overlapping presence (see
-        // `TabSwipeMetrics`): the old title blurs away before
-        // the new one sharpens, and the new page is fully
-        // present behind the frost before the old one fades.
         let opacity: Double = model.direction == 0
             ? (isOnScreen ? 1 : 0)
             : target == nil ? (isCurrent ? 1 : 0)
@@ -1974,20 +1898,30 @@ private struct TabSwipePageEffect: ViewModifier {
             // A tab passing behind the two in motion stays out of
             // sight without group-opacity fading.
             .opacity(opacity)
-            .scaleEffect(scale)
+            // Leading-edge shadow on the incoming push only,
+            // cast against the outgoing page it covers.
+            .shadow(color: .black.opacity(
+                        isTarget && moving && !reduceMotion
+                            ? 0.35 * Double(TabSwipeMetrics.clamped(progress))
+                            : 0),
+                    radius: 24,
+                    x: isTarget ? -CGFloat(model.direction) * 10 : 0)
             .offset(x: offset)
-            .zIndex(isCurrent ? 1 : 0)
+            // Incoming push over the veil (1.5) over the
+            // outgoing page; the rest stay behind both.
+            .zIndex(isTarget ? 2 : isCurrent ? 1 : 0)
     }
 }
 
 /// Blank-area horizontal swipe between the 推荐/探索/搜索 root pages,
-/// as a frosted-glass crossfade (see `TabSwipeMetrics`): the
-/// outgoing page blurs into frost, shrinks a touch and dims
-/// under a veil that peaks mid-swipe, while the incoming page
-/// fades in behind the frost and sharpens as it settles to
-/// full size — no gap, no hard edge, no background strip
-/// between them. On release a critically damped spring
-/// (release velocity carried) snaps the new page home or
+/// as a native push with a frosted veil (see
+/// `TabSwipeMetrics`): the incoming page is opaque, follows
+/// the finger in from its own side over the outgoing page
+/// with a leading-edge shadow, while the outgoing page
+/// drifts the 0.28 parallax fraction against it, frosting
+/// and dimming under the veil. On release a critically
+/// damped spring (release velocity carried) snaps the new
+/// page home or
 /// returns the old one. Grabbing mid-settle takes over from
 /// the visual position.
 ///
@@ -2168,6 +2102,10 @@ private struct TabSwipeGestureView: UIViewRepresentable {
         /// reversal invalidates it and recaptures the other side.
         private var incomingDirection = 0
         private var incomingCaptureGeneration = 0
+        /// Capture poll timed out: `apply` pushes the real page
+        /// itself (outgoing layers hidden) instead of leaving
+        /// it covered by the outgoing snapshot.
+        private var incomingCaptureAbandoned = false
         /// Opaque cover over the real incoming page for the one
         /// synchronous capture turn (see
         /// `scheduleIncomingCapture`): the page must be reset to
@@ -2839,6 +2777,11 @@ private struct TabSwipeGestureView: UIViewRepresentable {
                             DispatchQueue.main.asyncAfter(
                                 deadline: .now() + 1.0 / 120.0
                             ) { check(waited: waited + 1) }
+                        } else {
+                            // Never photograph the wrong page:
+                            // push the real page itself instead.
+                            incomingCaptureAbandoned = true
+                            apply(currentOffset)
                         }
                         return
                     }
@@ -2871,8 +2814,9 @@ private struct TabSwipeGestureView: UIViewRepresentable {
                     incomingSnapshot = pageContainer.snapshotView(afterScreenUpdates: true)
                     incomingSnapshot?.frame = pageContainer.frame
                     incomingSnapshot?.isUserInteractionEnabled = false
-                    incomingBlurred = (reduceMotion || incomingSnapshot == nil)
-                        ? nil : Self.blurredImageView(of: pageContainer)
+                    // No blurred twin: the incoming page pushes
+                    // in sharp and opaque (see `TabSwipeMetrics`).
+                    incomingBlurred = nil
                     cover.removeFromSuperview()
                     captureCover = nil
                     insertOverlays()
@@ -2962,8 +2906,7 @@ private struct TabSwipeGestureView: UIViewRepresentable {
             let newSnapshot = pageContainer.snapshotView(afterScreenUpdates: true)
             newSnapshot?.frame = pageContainer.frame
             newSnapshot?.isUserInteractionEnabled = false
-            let newBlurred = (reduceMotion || newSnapshot == nil)
-                ? nil : Self.blurredImageView(of: pageContainer)
+            let newBlurred: UIImageView? = nil
             guard let newSnapshot else {
                 // Keep the old pair; just restore the held frame.
                 cover.removeFromSuperview()
@@ -2983,28 +2926,22 @@ private struct TabSwipeGestureView: UIViewRepresentable {
                 oldSnapshot.removeFromSuperview()
                 oldBlurred?.removeFromSuperview()
             } else {
-                // Crossfade the pairs: the new pair starts at 0
-                // and rises to the alphas `apply` just set while
-                // the old pair falls, so the page's total presence
-                // neither bumps (both at full alpha) nor dips.
-                // While the finger moves, `apply` takes over the
-                // new pair's alpha from the fade's progress.
+                // The recaptured page is opaque and on top
+                // (see `insertOverlays`), following the same
+                // push transform and shadow; the old pair
+                // fades out underneath it within the incoming
+                // page's bounds, so the swap never dips, bumps
+                // or exposes the cover/outgoing page.
                 fadingIncomingSnapshot = oldSnapshot
                 fadingIncomingBlurred = oldBlurred
                 fadingStartSharpAlpha = oldSnapshot.alpha
                 fadingStartBlurredAlpha = oldBlurred?.alpha ?? 0
-                let targetSharpAlpha = newSnapshot.alpha
-                let targetBlurredAlpha = newBlurred?.alpha ?? 0
-                newSnapshot.alpha = 0
-                newBlurred?.alpha = 0
                 UIView.animate(
                     withDuration: 0.28, delay: 0,
                     options: [.curveEaseOut, .beginFromCurrentState]
                 ) {
                     oldSnapshot.alpha = 0
                     oldBlurred?.alpha = 0
-                    newSnapshot.alpha = targetSharpAlpha
-                    newBlurred?.alpha = targetBlurredAlpha
                 } completion: { [weak self] _ in
                     oldSnapshot.removeFromSuperview()
                     oldBlurred?.removeFromSuperview()
@@ -3067,21 +3004,39 @@ private struct TabSwipeGestureView: UIViewRepresentable {
             return imageView
         }
 
-        /// One frame of the swipe. Only translation, scale and
-        /// opacity move — compositor properties on static
-        /// snapshot textures, continuous (unquantized) so
-        /// nothing steps. The pages stack full-frame: the
-        /// outgoing page drifts a parallax fraction of the
-        /// finger's travel, crossfading sharp -> blurred,
-        /// shrinking a touch and dimming under the veil before
-        /// fading out; the incoming page is present behind the
-        /// frost from early on, blurred, then crossfades to
-        /// sharp and settles to full size as the veil (peaking
-        /// at the midpoint, covering the exchange) clears.
-        /// Titles ride their sharp layers, which are sequenced,
-        /// so the old title is frosted away before the new one
-        /// reads. No gap, feather or background strip ever
-        /// shows between the pages.
+        /// Leading-edge shadow for the incoming push, cast
+        /// against the outgoing page it covers. Static path so
+        /// the compositor never re-renders it per frame; only
+        /// opacity follows progress.
+        private func applyPushShadow(to view: UIView, progress: CGFloat) {
+            let layer = view.layer
+            layer.shadowColor = UIColor.black.cgColor
+            layer.shadowRadius = 24
+            layer.shadowOffset = CGSize(
+                width: -CGFloat(direction) * 10, height: 0)
+            layer.shadowOpacity = (reduceMotion || direction == 0)
+                ? 0 : Float(0.35 * TabSwipeMetrics.clamped(progress))
+            if layer.shadowPath?.boundingBox.size != view.bounds.size {
+                layer.shadowPath = UIBezierPath(rect: view.bounds).cgPath
+            }
+        }
+
+        private func clearPushShadow(_ view: UIView?) {
+            view?.layer.shadowOpacity = 0
+            view?.layer.shadowPath = nil
+        }
+
+        /// One frame of the swipe. Only translation and opacity
+        /// move — compositor properties on static snapshot
+        /// textures, continuous (unquantized) so nothing steps.
+        /// Native push: the incoming snapshot is opaque, stacked
+        /// on top, following the finger 1:1 from its own side
+        /// with a leading-edge shadow; the outgoing snapshot
+        /// drifts the 0.28 parallax fraction against it,
+        /// frosting (blurred twin) and dimming under the veil
+        /// as it is covered. A recapture's new page stays
+        /// opaque on top with the same transform/shadow while
+        /// the old pair fades underneath it.
         private func apply(_ offset: CGFloat) {
             currentOffset = offset
             guard pageDistance > 0 else { return }
@@ -3096,82 +3051,78 @@ private struct TabSwipeGestureView: UIViewRepresentable {
                         : TabSwipeMetrics.outgoingOffsetX(
                             progress, direction: direction,
                             pageDistance: pageDistance)
-                    let outgoingScale = reduceMotion ? 1
-                        : TabSwipeMetrics.outgoingScaleValue(progress)
                     let incomingX = reduceMotion ? 0
-                        : TabSwipeMetrics.incomingOffsetX(progress, direction: direction)
-                    let incomingScale = reduceMotion ? 1
-                        : TabSwipeMetrics.incomingScaleValue(progress, direction: direction)
+                        : TabSwipeMetrics.incomingOffsetX(
+                            progress, direction: direction,
+                            pageDistance: pageDistance)
                     let outgoingTransform = CGAffineTransform(
                         translationX: outgoingX, y: 0)
-                        .scaledBy(x: outgoingScale, y: outgoingScale)
                     let incomingTransform = CGAffineTransform(
                         translationX: incomingX, y: 0)
-                        .scaledBy(x: incomingScale, y: incomingScale)
+                    // Capture abandoned: the real page pushes
+                    // itself, so the outgoing layers must not
+                    // cover it (see `scheduleIncomingCapture`).
+                    let realPagePushes = incomingSnapshot == nil
+                        && incomingCaptureAbandoned && !reduceMotion
                     snapshot.transform = outgoingTransform
-                    snapshot.alpha = reduceMotion
+                    snapshot.alpha = realPagePushes ? 0
+                        : reduceMotion
                         ? TabSwipeMetrics.outgoingReducedAlpha(progress)
                         : TabSwipeMetrics.outgoingSharpAlpha(progress)
                     outgoingBlurred?.transform = outgoingTransform
-                    outgoingBlurred?.alpha = reduceMotion ? 0
+                    outgoingBlurred?.alpha = (realPagePushes || reduceMotion)
+                        ? 0
                         : TabSwipeMetrics.outgoingBlurredAlpha(progress)
                     if let incomingSnapshot {
                         // The real incoming page stays hidden
-                        // under its snapshots until the settle
+                        // under its snapshot until the settle
                         // lands; moving the live SwiftUI page per
                         // frame is what made the old swipe hitch.
                         pageContainer?.transform = .identity
                         pageContainer?.alpha = 0
+                        clearPushShadow(pageContainer)
                         incomingSnapshot.transform = incomingTransform
-                        var sharpAlpha = reduceMotion
+                        incomingSnapshot.alpha = reduceMotion
                             ? TabSwipeMetrics.incomingReducedAlpha(progress)
                             : TabSwipeMetrics.incomingSharpAlpha(progress)
-                        var blurredAlpha = reduceMotion ? 0
-                            : TabSwipeMetrics.incomingBlurredAlpha(progress)
+                        applyPushShadow(to: incomingSnapshot,
+                                        progress: progress)
+                        incomingBlurred?.transform = incomingTransform
+                        incomingBlurred?.alpha = 0
                         if let fadingIncomingSnapshot {
-                            // A recapture crossfade is running: the
-                            // old pair follows the finger too, and
-                            // the new pair's alpha is scaled by how
-                            // much of the old pair remains, keeping
-                            // total presence on the metrics curve.
-                            // Taking the alpha over cancels the
-                            // fade-in animation `recaptureIncoming`
-                            // started for the held-still case.
+                            // Recapture: old pair follows the same
+                            // push underneath the opaque new page.
                             fadingIncomingSnapshot.transform = incomingTransform
                             fadingIncomingBlurred?.transform = incomingTransform
-                            incomingSnapshot.layer.removeAllAnimations()
-                            incomingBlurred?.layer.removeAllAnimations()
-                            sharpAlpha *= 1 - Self.fadeRemaining(
+                            fadingIncomingSnapshot.alpha = Self.fadeRemaining(
                                 of: fadingIncomingSnapshot,
                                 from: fadingStartSharpAlpha)
-                            if let fadingIncomingBlurred {
-                                blurredAlpha *= 1 - Self.fadeRemaining(
-                                    of: fadingIncomingBlurred,
-                                    from: fadingStartBlurredAlpha)
-                            }
                         }
-                        incomingSnapshot.alpha = sharpAlpha
-                        incomingBlurred?.transform = incomingTransform
-                        incomingBlurred?.alpha = blurredAlpha
                     } else {
-                        // Incoming snapshot not captured yet (or
-                        // capture failed/abandoned): the real page
-                        // sits behind the frost at the same total
-                        // alpha its blurred twin would have, so it
-                        // is present from early on and capture
-                        // landing only swaps sharp for blurred at
-                        // matching presence.
+                        // Incoming snapshot not captured yet: the
+                        // real page already pushes at the same
+                        // offset under the outgoing layers, so
+                        // capture landing only swaps it for its
+                        // snapshot on top at matching position.
+                        // Abandoned capture: it pushes on top of
+                        // the (hidden) outgoing layers instead.
                         pageContainer?.transform = incomingTransform
                         pageContainer?.alpha = reduceMotion
                             ? TabSwipeMetrics.incomingReducedAlpha(progress)
                             : TabSwipeMetrics.incomingAlpha(progress)
+                        if realPagePushes, let pageContainer {
+                            applyPushShadow(to: pageContainer,
+                                            progress: progress)
+                        } else {
+                            clearPushShadow(pageContainer)
+                        }
                     }
-                    // The veil peaks as the pages exchange and
-                    // is gone at both rests; alpha only, on
-                    // static full-frame layers.
-                    frostVeil?.alpha = reduceMotion ? 0
+                    // The veil sits over the outgoing page only
+                    // (under the incoming push): frost/dim rise
+                    // as it is covered, reverse on a cancel.
+                    frostVeil?.alpha = (realPagePushes || reduceMotion) ? 0
                         : TabSwipeMetrics.veilAlpha(progress)
-                    frostDim?.alpha = reduceMotion ? 0
+                    frostDim?.alpha = (realPagePushes || reduceMotion) ? 0
                         : TabSwipeMetrics.dimAlpha(progress)
                 } else if hasTarget {
                     // Snapshot capture failed: the selection already
@@ -3179,12 +3130,14 @@ private struct TabSwipeGestureView: UIViewRepresentable {
                     // rest instead of dragging it the wrong way.
                     pageContainer?.transform = .identity
                     pageContainer?.alpha = 1
+                    clearPushShadow(pageContainer)
                 } else {
                     // Edge tab rubber-band: the current page itself
                     // follows, resisted, with no neighbour.
                     pageContainer?.transform = CGAffineTransform(
                         translationX: offset, y: 0)
                     pageContainer?.alpha = 1
+                    clearPushShadow(pageContainer)
                 }
             } else {
                 onDrag?(offset, direction)
@@ -3236,22 +3189,25 @@ private struct TabSwipeGestureView: UIViewRepresentable {
         private func insertOverlays() {
             guard let pageContainer, let host = pageContainer.superview,
                   let snapshot else { return }
-            // Capture cover (only during the capture turn)
-            // directly over the real page, incoming blurred
-            // under its sharp twin, outgoing blurred under its
-            // sharp twin, the outgoing page stacked over the
-            // incoming one, and the frosted veil topmost. All
-            // inside the page container's host, below the tab
-            // bar and mini player.
+            // Push stacking, bottom to top: capture cover
+            // (only during the capture turn) over the real
+            // page, outgoing sharp under its blurred twin,
+            // frost veil + dim over the outgoing page only,
+            // the recapture's fading old pair, and the
+            // incoming page opaque on top. All inside the page
+            // container's host, below the tab bar and mini
+            // player. Existing layers are re-inserted too, so
+            // a snapshot captured late still lands on top.
             var below = pageContainer
-            let layers: [UIView?] = [captureCover, incomingBlurred,
-                                     incomingSnapshot, outgoingBlurred,
-                                     snapshot, frostVeil, frostDim]
+            let layers: [UIView?] = [captureCover, snapshot,
+                                     outgoingBlurred, frostVeil,
+                                     frostDim, incomingBlurred,
+                                     fadingIncomingBlurred,
+                                     fadingIncomingSnapshot,
+                                     incomingSnapshot]
             for layer in layers {
                 guard let layer else { continue }
-                if layer.superview == nil {
-                    host.insertSubview(layer, aboveSubview: below)
-                }
+                host.insertSubview(layer, aboveSubview: below)
                 below = layer
             }
         }
@@ -3266,6 +3222,9 @@ private struct TabSwipeGestureView: UIViewRepresentable {
             removeFadingIncoming()
             captureCover?.removeFromSuperview()
             captureCover = nil
+            incomingCaptureAbandoned = false
+            clearPushShadow(incomingSnapshot)
+            clearPushShadow(pageContainer)
             incomingSnapshot?.removeFromSuperview()
             incomingBlurred?.removeFromSuperview()
             incomingSnapshot = nil
@@ -3285,6 +3244,7 @@ private struct TabSwipeGestureView: UIViewRepresentable {
             removeIncoming()
             pageContainer?.transform = .identity
             pageContainer?.alpha = 1
+            clearPushShadow(pageContainer)
         }
 
         private func cleanupOverlays() {
@@ -3369,14 +3329,20 @@ private struct TabSwipeGestureView: UIViewRepresentable {
             // already match the page underneath it.
             if usesNativePages, hasTarget, snapshot != nil {
                 apply(commit ? -CGFloat(direction) * pageDistance : 0)
+                // No shadow may peek from the stale overlays
+                // during the one-turn cover below.
+                clearPushShadow(incomingSnapshot)
+                clearPushShadow(pageContainer)
             }
             phase = .idle
             direction = 0
             hasTarget = false
             currentOffset = 0
-            // Keep the outgoing snapshot covering for one turn: on
-            // cancel the selection switches back underneath it, so
-            // the previewed page never flashes full-screen.
+            // Keep the snapshots covering for one turn: on
+            // commit the incoming snapshot already matches the
+            // revealed page; on cancel the selection switches
+            // back under the outgoing one, so the previewed
+            // page never flashes full-screen.
             overlaysStale = usesNativePages && snapshot != nil
             cleanupGeneration += 1
             let generation = cleanupGeneration
