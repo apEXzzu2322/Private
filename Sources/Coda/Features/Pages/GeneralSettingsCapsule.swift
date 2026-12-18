@@ -108,6 +108,34 @@ struct GeneralCapsulePresentedPreferenceKey: PreferenceKey {
     }
 }
 
+
+/// 胶囊下滑位移的独立状态源，见 BottomCapsulePresentation.dragState。
+final class CapsuleDragState: ObservableObject {
+    @Published var offset: CGFloat = 0
+}
+
+/// 只订阅位移的偏移包装：拖动时只有它重绘，卡片内容不重建。
+private struct CapsuleDragOffset: ViewModifier {
+    @ObservedObject var state: CapsuleDragState
+    let maxOffset: CGFloat
+
+    func body(content: Content) -> some View {
+        content.offset(y: min(state.offset, maxOffset))
+    }
+}
+
+/// 背景毛玻璃随下滑变淡；透明度量化到 1/20 步进，
+/// 避免每帧整屏 material 重合成，观感不变。
+private struct CapsuleBackdropFade<Content: View>: View {
+    @ObservedObject var state: CapsuleDragState
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        let fade = min(max(state.offset, 0) / 500, 0.5)
+        content.opacity(1 - (fade * 20).rounded() / 20)
+    }
+}
+
 // MARK: - 底部胶囊大卡呈现（毛玻璃背景不变暗、抓手区下滑关闭）
 
 /// 把胶囊大卡挂到页面一级：背景是原界面的毛玻璃（不变暗），大卡从底部
@@ -127,7 +155,9 @@ struct BottomCapsulePresentation<Item: Hashable, CardContent: View>: ViewModifie
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     /// 下滑关闭时大卡跟手的位移（只向下，上拉带橡皮筋阻尼）。
-    @State private var dragOffset: CGFloat = 0
+    /// 独立 ObservableObject：拖动每帧只重绘位移/背景透明度两个
+    /// 小包装视图，胶囊内容（滑杆/拉杆/Form）不跟着重建。
+    @StateObject private var dragState = CapsuleDragState()
     /// 打开动画期间背景点按不生效：连点入口的第二下落在背景上时
     /// 不能把刚打开的胶囊误关，动画结束才武装背景关闭。
     @State private var backdropArmed = false
@@ -173,8 +203,8 @@ struct BottomCapsulePresentation<Item: Hashable, CardContent: View>: ViewModifie
             .onChange(of: item) { newItem in
                 // 关闭动画中途又打开（或直接换一个胶囊）时，把残留的
                 // 下滑位移弹回原位，大卡不能停在半路。
-                if newItem != nil && dragOffset != 0 {
-                    withAnimation(cardAnimation) { dragOffset = 0 }
+                if newItem != nil && dragState.offset != 0 {
+                    withAnimation(cardAnimation) { dragState.offset = 0 }
                 }
             }
             .task(id: item) {
@@ -197,8 +227,7 @@ struct BottomCapsulePresentation<Item: Hashable, CardContent: View>: ViewModifie
             // 不用 .disabled，禁用态会把毛玻璃背景一起变淡。
             if backdropArmed { dismiss() }
         } label: {
-            backdropFill
-                .opacity(1 - Double(min(max(dragOffset, 0) / 500, 0.5)))
+            CapsuleBackdropFade(state: dragState) { backdropFill }
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -245,7 +274,7 @@ struct BottomCapsulePresentation<Item: Hashable, CardContent: View>: ViewModifie
         .compatGlass(in: shape)
         .shadow(color: .black.opacity(0.18), radius: 28, y: 10)
         .padding(.bottom, bottomMargin)
-        .offset(y: min(dragOffset, max(height - 80, 0)))
+        .modifier(CapsuleDragOffset(state: dragState, maxOffset: max(height - 80, 0)))
         .animation(cardAnimation, value: height)
         // 胶囊层显式带上原版红色，保证 Picker 上下箭头、开关与滑杆
         // 填充与通用页原行一致（各 Picker 另有显式 tint 兜底）。
@@ -257,7 +286,7 @@ struct BottomCapsulePresentation<Item: Hashable, CardContent: View>: ViewModifie
         .onDisappear {
             // 关闭动画走完后清掉下滑位移，下次打开从原位升起。
             // 滑杆/拉杆的草稿提交在各自的 onDisappear 里，不受影响。
-            dragOffset = 0
+            dragState.offset = 0
         }
     }
 
@@ -303,10 +332,10 @@ struct BottomCapsulePresentation<Item: Hashable, CardContent: View>: ViewModifie
                 let height = value.translation.height
                 // 横向为主的拖动不算下滑关闭，避免斜滑误触。
                 if height > 0 && abs(value.translation.width) > height * 1.2 {
-                    dragOffset = 0
+                    dragState.offset = 0
                 } else {
                     // 向下跟手；向上只给一点橡皮筋阻尼，不把卡片顶出原位。
-                    dragOffset = height >= 0 ? height : max(height * 0.25, -24)
+                    dragState.offset = height >= 0 ? height : max(height * 0.25, -24)
                 }
             }
             .onEnded { value in
@@ -319,13 +348,13 @@ struct BottomCapsulePresentation<Item: Hashable, CardContent: View>: ViewModifie
                         && abs(value.translation.width) < height * 1.2) {
                     dismiss()
                 } else {
-                    withAnimation(cardAnimation) { dragOffset = 0 }
+                    withAnimation(cardAnimation) { dragState.offset = 0 }
                 }
             }
     }
 
     private func dismiss() {
-        // 不在这里清 dragOffset：关闭的下滑过渡从当前拖动位置继续，
+        // 不在这里清位移：关闭的下滑过渡从当前拖动位置继续，
         // 不跳变；位移在卡片消失后由 onDisappear 清掉。连点关闭
         // 只执行第一次，item 已为空时直接忽略。
         guard item != nil else { return }

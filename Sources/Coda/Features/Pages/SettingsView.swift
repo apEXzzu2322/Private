@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 
 /// A second-level settings page. Pushed as `Destination.settings(_:)` on every
@@ -209,11 +210,10 @@ private struct GeneralSettingsPage: View {
     @State private var presentedCapsule: GeneralCapsuleKind?
     /// 音效胶囊高级调节是否展开，决定音效胶囊高度。
     @State private var soundAdvancedExpanded = false
-    /// 音效胶囊高度随 Studio 开关收放（关时只剩开关一行，不留空玻璃）；
-    /// 入口状态行另有独立观察者，这里只读 enabled 决定高度。
-    @ObservedObject private var studioController = StudioTuningController.shared
-    /// 歌曲过渡胶囊高度随 AutoMix 开关/混音方式弹性收放。
-    @ObservedObject private var autoMixPreferences = AutoMixPreferences.shared
+    /// 胶囊高度只依赖 Studio 开关与混音方式两个值：只订阅这两个
+    /// 发布者并去重，胶囊内拖滑杆/拉杆时整页 Form 不跟着重建。
+    @State private var studioEnabled = StudioTuningController.shared.enabled
+    @State private var autoMixMode = AutoMixPreferences.shared.mode
 
     var body: some View {
         #if os(macOS)
@@ -265,6 +265,12 @@ private struct GeneralSettingsPage: View {
                 GeneralCapsuleEntryRow(kind: .autoMix, presented: $presentedCapsule)
             }
         }
+        .onReceive(StudioTuningController.shared.$enabled.removeDuplicates()) {
+            studioEnabled = $0
+        }
+        .onReceive(AutoMixPreferences.shared.$mode.removeDuplicates()) {
+            autoMixMode = $0
+        }
         .settingsPageTitle("通用")
         // 胶囊打开时不让返回按钮把整页带走，关闭走下滑/点背景/关闭按钮。
         .navigationBarBackButtonHidden(presentedCapsule != nil)
@@ -276,13 +282,13 @@ private struct GeneralSettingsPage: View {
             heightFraction: { kind in
                 switch kind {
                 case .sound:
-                    if !studioController.enabled { return 0.32 }
+                    if !studioEnabled { return 0.32 }
                     return soundAdvancedExpanded ? 0.88 : kind.heightFraction
                 case .autoMix:
                     // 关时只剩两个开关不留空玻璃；智能全开最高，
                     // 固定模式居中。高度变化走胶囊同一条弹性曲线。
                     if !settings.automixEnabled { return 0.34 }
-                    return autoMixPreferences.mode == .smart ? 0.88 : 0.66
+                    return autoMixMode == .smart ? 0.88 : 0.66
                 default:
                     return kind.heightFraction
                 }
@@ -290,11 +296,11 @@ private struct GeneralSettingsPage: View {
             minHeight: { kind in
                 switch kind {
                 case .sound:
-                    if !studioController.enabled { return 220 }
+                    if !studioEnabled { return 220 }
                     return soundAdvancedExpanded ? 480 : kind.minHeight
                 case .autoMix:
                     if !settings.automixEnabled { return 260 }
-                    return autoMixPreferences.mode == .smart ? 560 : 460
+                    return autoMixMode == .smart ? 560 : 460
                 default:
                     return kind.minHeight
                 }
