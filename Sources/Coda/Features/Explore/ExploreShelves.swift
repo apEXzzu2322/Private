@@ -23,28 +23,101 @@ struct ExploreView: View {
     }
 }
 
-/// The explore page's browse content: every enabled platform's charts, then one
-/// two-row cover shelf per playlist category with all platforms' playlists.
+/// The explore page's browse content: four capsules （精选/风格/场景/更多）
+/// over one single-row cover shelf per playlist category in the
+/// selected capsule, with all platforms' playlists. Radios close
+/// out 精选. The capsule row is a fixed `HStack` of plain buttons —
+/// never a horizontal scroller or drag gesture — so the blank gaps
+/// around and between the capsules still classify as blank and
+/// drive the tab switch exactly as before.
 struct ExploreShelves: View {
     @EnvironmentObject private var account: AccountStore
     @ObservedObject private var aggregate = AggregateMode.shared
     @ObservedObject private var catalog = ExploreCatalog.shared
+    @State private var section: ExploreSection = .featured
+    @Namespace private var capsuleSelection
+    @Environment(\.colorScheme) private var colorScheme
+    private var phoneLayout = PhonePageLayout()
 
     var body: some View {
+        let categories = catalog.categories.exploreCategories(in: section)
         PageSectionStack(spacing: HomeLayout.sectionSpacing) {
-            ForEach(catalog.categories) { category in
+            capsuleRow
+                .pageSection(kind: "explore-capsules", estimatedHeight: 44)
+            ForEach(categories) { category in
                 ExploreCategoryShelf(category: category)
-                    .pageSection(kind: "explore-category", estimatedHeight: 480)
+                    .pageSection(kind: "explore-category", estimatedHeight: 300)
+                    .transition(.opacity)
             }
-            ExploreRadiosSection()
-                .pageSection(kind: "explore-radios", estimatedHeight: 420)
+            if categories.isEmpty, section != .featured {
+                Text("暂无内容")
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, minHeight: 160)
+                    .transition(.opacity)
+            }
+            if section == .featured {
+                ExploreRadiosSection()
+                    .pageSection(kind: "explore-radios", estimatedHeight: 420)
+                    .transition(.opacity)
+            }
         }
+        // Capsule switches fade the shelves in place; no horizontal
+        // displacement, so the tab-swipe push animation is untouched.
+        .animation(AppAnimation.standard, value: section)
         .task(id: ExploreCatalog.providers) { await catalog.load() }
         // Categories arriving mid-swipe change the incoming page
         // just like a shelf filling in (see the shelf's own posts).
         .onChange(of: catalog.categories.count) { _ in
             NotificationCenter.default.post(name: .incomingPageContentChanged, object: nil)
         }
+        .onChange(of: section) { _ in
+            NotificationCenter.default.post(name: .incomingPageContentChanged, object: nil)
+        }
+    }
+
+    private var capsuleRow: some View {
+        HStack(spacing: Theme.Spacing.control) {
+            ForEach(ExploreSection.allCases) { capsule in
+                capsuleButton(capsule)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, phoneLayout.contentInset)
+        // The row sits directly above the first horizontal shelf;
+        // keep its taps clear of the shelf's iOS 16 hit expansion.
+        .aboveHorizontalScroller()
+    }
+
+    private func capsuleButton(_ capsule: ExploreSection) -> some View {
+        let selected = capsule == section
+        return Button {
+            section = capsule
+        } label: {
+            Text(capsule.title)
+                .font(Theme.Typography.body.weight(selected ? .semibold : .medium))
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .foregroundStyle(selected
+                    ? (colorScheme == .dark ? Color.black : Color.white)
+                    : Color.primary)
+                .padding(.horizontal, 20)
+                .padding(.vertical, 11)
+                .background {
+                    ZStack {
+                        Color.clear.compatGlass(in: Capsule())
+                        if selected {
+                            Capsule()
+                                .fill(Color.primary)
+                                .matchedGeometryEffect(id: "exploreCapsuleSelection",
+                                                       in: capsuleSelection)
+                        }
+                    }
+                }
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("exploreCapsule-\(capsule.rawValue)")
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
 
@@ -82,7 +155,7 @@ private struct ExploreProviderRadioShelf: View {
                 AggregateSectionHeader(provider: home.provider, title: home.provider.homeTitle(for: .radios)) {
                     openDestination(.aggregate(.discovery(home.provider, .radios)))
                 }
-                HomeCoverShelf(items: radios, cardWidth: HomeLayout.coverSize) { playlist in
+                HomeCoverShelf(items: radios, cardWidth: HomeLayout.coverSize, rows: 1) { playlist in
                     NavigationLink(value: Destination.playlist(playlist.id)) {
                         PlaylistCoverCard(playlist: playlist,
                                           subtitle: playlist.copywriter ?? playlist.creator?.nickname,
@@ -175,7 +248,7 @@ private struct ExploreCategoryShelf: View {
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, minHeight: 120)
             } else {
-                HomeCoverShelf(items: model.items, loading: pageLoading, cardWidth: cardWidth) { item in
+                HomeCoverShelf(items: model.items, loading: pageLoading, cardWidth: cardWidth, rows: 1) { item in
                     NavigationLink(value: Destination.playlist(item.playlist.id)) {
                         PlaylistCoverCard(playlist: item.playlist,
                                           subtitle: category.title == "电台" ? item.playlist.copywriter ?? item.playlist.creator?.nickname : nil,
@@ -238,11 +311,7 @@ private struct ExploreShelfSkeleton: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: Theme.Spacing.component) {
-            ForEach(0..<4, id: \.self) { _ in
-                VStack(alignment: .leading, spacing: Theme.Spacing.group) {
-                    ForEach(0..<2, id: \.self) { _ in card }
-                }
-            }
+            ForEach(0..<4, id: \.self) { _ in card }
         }
         .padding(.horizontal, horizontalInset)
         .frame(maxWidth: .infinity, alignment: .leading)

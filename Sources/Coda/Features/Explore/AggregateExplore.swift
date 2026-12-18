@@ -22,6 +22,9 @@ struct ExploreCategory: Identifiable, Equatable {
 
     let title: String
     var sources: [Source]
+    /// The earliest tier any platform offered this kind under; the
+    /// explore capsules group by it (see `ExploreSection`).
+    var tier: ExploreTier = .styles
     var id: String { title }
 
     /// Platforms name the same kind differently; the shelf uses one name for all.
@@ -44,12 +47,98 @@ struct ExploreCategory: Identifiable, Equatable {
                     // Two of one platform's kinds may share a name here; the first one stands.
                     if !result[index].sources.contains(where: { $0.provider == provider }) { result[index].sources.append(source) }
                 } else {
-                    result.append(.init(title: title, sources: [source]))
+                    result.append(.init(title: title, sources: [source], tier: tier))
                 }
             }
         }
         return result
     }
+}
+
+/// The four capsules atop the explore page. Plugins only declare the
+/// four `ExploreTier`s, so 场景 is split out of the curated/styles
+/// kinds by title keywords and the rest of curated lands in 更多.
+enum ExploreSection: String, CaseIterable, Identifiable {
+    case featured, styles, scenes, more
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .featured: String(localized: "精选")
+        case .styles: String(localized: "风格")
+        case .scenes: String(localized: "场景")
+        case .more: String(localized: "更多")
+        }
+    }
+}
+
+extension Array where Element == ExploreCategory {
+    /// The shelves one capsule shows, in catalog order.
+    ///
+    /// 精选 is the recommended/popular kinds, capped at three so the
+    /// page fills without turning into the whole catalog; when the
+    /// platforms offer fewer, curated kinds (then styles) top it up
+    /// to three. A topped-up kind also stays under its own capsule —
+    /// 精选 is a highlight reel, not a move. Recommended/popular
+    /// kinds past the third are not lost: they fall into 更多.
+    func exploreCategories(in section: ExploreSection) -> [ExploreCategory] {
+        let primary = filter { $0.tier == .recommended || $0.tier == .popular }
+        switch section {
+        case .featured:
+            var featured = Array(primary.prefix(3))
+            if featured.count < 3 {
+                // Curated before styles, plain kinds before scene
+                // kinds; catalog order breaks ties.
+                let fill = enumerated()
+                    .filter { !primary.contains($0.element) }
+                    .sorted { lhs, rhs in
+                        let left = Self.fillPriority(of: lhs.element)
+                        let right = Self.fillPriority(of: rhs.element)
+                        return left == right ? lhs.offset < rhs.offset : left < right
+                    }
+                    .map(\.element)
+                featured += fill.prefix(3 - featured.count)
+            }
+            return featured
+        case .styles:
+            return filter { $0.tier == .styles && !Self.isScene($0) }
+        case .scenes:
+            return filter { ($0.tier == .curated || $0.tier == .styles) && Self.isScene($0) }
+        case .more:
+            let overflow = Set(primary.dropFirst(3).map(\.title))
+            return filter {
+                overflow.contains($0.title) || ($0.tier == .curated && !Self.isScene($0))
+            }
+        }
+    }
+
+    private static func fillPriority(of category: ExploreCategory) -> Int {
+        switch (category.tier, isScene(category)) {
+        case (.curated, false): 0
+        case (.curated, true): 1
+        case (.styles, false): 2
+        default: 3
+        }
+    }
+
+    /// Scene kinds are named for when or where they are heard, not
+    /// for what they sound like. Keyword matching is approximate by
+    /// nature — a miss lands in 风格/更多, never nowhere.
+    private static func isScene(_ category: ExploreCategory) -> Bool {
+        let title = category.title.lowercased()
+        return sceneKeywords.contains { title.contains($0) }
+    }
+
+    private static let sceneKeywords = [
+        "场景", "通勤", "学习", "工作", "办公", "专注", "阅读", "运动", "跑步", "健身",
+        "睡眠", "睡前", "助眠", "放松", "治愈", "冥想", "瑜伽", "夜晚", "深夜", "清晨",
+        "早晨", "午后", "下午茶", "咖啡", "旅行", "驾车", "开车", "聚会", "派对", "节日",
+        "圣诞", "新年", "婚礼", "儿童", "宝宝", "胎教", "游戏", "雨天", "夏日", "冬日",
+        "春日", "秋日", "海边", "露营", "酒吧", "餐厅",
+        "workout", "study", "sleep", "focus", "party", "travel", "drive", "chill",
+        "relax", "morning", "night", "coffee", "yoga", "meditation", "running", "gym",
+    ]
 }
 
 /// The categories of the aggregated platforms. Some platforms list theirs on request.

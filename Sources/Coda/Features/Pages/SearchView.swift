@@ -483,9 +483,14 @@ struct SearchView: View {
         }
     }
 
+    /// A liquid-glass capsule: native glass on new systems, the
+    /// shared legacy glass (frosted material, face tint, rim
+    /// highlight) below. Non-interactive glass — the capsule must
+    /// not deform under the finger while it is a text field.
     private var inlineSearchField: some View {
         HStack(spacing: Theme.Spacing.small) {
             Image(systemName: "magnifyingglass")
+                .font(.system(size: 18, weight: .medium))
                 .foregroundStyle(.secondary)
             TextField("搜索歌曲、歌手、专辑、歌单", text: $searchText)
                 .textFieldStyle(.plain)
@@ -509,10 +514,16 @@ struct SearchView: View {
                 .accessibilityLabel("清除搜索")
             }
         }
-        .padding(.leading, Theme.Spacing.component)
-        .padding(.trailing, searchText.isEmpty ? 16 : 4)
-        .frame(minHeight: 48)
-        .background(.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
+        .padding(.leading, 20)
+        .padding(.trailing, searchText.isEmpty ? 20 : 8)
+        .frame(minHeight: 54)
+        .compatGlass(in: Capsule())
+        .contentShape(Capsule())
+        // The legacy glass background takes no hits, so taps on the
+        // icon or the capsule's padding would not focus the field
+        // on iOS 16–25. The clear button and the field itself keep
+        // precedence over this tap.
+        .onTapGesture { searchFocused = true }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("iPadSearchBar")
         .task(id: focusRequested) {

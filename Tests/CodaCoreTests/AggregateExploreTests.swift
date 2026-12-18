@@ -17,6 +17,47 @@ import Testing
         #expect(ExploreCategory.all(of: []).isEmpty)
     }
 
+    @Test func capsulesGroupByTierAndFeaturedFillsToThree() {
+        func kind(_ title: String, _ tier: ExploreTier) -> ExploreCategory {
+            .init(title: title, sources: [], tier: tier)
+        }
+        let categories = [
+            kind("推荐歌单", .recommended),
+            kind("热门飙升", .popular),
+            kind("官方", .curated),
+            kind("学习专注", .curated),
+            kind("华语", .styles),
+            kind("运动健身", .styles),
+        ]
+        // Two primary kinds top up with the plain curated kind.
+        #expect(categories.exploreCategories(in: .featured).map(\.title)
+            == ["推荐歌单", "热门飙升", "官方"])
+        #expect(categories.exploreCategories(in: .styles).map(\.title) == ["华语"])
+        #expect(categories.exploreCategories(in: .scenes).map(\.title)
+            == ["学习专注", "运动健身"])
+        // The topped-up kind stays under its own capsule too.
+        #expect(categories.exploreCategories(in: .more).map(\.title) == ["官方"])
+    }
+
+    @Test func featuredCapsAtThreeAndOverflowLandsInMore() {
+        func kind(_ title: String, _ tier: ExploreTier) -> ExploreCategory {
+            .init(title: title, sources: [], tier: tier)
+        }
+        let categories = [
+            kind("推荐歌单", .recommended),
+            kind("热门飙升", .popular),
+            kind("新歌推荐", .popular),
+            kind("排行榜精选", .popular),
+            kind("华语", .styles),
+        ]
+        #expect(categories.exploreCategories(in: .featured).map(\.title)
+            == ["推荐歌单", "热门飙升", "新歌推荐"])
+        #expect(categories.exploreCategories(in: .more).map(\.title) == ["排行榜精选"])
+        // Fewer kinds than three: featured shows what there is.
+        #expect(Array(categories.prefix(2)).exploreCategories(in: .featured).count == 2)
+        #expect([ExploreCategory]().exploreCategories(in: .featured).isEmpty)
+    }
+
     @Test func platformsTakeTurnsAndLaterPagesKeepEarlierCards() async throws {
         let pages: [MusicProvider: [[PlaylistSummary]]] = [
             .netease: [[try playlist(1), try playlist(2)], [try playlist(2), try playlist(3)]],
