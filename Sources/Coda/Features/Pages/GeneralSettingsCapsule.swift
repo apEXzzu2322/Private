@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // 「通用」页精简：主题/封面菜单弹窗（上下箭头），播放三开关单独拉出，
-// 音效/歌曲过渡进底部胶囊大卡（右箭头；两层液态玻璃：背景
-// thinMaterial 磨砂 + 低透明压暗，胶囊 compatGlass，深浅色随系统
-// 自适应）。呈现层从原「高级调节大卡」泛化而来，
+// 音效/歌曲过渡进底部胶囊（右箭头；iOS 原生 sheet + 材质背景，
+// 深浅色随系统自适应）。呈现层从原「高级调节大卡」泛化而来，
 // macOS 外观页的高级调节也走同一呈现层，原表单与功能不动。
 import SwiftUI
 
@@ -136,13 +135,16 @@ private struct CapsuleDragOffset: ViewModifier {
     }
 }
 
-// MARK: - 底部胶囊大卡呈现（两层液态玻璃、抓手区下滑关闭）
+// MARK: - 底部胶囊呈现（iOS 原生 sheet / macOS 浮层大卡）
 
-/// 把胶囊大卡挂到页面一级：背景是 thinMaterial 磨砂层，大卡从底部
-/// 带轻微弹性升起、关闭反向下滑。下滑关闭只认抓手 + 标题区，内容滚动/
-/// 滑杆/拉杆不误触；过阈值或快甩关闭，没过弹回。原生 sheet 做不到左右小边距的浮卡，所以用页面级浮层；尺寸全部按页面实际大小算，
-/// 小屏/横屏/iPad/Mac 都不裁切、不溢出，内容内部滚动。
-/// iOS 16.0 起可用（不用 16.4 的 presentationBackground 等新 API）。
+/// iOS 用系统原生 sheet 呈现（与打开设置同一套）：下拉跟手、回弹、
+/// 关闭判定全由 UIKit 呈现层接管，整张卡是一个图层被系统拖动，
+/// 不经过 SwiftUI 每帧状态更新，所以不拖影；sheet 套 sheet 时内层
+/// 下滑只关内层，外层设置 sheet 不受影响。高度按入口比例走
+/// presentationDetents，展开/收缩时 detent 变化由系统动画过渡。
+/// macOS 保留原页面级浮层大卡（抓手区下滑关闭），不动。
+/// 对外接口（item/title/heightFraction/minHeight/accessibilityID/
+/// cardContent）不变，三处调用点一行不用改。
 struct BottomCapsulePresentation<Item: Hashable, CardContent: View>: ViewModifier {
     @Binding var item: Item?
     private let title: (Item) -> LocalizedStringKey
@@ -162,6 +164,12 @@ struct BottomCapsulePresentation<Item: Hashable, CardContent: View>: ViewModifie
     /// 打开动画期间背景点按不生效：连点入口的第二下落在背景上时
     /// 不能把刚打开的胶囊误关，动画结束才武装背景关闭。
     @State private var backdropArmed = false
+    #if os(iOS)
+    /// 页面高度，minHeight 换算 detent 比例用。
+    @State private var containerHeight: CGFloat = 0
+    /// 最近打开的入口快照，关闭动画期间维持 sheet 内容显示。
+    @State private var lastPresentedItem: Item?
+    #endif
 
     init(item: Binding<Item?>,
          title: @escaping (Item) -> LocalizedStringKey,
@@ -185,6 +193,112 @@ struct BottomCapsulePresentation<Item: Hashable, CardContent: View>: ViewModifie
     }
 
     func body(content: Content) -> some View {
+        #if os(iOS)
+        nativeSheetBody(content)
+        #else
+        overlayBody(content)
+        #endif
+    }
+
+    #if os(iOS)
+    /// 原生 sheet 呈现：isPresented 与 item 双向同步，下滑关闭时
+    /// 系统把 isPresented 置 false，这里回写 item = nil；关闭按钮
+    /// 同样只清 item，走系统收起动画。同一时间只开一个由 item
+    /// 单值保证，与原浮层一致。
+    private func nativeSheetBody(_ content: Content) -> some View {
+        content
+            // 量页面高度给 minHeight 换算 detent 比例用；只读尺寸，
+            // 不参与布局，旋转/分屏时随页面尺寸更新。
+            .background {
+                GeometryReader { proxy in
+                    Color.clear
+                        .onAppear { containerHeight = proxy.size.height }
+                        .onChange(of: proxy.size.height) { containerHeight = $0 }
+                }
+            }
+            .onChange(of: item) { newItem in
+                // 留一份最近打开的入口快照：关闭动画期间 item 已是
+                // nil，sheet 内容靠快照继续显示，不会先变空白再下滑。
+                if let newItem { lastPresentedItem = newItem }
+            }
+            .sheet(isPresented: presentedBinding) {
+                if let shownItem = item ?? lastPresentedItem {
+                    sheetCard(shownItem)
+                }
+            }
+    }
+
+    private var presentedBinding: Binding<Bool> {
+        Binding(
+            get: { item != nil },
+            set: { if !$0 { item = nil } }
+        )
+    }
+
+    /// 当前入口的 detent 比例：入口比例与 minHeight 换算比例取大，
+    /// 钳在 0.25...0.95，顶部始终留一截系统压暗背景可点按关闭，
+    /// 内容超出时在 sheet 内滚动，不裁切功能。
+    private func detentFraction(_ item: Item) -> CGFloat {
+        let minFraction = containerHeight > 0
+            ? minHeight(item) / containerHeight
+            : 0
+        return min(max(max(heightFraction(item), minFraction), 0.25), 0.95)
+    }
+
+    /// sheet 内容自带 NavigationStack：源管理折叠胶囊里点插件行
+    /// 进详情、返回后 sheet 还在，与原浮层共用页面导航栈的行为
+    /// 一致；播放设置三个胶囊无导航链接，多一层栈只提供标题栏。
+    private func sheetCard(_ item: Item) -> some View {
+        let fraction = detentFraction(item)
+        return NavigationStack {
+            ScrollView {
+                cardContent(item)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .navigationTitle(title(item))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button {
+                        dismiss()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 32, height: 32)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .keyboardShortcut(.cancelAction)
+                    .accessibilityLabel("关闭")
+                    .accessibilityIdentifier(accessibilityID(item) + "Close")
+                }
+            }
+        }
+        // detent 集合与 selection 都由当前比例派生：音效展开高级
+        // 调节、AutoMix 开关等让比例变化时，selection 跟着变，
+        // 系统动画过渡到新高度；只有一个 detent，下滑直接关闭，
+        // 不会在中途档位停住。selection 的 set 忽略——高度只由
+        // 内容状态决定，不接受手势改档。
+        .presentationDetents(
+            [.fraction(fraction)],
+            selection: Binding(
+                get: { PresentationDetent.fraction(fraction) },
+                set: { _ in }
+            )
+        )
+        .presentationDragIndicator(.visible)
+        .modifier(SheetGlassBackground())
+        // sheet 层显式带上原版红色，保证 Picker 上下箭头、开关与
+        // 滑杆填充与原行一致（各 Picker 另有显式 tint 兜底）。
+        .tint(Theme.accent)
+        .id(item)
+        .accessibilityIdentifier(accessibilityID(item) + "Card")
+    }
+    #endif
+
+    /// macOS 原页面级浮层呈现，保持不变。
+    private func overlayBody(_ content: Content) -> some View {
         content.overlay {
             GeometryReader { proxy in
                 ZStack(alignment: .bottom) {
@@ -198,12 +312,6 @@ struct BottomCapsulePresentation<Item: Hashable, CardContent: View>: ViewModifie
                 .frame(width: proxy.size.width, height: proxy.size.height)
             }
             .animation(cardAnimation, value: item)
-            #if os(iOS)
-            // 胶囊打开时导航栏不再自带一层背景色：背景只剩 backdrop
-            // 一层，标题直接落在它上面，不再出现顶部色带。
-            .toolbarBackground(item == nil ? .automatic : .hidden,
-                               for: .navigationBar)
-            #endif
             // 关闭时浮层是空的，绝不能挡住页面本身的触摸；关闭动画
             // 期间也不再接收点按，避免重复关闭。
             .allowsHitTesting(item != nil)
@@ -379,6 +487,24 @@ struct BottomCapsulePresentation<Item: Hashable, CardContent: View>: ViewModifie
         item = nil
     }
 }
+
+#if os(iOS)
+/// 原生 sheet 的玻璃背景：16.4+ 用 presentationBackground 材质 +
+/// 32 圆角（与原浮卡一致）；16.0–16.3 无此 API，退回普通材质
+/// 背景，系统默认圆角。背景压暗由系统呈现层负责，不再自画
+/// thinMaterial 背景层——拖动全程只有系统一个图层在动。
+private struct SheetGlassBackground: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 16.4, *) {
+            content
+                .presentationBackground(Theme.barMaterial)
+                .presentationCornerRadius(32)
+        } else {
+            content.background(Theme.barMaterial)
+        }
+    }
+}
+#endif
 
 #if os(iOS)
 // MARK: - 通用页入口行与胶囊内容（iOS）
