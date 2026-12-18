@@ -3,31 +3,32 @@
 @preconcurrency import AVFoundation
 
 enum AudioPlaybackFormat {
+    /// The render pipeline is mono/stereo float32. Anything else (surround
+    /// layouts, absurd sample rates from a crafted header) must fall back to
+    /// the player's default stereo format instead of reaching the engine,
+    /// where a mismatched format traps inside AVAudioEngine/AudioUnit.
+    static let maximumSampleRate: Double = 384_000
+
+    static func validated(sampleRate: Double, channels: UInt32) -> AVAudioFormat? {
+        guard sampleRate.isFinite, sampleRate > 0, sampleRate <= maximumSampleRate,
+              (1...2).contains(channels) else { return nil }
+        return AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate,
+                             channels: channels, interleaved: true)
+    }
+
     static func load(from url: URL) async -> AVAudioFormat? {
         if !url.isFileURL,
            ContentDecryption.scheme(of: url) == .qmc,
            let ekey = EncryptedAudio.key(in: url), !ekey.isEmpty,
            let decryptor = try? QMCDecryptor(ekey: ekey) {
             guard let header = await EncryptedAudio.probeQMCStart(ContentDecryption.remote(url), decryptor: decryptor),
-                  let info = flacStreamInfo(from: header),
-                  info.sampleRate > 0, (1...2).contains(info.channels) else { return nil }
-            return AVAudioFormat(
-                commonFormat: .pcmFormatFloat32,
-                sampleRate: info.sampleRate,
-                channels: info.channels,
-                interleaved: true
-            )
+                  let info = flacStreamInfo(from: header) else { return nil }
+            return validated(sampleRate: info.sampleRate, channels: info.channels)
         }
         if !url.isFileURL, ContentDecryption.scheme(of: url) == .qishui {
             guard let context = await EncryptedAudio.resolveQishuiStream(for: url),
-                  let info = context.decryptor.audioFormatInfo,
-                  info.sampleRate > 0, (1...2).contains(info.channels) else { return nil }
-            return AVAudioFormat(
-                commonFormat: .pcmFormatFloat32,
-                sampleRate: info.sampleRate,
-                channels: info.channels,
-                interleaved: true
-            )
+                  let info = context.decryptor.audioFormatInfo else { return nil }
+            return validated(sampleRate: info.sampleRate, channels: info.channels)
         }
         let format: AVAudioFormat
         if url.isFileURL {
@@ -41,10 +42,16 @@ enum AudioPlaybackFormat {
             // conversion below; the player's default stereo output plays
             // them, downmixed by its converter.
             guard let basic = CMAudioFormatDescriptionGetStreamBasicDescription(description)?.pointee,
-                  basic.mSampleRate > 0, (1...2).contains(basic.mChannelsPerFrame) else { return nil }
+                  basic.mSampleRate > 0, basic.mSampleRate <= maximumSampleRate,
+                  (1...2).contains(basic.mChannelsPerFrame) else { return nil }
             format = AVAudioFormat(cmAudioFormatDescription: description)
         }
-        if let layout = format.channelLayout {
+        // Local files reach here unvalidated: a surround or extreme-rate
+        // file must take the same default-format fallback as remote ones,
+        // not carry its layout into the engine.
+        guard (1...2).contains(format.channelCount) else { return nil }
+        if let layout = format.channelLayout, layout.channelCount == format.channelCount,
+           format.sampleRate.isFinite, format.sampleRate > 0, format.sampleRate <= maximumSampleRate {
             return AVAudioFormat(
                 commonFormat: .pcmFormatFloat32,
                 sampleRate: format.sampleRate,
@@ -52,12 +59,7 @@ enum AudioPlaybackFormat {
                 channelLayout: layout
             )
         }
-        return AVAudioFormat(
-            commonFormat: .pcmFormatFloat32,
-            sampleRate: format.sampleRate,
-            channels: format.channelCount,
-            interleaved: true
-        )
+        return validated(sampleRate: format.sampleRate, channels: format.channelCount)
     }
 
     /// Reads sample rate and channel count from a decrypted FLAC header

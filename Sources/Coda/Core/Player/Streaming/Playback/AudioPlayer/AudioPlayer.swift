@@ -172,7 +172,13 @@ open class AudioPlayer {
     public init(configuration: AudioPlayerConfiguration = .default, outputFormat: AVAudioFormat? = nil,
                 httpDataSink: ((HTTPAudioDataChunk) -> Void)? = nil,
                 cachedChunkReader: ((Int64, Int) -> CachedAudioSlice?)? = nil) {
-        if let outputFormat { self.outputAudioFormat = outputFormat }
+        // Never let an unusable format (surround, absurd rate) reach the
+        // engine connections below; keep the stereo default instead.
+        if let outputFormat, (1...2).contains(outputFormat.channelCount),
+           outputFormat.sampleRate.isFinite, outputFormat.sampleRate > 0,
+           outputFormat.sampleRate <= AudioPlaybackFormat.maximumSampleRate {
+            self.outputAudioFormat = outputFormat
+        }
         self.configuration = configuration.normalizeValues()
         let engine = AVAudioEngine()
         audioEngine = engine
@@ -817,28 +823,30 @@ open class AudioPlayer {
         rateNode.bypass = abs(rateNode.rate - 1.0) <= 0.001
         if rateNode.engine == nil { audioEngine.attach(rateNode) }
 
-        audioEngine.connect(audioEngine.inputNode, to: rateNode, format: nil)
-        audioEngine.connect(rateNode, to: audioEngine.mainMixerNode, format: nil)
+        // Explicit format everywhere: `nil` negotiates from the nodes'
+        // current (possibly hardware/default) formats, which can disagree
+        // with the manual-rendering input format and trap on connect.
+        audioEngine.connect(audioEngine.inputNode, to: rateNode, format: outputAudioFormat)
+        audioEngine.connect(rateNode, to: audioEngine.mainMixerNode, format: outputAudioFormat)
     }
 
     private func reattachCustomNodes() {
-        audioEngine.connect(audioEngine.inputNode, to: rateNode, format: nil)
+        audioEngine.connect(audioEngine.inputNode, to: rateNode, format: outputAudioFormat)
 
         if !customAttachedNodes.isEmpty {
             if let first = customAttachedNodes.first {
-                audioEngine.connect(rateNode, to: first, format: nil)
+                audioEngine.connect(rateNode, to: first, format: outputAudioFormat)
             }
             for index in 0 ..< customAttachedNodes.count - 1 {
                 let current = customAttachedNodes[index]
                 let next = customAttachedNodes[index + 1]
-                let format = current.inputFormat(forBus: 0)
-                audioEngine.connect(current, to: next, format: format)
+                audioEngine.connect(current, to: next, format: outputAudioFormat)
             }
             if let last = customAttachedNodes.last {
-                audioEngine.connect(last, to: audioEngine.mainMixerNode, format: nil)
+                audioEngine.connect(last, to: audioEngine.mainMixerNode, format: outputAudioFormat)
             }
         } else {
-            audioEngine.connect(rateNode, to: audioEngine.mainMixerNode, format: nil)
+            audioEngine.connect(rateNode, to: audioEngine.mainMixerNode, format: outputAudioFormat)
         }
     }
 

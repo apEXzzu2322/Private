@@ -42,14 +42,20 @@ final class AudioPlayerRenderProcessor: NSObject {
     }
 
     func attachCallback(on player: AVAudioUnit, audioFormat: AVAudioFormat) {
-        if player.auAudioUnit.inputBusses.count > 0 {
-            do {
-                try player.auAudioUnit.inputBusses[0].setFormat(audioFormat)
-            } catch {
-                StreamingLogger.error("Player auAudioUnit inputbus failure %@",
-                             category: .audioRendering,
-                             args: error.localizedDescription)
-            }
+        // Fail closed: rendering into a bus whose format was not accepted
+        // (or does not exist) writes PCM in the wrong layout and traps in
+        // the unit. No provider means silence, not a crash.
+        guard player.auAudioUnit.inputBusses.count > 0 else {
+            StreamingLogger.error("Player auAudioUnit has no input bus", category: .audioRendering)
+            return
+        }
+        do {
+            try player.auAudioUnit.inputBusses[0].setFormat(audioFormat)
+        } catch {
+            StreamingLogger.error("Player auAudioUnit inputbus failure %@",
+                         category: .audioRendering,
+                         args: error.localizedDescription)
+            return
         }
         // set the max frames to render
         player.auAudioUnit.maximumFramesToRender = maxFramesPerSlice
@@ -77,9 +83,19 @@ final class AudioPlayerRenderProcessor: NSObject {
         var bufferList = rendererContext.inputAudioBufferList[0]
         let bufferContext = rendererContext.bufferContext
         let frameSizeInBytes = bufferContext.sizeInBytes
-        let used = bufferContext.frameUsedCount
-        let start = bufferContext.frameStartIndex
-        let end = (bufferContext.frameStartIndex + bufferContext.frameUsedCount) % bufferContext.totalFrameCount
+        // Validate the ring before any modulo/memcpy arithmetic on it: a
+        // zero total traps on %, a used count past the total or a start
+        // past the end reads/writes outside the allocation.
+        guard bufferContext.totalFrameCount > 0, frameSizeInBytes > 0,
+              frameSizeInBytes == outputAudioFormat.mBytesPerFrame,
+              (1...2).contains(outputAudioFormat.mChannelsPerFrame),
+              audioBuffer.mData != nil, bufferList.mBuffers.mData != nil else {
+            rendererContext.lock.unlock()
+            return nil
+        }
+        let used = min(bufferContext.frameUsedCount, bufferContext.totalFrameCount)
+        let start = bufferContext.frameStartIndex % bufferContext.totalFrameCount
+        let end = (start + used) % bufferContext.totalFrameCount
         let signal = rendererContext.waiting.value && used < bufferContext.totalFrameCount / 2
 
         if let playingEntry = playingEntry {
@@ -137,7 +153,7 @@ final class AudioPlayerRenderProcessor: NSObject {
 
                 rendererContext.lock.lock()
                 bufferContext.frameStartIndex = (bufferContext.frameStartIndex + totalFramesCopied) % bufferContext.totalFrameCount
-                bufferContext.frameUsedCount -= totalFramesCopied
+                bufferContext.frameUsedCount = bufferContext.frameUsedCount >= totalFramesCopied ? bufferContext.frameUsedCount - totalFramesCopied : 0
                 rendererContext.lock.unlock()
 
             } else {
@@ -158,7 +174,7 @@ final class AudioPlayerRenderProcessor: NSObject {
                 var moreFramesToCopy: UInt32 = 0
                 let delta = inNumberFrames - frameToCopy
                 if delta > 0 {
-                    moreFramesToCopy = min(delta, end)
+                    moreFramesToCopy = min(delta, end, used >= frameToCopy ? used - frameToCopy : 0)
                     bufferList.mBuffers.mNumberChannels = outputAudioFormat.mChannelsPerFrame
                     bufferList.mBuffers.mDataByteSize += frameSizeInBytes * moreFramesToCopy
                     if let ioBufferData = bufferList.mBuffers.mData {
@@ -175,7 +191,7 @@ final class AudioPlayerRenderProcessor: NSObject {
 
                 rendererContext.lock.lock()
                 bufferContext.frameStartIndex = (bufferContext.frameStartIndex + totalFramesCopied) % bufferContext.totalFrameCount
-                bufferContext.frameUsedCount -= totalFramesCopied
+                bufferContext.frameUsedCount = bufferContext.frameUsedCount >= totalFramesCopied ? bufferContext.frameUsedCount - totalFramesCopied : 0
                 rendererContext.lock.unlock()
             }
 
@@ -453,11 +469,24 @@ final class AudioPlayerRenderProcessor: NSObject {
     ) -> OSStatus {
         var status = noErr
 
+        // Cap the slice to what was negotiated and what the caller's buffer
+        // can actually hold; the engine writing past mDataByteSize is a
+        // heap overflow, not a recoverable error.
+        let bytesPerFrame = max(outputAudioFormat.mBytesPerFrame, 1)
+        let capacityFrames = ioData.pointee.mBuffers.mDataByteSize / bytesPerFrame
+        let frames = min(inNumberFrames, maxFramesPerSlice, capacityFrames)
+        guard ioData.pointee.mBuffers.mData != nil, frames > 0 else {
+            if let data = ioData.pointee.mBuffers.mData {
+                memset(data, 0, Int(ioData.pointee.mBuffers.mDataByteSize))
+            }
+            return noErr
+        }
+        let capacityBytes = ioData.pointee.mBuffers.mDataByteSize
         rendererContext.inOutAudioBufferList[0].mBuffers.mData = ioData.pointee.mBuffers.mData
-        rendererContext.inOutAudioBufferList[0].mBuffers.mDataByteSize = ioData.pointee.mBuffers.mDataByteSize
+        rendererContext.inOutAudioBufferList[0].mBuffers.mDataByteSize = frames * bytesPerFrame
         rendererContext.inOutAudioBufferList[0].mBuffers.mNumberChannels = outputAudioFormat.mChannelsPerFrame
 
-        let renderStatus = renderBlock?(inNumberFrames, rendererContext.inOutAudioBufferList, &status)
+        let renderStatus = renderBlock?(frames, rendererContext.inOutAudioBufferList, &status)
         // Nothing rendered leaves the hardware's buffer as it was handed over.
         if renderStatus != .success, let data = ioData.pointee.mBuffers.mData {
             memset(data, 0, Int(ioData.pointee.mBuffers.mDataByteSize))
@@ -466,6 +495,10 @@ final class AudioPlayerRenderProcessor: NSObject {
         // Regardless of the returned status code, the output buffer's
         // `mDataByteSize` field will indicate the amount of PCM data bytes
         // rendered by the engine
+        // The engine must not report more bytes than the buffer holds.
+        if rendererContext.inOutAudioBufferList[0].mBuffers.mDataByteSize > capacityBytes {
+            rendererContext.inOutAudioBufferList[0].mBuffers.mDataByteSize = capacityBytes
+        }
         let bytesTotal = rendererContext.inOutAudioBufferList[0].mBuffers.mDataByteSize
 
         if bytesTotal == 0 {
@@ -486,7 +519,7 @@ final class AudioPlayerRenderProcessor: NSObject {
                 return 0
             }
         }
-        applyGainRamp(to: rendererContext.inOutAudioBufferList[0].mBuffers, frameCount: Int(inNumberFrames))
+        applyGainRamp(to: rendererContext.inOutAudioBufferList[0].mBuffers, frameCount: Int(frames))
         return status
     }
 
