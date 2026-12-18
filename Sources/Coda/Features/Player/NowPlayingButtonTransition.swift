@@ -356,8 +356,12 @@ final class ButtonSkipTransitionModel: ObservableObject {
               phase == .revealing || phase == .finishing else { return }
         isFadingOut = true
         phase = .finishing
-        withAnimation(.easeOut(duration: 0.18)) { overlayOpacity = 0 }
-        schedule(gen, after: 0.22) { [weak self] in
+        // The overlay now matches the live card (size, corner,
+        // shadow, scale, resolution), so this fade is only a
+        // safety blend: keep it gentle and remove the overlay
+        // strictly after it has fully faded, never mid-fade.
+        withAnimation(.easeOut(duration: 0.28)) { overlayOpacity = 0 }
+        schedule(gen, after: 0.32) { [weak self] in
             guard let self, self.isFadingOut else { return }
             self.resetState()
         }
@@ -546,12 +550,26 @@ private struct ButtonSkipArtworkCards: View, Animatable {
                 .blur(radius: Self.quantizedBlur(frost * 18))
                 .saturation(Double(1 - 0.35 * frost))
                 .overlay { veil(0.38 * frost) }
-                // With no incoming card to cover it (image still
-                // loading at a forced reveal, or none exists), the
-                // frost itself dissolves onto the live card.
-                .opacity(Double(incomingCardVisible ? 1 : 1 - reveal))
+                // Fade the outgoing card out over the reveal's
+                // second half: held opaque through the first half
+                // so the clear live cover cannot shine through the
+                // still-translucent incoming card and weaken the
+                // frost, then gone by reveal's end so its enlarged
+                // blurred halo never lingers under the settled
+                // card. With no incoming card to cover it (image
+                // still loading at a forced reveal, or none
+                // exists), the frost itself dissolves onto the
+                // live card over the whole reveal instead.
+                .opacity(Double(incomingCardVisible
+                    ? 1 - buttonSkipSmoothstep((reveal - 0.5) * 2)
+                    : 1 - reveal))
             if incomingCardVisible, let incoming {
-                card(incoming, shadowOpacity: 0)
+                // Same shadow parameters as the live card (passed
+                // in by the overlay), fading in with the card's
+                // own opacity, so the shadow is already at full
+                // strength when the overlay hands over instead of
+                // the live shadow suddenly appearing at removal.
+                card(incoming, shadowOpacity: shadowOpacity)
                     .scaleEffect(direction.incomingScale
                         + (1 - direction.incomingScale) * reveal)
                     .offset(x: direction.incomingX * (1 - reveal))
@@ -701,8 +719,8 @@ private struct ButtonSkipMetadataFade<Base: View>: View, Animatable {
 /// Background tint for the button transition, parallel to (never
 /// modifying) the swipe tint layer: ramps in with the frost,
 /// crossfades outgoing to incoming palette, darkens at the frost
-/// peak, and fades out with the overlay over the fluid
-/// background's own crossfade.
+/// peak, and scales to zero as the reveal completes, over the
+/// fluid background's own crossfade to the same colors.
 struct ButtonSkipTintLayer: View {
     @ObservedObject var model: ButtonSkipTransitionModel
 
@@ -738,13 +756,19 @@ private struct ButtonSkipTint: View, Animatable {
         let hold = ButtonSkipTransitionModel.holdProgress
         let ramp = buttonSkipSmoothstep(progress / hold)
         let crossfade = buttonSkipSmoothstep(progress)
-        let peak = ramp * (1 - buttonSkipSmoothstep((progress - hold) / (1 - hold)))
+        let reveal = buttonSkipSmoothstep((progress - hold) / (1 - hold))
+        let peak = ramp * (1 - reveal)
+        // The palette gradient also scales by (1 - reveal), so it
+        // reaches zero exactly as the reveal completes — over the
+        // fluid background's own crossfade to the same colors —
+        // instead of still sitting at 55% strength and vanishing
+        // only in the overlay's final fade.
         ZStack {
             gradient(from)
-                .opacity(Double(0.55 * ramp * (to == nil ? 1 : 1 - crossfade)))
+                .opacity(Double(0.55 * ramp * (1 - reveal) * (to == nil ? 1 : 1 - crossfade)))
             if let to {
                 gradient(to)
-                    .opacity(Double(0.55 * ramp * crossfade))
+                    .opacity(Double(0.55 * ramp * (1 - reveal) * crossfade))
             }
             Color.black.opacity(Double(0.26 * peak))
         }
