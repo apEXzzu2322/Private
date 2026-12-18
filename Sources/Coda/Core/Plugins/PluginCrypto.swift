@@ -112,14 +112,27 @@ enum PluginCrypto {
         var output = Data(count: CCCryptorGetOutputLength(cryptor, data.count, true))
         var moved = 0, finalMoved = 0
         let capacity = output.count
-        let update = output.withUnsafeMutableBytes { out in
-            data.withUnsafeBytes { input in
-                CCCryptorUpdate(cryptor, input.baseAddress, data.count, out.baseAddress, capacity, &moved)
+        // Empty input/output have a nil baseAddress; never force-unwrap or
+        // hand nil to CommonCrypto with a nonzero length.
+        if !data.isEmpty {
+            guard capacity > 0 else { throw Failure.failed("cipher output length") }
+            let update = output.withUnsafeMutableBytes { out in
+                data.withUnsafeBytes { input in
+                    CCCryptorUpdate(cryptor, input.baseAddress, data.count, out.baseAddress, capacity, &moved)
+                }
             }
+            guard update == kCCSuccess else { throw Failure.failed("cipher \(update)") }
         }
-        guard update == kCCSuccess else { throw Failure.failed("cipher \(update)") }
-        let final = output.withUnsafeMutableBytes { out in
-            CCCryptorFinal(cryptor, out.baseAddress! + moved, capacity - moved, &finalMoved)
+        let final: CCCryptorStatus
+        if capacity > moved {
+            final = output.withUnsafeMutableBytes { out in
+                guard let base = out.baseAddress else { return CCCryptorStatus(kCCMemoryFailure) }
+                return CCCryptorFinal(cryptor, base + moved, capacity - moved, &finalMoved)
+            }
+        } else if capacity == 0 {
+            final = CCCryptorStatus(kCCSuccess) // empty in, empty out (e.g. CTR)
+        } else {
+            final = CCCryptorStatus(kCCBufferTooSmall)
         }
         guard final == kCCSuccess else { throw Failure.failed("cipher final \(final)") }
         return output.prefix(moved + finalMoved)
@@ -230,7 +243,11 @@ enum PluginCrypto {
     static func randomBytes(_ count: Int) -> Data {
         var data = Data(count: max(0, min(count, 1 << 16)))
         let size = data.count
-        _ = data.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, size, $0.baseAddress!) }
+        if size > 0 {
+            _ = data.withUnsafeMutableBytes { buffer in
+                buffer.baseAddress.map { SecRandomCopyBytes(kSecRandomDefault, size, $0) } ?? errSecAllocate
+            }
+        }
         return data
     }
 
@@ -266,7 +283,9 @@ enum PluginCrypto {
         let limit = 256 * 1024 * 1024
         var status: Int32 = Z_OK
         try data.withUnsafeBytes { (input: UnsafeRawBufferPointer) in
+            // Empty input: point at a dummy byte so zlib never sees nil.
             stream.next_in = UnsafeMutablePointer(mutating: input.bindMemory(to: Bytef.self).baseAddress)
+                ?? UnsafeMutablePointer<Bytef>(bitPattern: 1)
             stream.avail_in = uInt(data.count)
             repeat {
                 try buffer.withUnsafeMutableBufferPointer { out in
@@ -276,7 +295,9 @@ enum PluginCrypto {
                     guard status == Z_OK || status == Z_STREAM_END || (status == Z_BUF_ERROR && stream.avail_out == 0) else {
                         throw Failure.failed("zlib \(status)")
                     }
-                    output.append(out.baseAddress!, count: chunk - Int(stream.avail_out))
+                    if let base = out.baseAddress, stream.avail_out < uInt(chunk) {
+                        output.append(base, count: chunk - Int(stream.avail_out))
+                    }
                 }
                 if output.count > limit { throw Failure.failed("zlib output too large") }
                 if !compress, status == Z_OK, stream.avail_in == 0, stream.avail_out != 0 { break }

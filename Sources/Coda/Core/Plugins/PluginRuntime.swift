@@ -304,6 +304,16 @@ final class PluginRuntime: @unchecked Sendable {
         init(_ code: String, _ message: String) { error = .host(code, message) }
     }
 
+    /// Plugin-controlled `length` can be negative or absurdly large; a raw
+    /// `0..<length` range traps on the former and hangs/OOMs on the latter.
+    private static func clampedLength(_ value: JSValue?, limit: Int) -> Int {
+        min(max(Int(value?.objectForKeyedSubscript("length")?.toInt32() ?? 0), 0), limit)
+    }
+
+    private static func arguments(of value: JSValue, in context: JSContext) -> [JSValue] {
+        (0..<clampedLength(value, limit: 1024)).map { value.atIndex($0) ?? JSValue(undefinedIn: context) }
+    }
+
     private func installNative(in context: JSContext) {
         let native = JSValue(newObjectIn: context)!
         native.setObject(setupObject(in: context), forKeyedSubscript: "setup" as NSString)
@@ -311,7 +321,7 @@ final class PluginRuntime: @unchecked Sendable {
         let sync: @convention(block) (String, JSValue) -> JSValue = { [weak self] name, arguments in
             let context = JSContext.current()!
             guard let self else { return JSValue(undefinedIn: context) }
-            let args = (0..<Int(arguments.objectForKeyedSubscript("length")?.toInt32() ?? 0)).map { arguments.atIndex($0)! }
+            let args = Self.arguments(of: arguments, in: context)
             do {
                 return try self.handleSync(name, args, context)
             } catch let failure as HostFailure {
@@ -323,7 +333,7 @@ final class PluginRuntime: @unchecked Sendable {
         }
         let async: @convention(block) (String, Int, JSValue) -> Void = { [weak self] name, id, arguments in
             guard let self, let context = JSContext.current() else { return }
-            let args = (0..<Int(arguments.objectForKeyedSubscript("length")?.toInt32() ?? 0)).map { arguments.atIndex($0)! }
+            let args = Self.arguments(of: arguments, in: context)
             self.handleAsync(name, id, args, context)
         }
         let settle: @convention(block) (Int, Bool, JSValue) -> Void = { [weak self] id, ok, value in
@@ -476,7 +486,7 @@ final class PluginRuntime: @unchecked Sendable {
         case "bytes.concat":
             var data = Data()
             let list = arg(0)
-            let count = Int(list?.objectForKeyedSubscript("length")?.toInt32() ?? 0)
+            let count = Self.clampedLength(list, limit: 100_000)
             for index in 0..<count {
                 guard let item = list?.atIndex(index), let part = JSBytes.data(item) else { throw HostFailure("invalid-argument", "concat needs bytes") }
                 data.append(part)
@@ -959,7 +969,7 @@ final class PluginRuntime: @unchecked Sendable {
     static func multipart(_ fields: JSValue?) throws -> (Data, String) {
         let boundary = "----CodaBoundary" + UUID().uuidString.replacingOccurrences(of: "-", with: "")
         var body = Data()
-        let count = Int(fields?.objectForKeyedSubscript("length")?.toInt32() ?? 0)
+        let count = clampedLength(fields, limit: 1024)
         for index in 0..<count {
             guard let field = fields?.atIndex(index), let name = field.objectForKeyedSubscript("name")?.toString(),
                   let value = field.objectForKeyedSubscript("value"), let data = JSBytes.data(value) else {

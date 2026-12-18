@@ -459,9 +459,13 @@ struct MotionCoverFetcher: Sendable {
     private func page(_ path: String, query: [URLQueryItem] = []) async throws -> String {
         for _ in 0..<2 {
             let code = await Self.storefront.code
-            var address = URLComponents(string: "https://music.apple.com/\(code)/\(path)")!
+            var address = URLComponents()
+            address.scheme = "https"
+            address.host = "music.apple.com"
+            address.path = "/\(code)/\(path)"
             if !query.isEmpty { address.queryItems = query }
-            let (data, response) = try await session.data(from: address.url!)
+            guard let url = address.url else { throw MotionCoverStore.Failure.badResponse }
+            let (data, response) = try await session.data(from: url)
             guard let http = response as? HTTPURLResponse else { throw MotionCoverStore.Failure.badResponse }
             if http.statusCode == 404 { return "" }
             guard (200..<300).contains(http.statusCode) else { throw MotionCoverStore.Failure.badResponse }

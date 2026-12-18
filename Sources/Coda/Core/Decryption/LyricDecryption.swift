@@ -8,13 +8,15 @@ enum KRCDecryptor {
 
     /// The KRC text, or nil when `base64` is not a KRC container.
     static func decrypt(_ base64: String) -> String? {
-        guard let data = Data(base64Encoded: base64), data.starts(with: magic) else { return nil }
+        guard let data = Data(base64Encoded: base64), data.starts(with: magic), data.count > 4 else { return nil }
         let compressed = data.dropFirst(4).enumerated().map { $0.element ^ key[$0.offset % key.count] }
+        guard !compressed.isEmpty else { return nil }
         var output = [UInt8](repeating: 0, count: 4 * 1024 * 1024)
         var size = uLongf(output.count)
         let status = compressed.withUnsafeBufferPointer { input in
             output.withUnsafeMutableBufferPointer { out in
-                uncompress(out.baseAddress!, &size, input.baseAddress!, uLong(compressed.count))
+                guard let outBase = out.baseAddress, let inBase = input.baseAddress else { return Z_BUF_ERROR }
+                return uncompress(outBase, &size, inBase, uLong(compressed.count))
             }
         }
         guard status == Z_OK else { return nil }
