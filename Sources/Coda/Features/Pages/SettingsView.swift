@@ -84,8 +84,8 @@ struct SettingsView: View {
             }
             #endif
 
-            // 最后一组：Coda 头部打头，漏掉的都在这里。
-            Section {
+            // 系统信息组：Coda 头部打头，运行日志与关于在内（存储空间已移走）。
+            Section("系统信息") {
                 SettingsCodaHeader()
                 SettingsPageLink(page: .runLog, title: "运行日志", systemImage: "list.bullet.rectangle")
                 SettingsPageLink(page: .about, title: "关于", systemImage: "info.circle")
