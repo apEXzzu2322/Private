@@ -1309,18 +1309,32 @@ struct NowPlayingView: View {
                     || motionCover.knownMotion(for: player.currentTrack))
                 && motionCover.suppressesStillCover(for: player.currentTrack)
             // Heading frost placeholders. Mid-settle the frozen
-            // heading is the landed song, so its knowledge is the
-            // current track's; at rest it is the neighbours'.
+            // heading's knowledge is the one captured at commit
+            // (`landingPlaceholderIdentityKey`, set from the
+            // expected track before the skip fired): the live
+            // current track lags the commit and can carry
+            // different album metadata than the preview, so
+            // asking it flipped the heading card from frosted
+            // placeholder to sharp still square mid-settle, then
+            // back to the frosted placeholder at landing — the
+            // deep-grey box that jumped in over the landed card.
+            // A no-preview arrival has no captured key; its
+            // knowledge is the landed track's.
             let frozen = artworkSwipeOffset.frozen
+            let frozenHeadingKnown = frozen?.incoming.map {
+                $0.identityKey == artworkSwipeOffset.landingPlaceholderIdentityKey
+            } ?? false
             let previousMotionKnown = motionCoverEnabled && expanded && (
                 frozen != nil
                     ? frozen!.direction > 0 && frozen!.incoming != nil
-                        && motionCover.knownMotion(for: player.currentTrack)
+                        && (frozenHeadingKnown
+                            || motionCover.knownMotion(for: player.currentTrack))
                     : motionCover.knownMotion(for: swipePreviousTrack))
             let nextMotionKnown = motionCoverEnabled && expanded && (
                 frozen != nil
                     ? frozen!.direction < 0 && frozen!.incoming != nil
-                        && motionCover.knownMotion(for: player.currentTrack)
+                        && (frozenHeadingKnown
+                            || motionCover.knownMotion(for: player.currentTrack))
                     : motionCover.knownMotion(for: swipeNextTrack))
             // A swipe already landed this song's sharp still card:
             // the dynamic -> static release must not hide it at

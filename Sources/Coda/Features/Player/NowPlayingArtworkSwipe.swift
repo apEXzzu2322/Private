@@ -828,24 +828,27 @@ struct ArtworkSwipeCards<Current: View>: View, Animatable {
                               motionKnown: Bool = false) -> some View {
         Group {
             if motionKnown {
-                // Frosted placeholder: the cover heavily blurred
-                // and darkened under material, so the heading
-                // reads as frosted glass waiting for the dynamic
-                // cover, not a sharp still square. Geometry,
-                // scale, blur-with-progress and opacity follow
-                // the exact same finger curve as a still card.
+                // Frosted placeholder: the cover blurred under
+                // material, so the heading reads as frosted
+                // glass waiting for the dynamic cover, not a
+                // sharp still square. Kept light — heavy blur
+                // plus material plus a dark veil read as a deep
+                // grey box while it waited for the first frame.
+                // Geometry, scale, blur-with-progress and
+                // opacity follow the exact same finger curve as
+                // a still card.
                 ArtworkSwipeSnapshotCard(snapshot: snapshot, cardSize: cardSize,
                                          cornerRadius: cornerRadius,
                                          shadowOpacity: shadowOpacity,
                                          shadowRadius: shadowRadius, shadowY: shadowY)
-                    .blur(radius: 18)
-                    .saturation(0.65)
+                    .blur(radius: 12)
+                    .saturation(0.85)
                     .overlay {
                         RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                             .fill(.regularMaterial)
-                            .opacity(0.55)
+                            .opacity(0.40)
                         RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                            .fill(.black.opacity(0.30))
+                            .fill(.black.opacity(0.14))
                     }
                     .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
                     // The clip took the snapshot card's own shadow

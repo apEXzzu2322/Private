@@ -124,6 +124,9 @@ final class MotionCoverModel: ObservableObject {
     /// different id/cover URL and must not flicker back to the still.
     private var albumKey: String?
     private var loadGeneration = 0
+    /// Invalidates a swipe-commit preload when a newer skip or a
+    /// restore supersedes it, so a stale cover never mounts.
+    private var preloadGeneration = 0
     private var presentationGeneration = 0
     private var presentationTasks: [Task<Void, Never>] = []
     /// Whether the still cover is held back for one album because a
@@ -320,6 +323,34 @@ final class MotionCoverModel: ObservableObject {
         let knowledge = track.map { store.knowledge(for: $0) }
         if knowledge == .cached {
             beginHolding(outgoing: visibleOutgoing, armTimeout: false)
+            // Swipe only: mount the incoming video hidden right
+            // at commit so it prerolls while the card settles.
+            // Waiting for the track change + `load` task left
+            // the landed frosted placeholder sitting as a deep
+            // grey square for most of a second before the first
+            // frame, then the dynamic cover arrived all at
+            // once. The reveal stays deferred to the landing
+            // (`swipeLandingPending`), so prerolling early can
+            // never reveal ahead of the card. A button skip
+            // must not preload: nothing defers its reveal, and
+            // the first frame would cross over the song still
+            // playing. `load` keeps this cover (same URL) when
+            // the landed track reconciles.
+            if swipe, let track, let saved = store.cached(for: track) {
+                preloadGeneration += 1
+                let generation = preloadGeneration
+                let expectedKey = Self.key(for: track)
+                Task { [weak self] in
+                    let loaded = await MotionCover.load(saved)
+                    guard let self, let loaded,
+                          self.preloadGeneration == generation,
+                          self.phase == .holding,
+                          self.albumKey == expectedKey
+                            || self.albumKey == self.preparedFromAlbumKey
+                            || self.swipeLandingPending else { return }
+                    self.show(loaded)
+                }
+            }
         } else if let visibleOutgoing {
             beginHoldingOutgoing(visibleOutgoing,
                                  knownStatic: knowledge == .knownNone,
@@ -403,6 +434,7 @@ final class MotionCoverModel: ObservableObject {
 
     private func restorePreparedSkip(animatedFrost: Bool = true) {
         presentationGeneration += 1
+        preloadGeneration += 1
         cancelPresentationTasks()
         swipeRevealPending = false
         swipeReleasePending = false
@@ -410,6 +442,11 @@ final class MotionCoverModel: ObservableObject {
         var jump = Transaction()
         jump.disablesAnimations = true
         withTransaction(jump) {
+            // A swipe preload may have mounted the incoming
+            // video as `cover`; the song still playing is the
+            // retained outgoing one (or none, static page).
+            cover = outgoingCover
+            isReady = cover != nil
             outgoingCover = nil
             phase = .idle
             revealProgress = 1
@@ -761,6 +798,7 @@ final class MotionCoverModel: ObservableObject {
 
     private func clearPresentation() {
         presentationGeneration += 1
+        preloadGeneration += 1
         cancelPresentationTasks()
         swipeRevealPending = false
         swipeReleasePending = false
