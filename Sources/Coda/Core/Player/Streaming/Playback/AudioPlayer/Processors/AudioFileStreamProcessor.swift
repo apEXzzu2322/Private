@@ -87,27 +87,44 @@ final class AudioFileStreamProcessor {
         guard let stream = audioFileStream else { return 0 }
         guard !data.isEmpty else { return 0 }
         let flags: AudioFileStreamParseFlags = discontinuous ? .discontinuity : .init()
-        return data.withUnsafeBytes { buffer -> OSStatus in
-            AudioFileStreamParseBytes(stream, UInt32(buffer.count), buffer.baseAddress, flags)
+        // AudioFileStreamParseBytes takes a UInt32 length; chunk instead of
+        // trapping on a >4 GiB buffer.
+        var status: OSStatus = noErr
+        var offset = 0
+        while offset < data.count {
+            let chunk = min(data.count - offset, 64 * 1024 * 1024)
+            status = data.withUnsafeBytes { buffer -> OSStatus in
+                guard let base = buffer.baseAddress else { return OSStatus(kAudioFileStreamError_InvalidFile) }
+                return AudioFileStreamParseBytes(stream, UInt32(chunk), base + offset,
+                                                 offset == 0 ? flags : .init())
+            }
+            if status != noErr { return status }
+            offset += chunk
         }
+        return status
     }
 
     func processSeek() {
         guard let stream = audioFileStream,
               let entry = playerContext.audioReadingEntry else { return }
-        let target = max(entry.seekRequest.time, 0)
-        let priming = Double(entry.audioStreamState.packetTableInfo?.mPrimingFrames ?? 0)
-            / entry.audioStreamFormat.mSampleRate
+        let rawTarget = entry.seekRequest.time
+        let target = rawTarget.isFinite ? min(max(rawTarget, 0), 7 * 24 * 3600) : 0
+        let inputRate = entry.audioStreamFormat.mSampleRate
+        let priming = inputRate.isFinite && inputRate > 0
+            ? Double(entry.audioStreamState.packetTableInfo?.mPrimingFrames ?? 0) / inputRate : 0
         var byteOffset: Int64 = 0
         var decodedStart: Double = 0
 
         // Warm the decoder before the target packet (MP3 uses a bit reservoir).
-        if target > 0, entry.packetDuration > 0 {
-            let packet = max(Int64(floor((target + priming) / entry.packetDuration)) - 10, 0)
+        if target > 0, entry.packetDuration.isFinite, entry.packetDuration > 0 {
+            let packetValue = floor((target + priming) / entry.packetDuration)
+            let packet = packetValue.isFinite
+                ? max(Int64(min(packetValue, Double(Int64.max / 2))) - 10, 0) : 0
             var flags = AudioFileStreamSeekFlags()
             var offset: Int64 = 0
             if AudioFileStreamSeek(stream, packet, &offset, &flags) == noErr,
-               !flags.contains(.offsetIsEstimated), packet > 0 {
+               !flags.contains(.offsetIsEstimated), packet > 0, offset >= 0,
+               entry.audioStreamState.dataOffset <= UInt64(Int64.max - offset) {
                 byteOffset = offset + Int64(entry.audioStreamState.dataOffset)
                 decodedStart = Double(packet) * entry.packetDuration
             }
@@ -130,9 +147,13 @@ final class AudioFileStreamProcessor {
         }
         if let converter = audioConverter { AudioConverterReset(converter) }
         discontinuous = byteOffset > 0
-        let targetFrame = Int((target * outputAudioFormat.mSampleRate).rounded())
-            + Int((priming * outputAudioFormat.mSampleRate).rounded())
-        let startFrame = Int((decodedStart * outputAudioFormat.mSampleRate).rounded())
+        func frames(_ seconds: Double) -> Int {
+            let value = (seconds * outputAudioFormat.mSampleRate).rounded()
+            guard value.isFinite, value > 0 else { return 0 }
+            return Int(min(value, Double(Int.max / 4)))
+        }
+        let targetFrame = frames(target) + frames(priming)
+        let startFrame = frames(decodedStart)
         seekFramesToDiscard = max(targetFrame - startFrame, 0)
         prepareSeekDiscardBuffer()
         entry.lock.withLock { entry.seekTime = target }
@@ -140,7 +161,7 @@ final class AudioFileStreamProcessor {
         rendererContext.resetBuffers()
         rendererContext.waitingForDataAfterSeekFrameCount.write { $0 = 0 }
         playerContext.setInternalState(to: .waitingForDataAfterSeek)
-        entry.seek(at: Int(byteOffset))
+        entry.seek(at: Int(min(max(byteOffset, 0), Int64(Int.max))))
     }
 
     /// Creates an `AudioConverter` instance to be used for converting the remote audio data to the canonical audio format
@@ -176,7 +197,8 @@ final class AudioFileStreamProcessor {
         // magic cookie info
         if let fileStream = audioFileStream {
             var cookieSize: UInt32 = 0
-            guard AudioFileStreamGetPropertyInfo(fileStream, kAudioFileStreamProperty_MagicCookieData, &cookieSize, nil) == noErr else {
+            guard AudioFileStreamGetPropertyInfo(fileStream, kAudioFileStreamProperty_MagicCookieData, &cookieSize, nil) == noErr,
+                  cookieSize <= 1024 * 1024 else {
                 return
             }
             var cookie: [UInt8] = Array(repeating: 0, count: Int(cookieSize))
@@ -264,9 +286,11 @@ final class AudioFileStreamProcessor {
         entry.audioStreamState.packetTableInfo = table
         let beginsAtStart = entry.seekTime == 0 && entry.framesState.queued == 0
         entry.lock.unlock()
-        if beginsAtStart, entry.audioStreamFormat.mSampleRate > 0 {
-            seekFramesToDiscard = Int((Double(table.mPrimingFrames)
-                * outputAudioFormat.mSampleRate / entry.audioStreamFormat.mSampleRate).rounded())
+        if beginsAtStart, entry.audioStreamFormat.mSampleRate.isFinite, entry.audioStreamFormat.mSampleRate > 0 {
+            let priming = (Double(table.mPrimingFrames)
+                * outputAudioFormat.mSampleRate / entry.audioStreamFormat.mSampleRate).rounded()
+            seekFramesToDiscard = priming.isFinite && priming > 0
+                ? Int(min(priming, Double(outputAudioFormat.mSampleRate * 10))) : 0
             prepareSeekDiscardBuffer()
         }
     }
@@ -364,7 +388,7 @@ final class AudioFileStreamProcessor {
         let info = fileStreamGetPropertyInfo(fileStream: fileStream, propertyId: kAudioFileStreamProperty_FormatList)
         guard info.status == noErr else { return }
         let step = MemoryLayout<AudioFormatListItem>.size
-        let itemCount = Int(info.size) / step
+        let itemCount = min(Int(info.size) / step, 1024)
         guard itemCount > 0 else { return }
         var list: [AudioFormatListItem] = Array(repeating: AudioFormatListItem(), count: itemCount)
         var size = UInt32(itemCount * step)
@@ -430,6 +454,16 @@ final class AudioFileStreamProcessor {
             inNumberPackets: inNumberPackets
         )
 
+        // Frames decoded by this call belong to the current ring
+        // generation; a reset (seek/stop/next) mid-call invalidates them.
+        rendererContext.lock.lock()
+        let generation = rendererContext.bufferContext.generation
+        rendererContext.lock.unlock()
+        func generationIsCurrent() -> Bool {
+            rendererContext.lock.lock(); defer { rendererContext.lock.unlock() }
+            return rendererContext.bufferContext.generation == generation
+        }
+
         let localBufferList = AudioBufferList.allocate(maximumBuffers: 1)
         defer { localBufferList.unsafeMutablePointer.deallocate() }
 
@@ -453,21 +487,23 @@ final class AudioFileStreamProcessor {
             }
             rendererContext.lock.lock()
             let bufferContext = rendererContext.bufferContext
-            var used = bufferContext.frameUsedCount
-            var start = bufferContext.frameStartIndex
-            var end = (bufferContext.frameStartIndex + bufferContext.frameUsedCount) % bufferContext.totalFrameCount
+            var used = min(bufferContext.frameUsedCount, bufferContext.totalFrameCount)
+            var start = bufferContext.totalFrameCount > 0
+                ? bufferContext.frameStartIndex % bufferContext.totalFrameCount : 0
+            var end = bufferContext.end
 
-            var framesLeftInBuffer = bufferContext.totalFrameCount - used
+            var framesLeftInBuffer = bufferContext.framesFree
             rendererContext.lock.unlock()
 
             if framesLeftInBuffer == 0 {
                 while true {
                     rendererContext.lock.lock()
                     let bufferContext = rendererContext.bufferContext
-                    used = bufferContext.frameUsedCount
-                    start = bufferContext.frameStartIndex
-                    end = (bufferContext.frameStartIndex + bufferContext.frameUsedCount) % bufferContext.totalFrameCount
-                    framesLeftInBuffer = bufferContext.totalFrameCount - used
+                    used = min(bufferContext.frameUsedCount, bufferContext.totalFrameCount)
+                    start = bufferContext.totalFrameCount > 0
+                        ? bufferContext.frameStartIndex % bufferContext.totalFrameCount : 0
+                    end = bufferContext.end
+                    framesLeftInBuffer = bufferContext.framesFree
                     rendererContext.lock.unlock()
                     if framesLeftInBuffer > 0 {
                         break
@@ -492,6 +528,7 @@ final class AudioFileStreamProcessor {
                     rendererContext.waiting.write { $0 = true }
                     rendererContext.packetsSemaphore.wait()
                     rendererContext.waiting.write { $0 = false }
+                    if !generationIsCurrent() { return }
                 }
             }
 
@@ -518,7 +555,7 @@ final class AudioFileStreamProcessor {
                 framesAdded = framesToDecode
 
                 if status == AudioConvertStatus.done.rawValue {
-                    fillUsedFrames(framesCount: framesAdded)
+                    fillUsedFrames(framesCount: framesAdded, generation: generation)
                     return
                 } else if status != 0 {
                     fileStreamCallback?(.raiseError(.codecError))
@@ -527,7 +564,7 @@ final class AudioFileStreamProcessor {
 
                 framesToDecode = start
                 if framesToDecode == 0 {
-                    fillUsedFrames(framesCount: framesAdded)
+                    fillUsedFrames(framesCount: framesAdded, generation: generation)
                     continue packetProcess
                 }
                 prefillLocalBufferList(
@@ -548,10 +585,10 @@ final class AudioFileStreamProcessor {
                 framesAdded += framesToDecode
 
                 if status == AudioConvertStatus.done.rawValue {
-                    fillUsedFrames(framesCount: framesAdded)
+                    fillUsedFrames(framesCount: framesAdded, generation: generation)
                     return
                 } else if status == AudioConvertStatus.processed.rawValue {
-                    fillUsedFrames(framesCount: framesAdded)
+                    fillUsedFrames(framesCount: framesAdded, generation: generation)
                     continue packetProcess
                 } else if status != 0 {
                     fileStreamCallback?(.raiseError(.codecError))
@@ -579,10 +616,10 @@ final class AudioFileStreamProcessor {
 
                 framesAdded = framesToDecode
                 if status == AudioConvertStatus.done.rawValue {
-                    fillUsedFrames(framesCount: framesAdded)
+                    fillUsedFrames(framesCount: framesAdded, generation: generation)
                     return
                 } else if status == AudioConvertStatus.processed.rawValue {
-                    fillUsedFrames(framesCount: framesAdded)
+                    fillUsedFrames(framesCount: framesAdded, generation: generation)
                     continue packetProcess
                 } else if status != 0 {
                     fileStreamCallback?(.raiseError(.codecError))
@@ -614,20 +651,30 @@ final class AudioFileStreamProcessor {
     ///
     /// - parameter frameCount: An `UInt32` value to be added to the used count of the buffers.
     @inline(__always)
-    private func fillUsedFrames(framesCount: UInt32) {
+    private func fillUsedFrames(framesCount: UInt32, generation: UInt64) {
         guard let entry = playerContext.audioReadingEntry else { return }
+        // Renderer lock before entry lock, matching the render thread's
+        // order; the reverse order can deadlock against it.
+        rendererContext.lock.lock()
+        defer { rendererContext.lock.unlock() }
+        let bufferContext = rendererContext.bufferContext
+        // A reset since decoding started: these frames are stale, and
+        // counting them would resurrect pre-seek audio in the new ring.
+        guard bufferContext.generation == generation else { return }
         entry.lock.lock()
-        var validFrames = framesCount
-        if let table = entry.audioStreamState.packetTableInfo, table.mNumberValidFrames > 0 {
+        defer { entry.lock.unlock() }
+        var validFrames = min(framesCount, bufferContext.framesFree)
+        if let table = entry.audioStreamState.packetTableInfo, table.mNumberValidFrames > 0,
+           entry.audioStreamFormat.mSampleRate.isFinite, entry.audioStreamFormat.mSampleRate > 0 {
             let duration = Double(table.mNumberValidFrames) / entry.audioStreamFormat.mSampleRate
-            let remaining = max(Int(((duration - entry.seekTime) * outputAudioFormat.mSampleRate).rounded()) - entry.framesState.queued, 0)
+            let remainingValue = ((duration - entry.seekTime) * outputAudioFormat.mSampleRate).rounded()
+            let remaining = remainingValue.isFinite
+                ? max(min(remainingValue, Double(UInt32.max)) - Double(entry.framesState.queued), 0) : 0
             validFrames = min(validFrames, UInt32(remaining))
         }
         entry.framesState.queued += Int(validFrames)
-        entry.lock.unlock()
-        rendererContext.lock.lock()
-        rendererContext.bufferContext.frameUsedCount += validFrames
-        rendererContext.lock.unlock()
+        bufferContext.frameUsedCount = min(bufferContext.totalFrameCount,
+                                           bufferContext.frameUsedCount + validFrames)
     }
 
     @inline(__always)
@@ -722,7 +769,7 @@ private func getHardwareCodecClassDescription(formatId: UInt32, classDesc: Unsaf
         if AudioFormatGetPropertyInfo(kAudioFormatProperty_Decoders, formatIdSize, &id, &size) != noErr {
             return false
         }
-        let count = Int(size) / MemoryLayout<AudioClassDescription>.size
+        let count = min(Int(size) / MemoryLayout<AudioClassDescription>.size, 1024)
         var encoderDescriptions = Array(repeating: AudioClassDescription(), count: count)
         if AudioFormatGetProperty(kAudioFormatProperty_Decoders, formatIdSize, &id, &size, &encoderDescriptions) != noErr {
             return false

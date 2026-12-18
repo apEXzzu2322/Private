@@ -21,7 +21,7 @@ struct ByteBuffer {
 
     // Calculated property for the number of bytes available for reading
     var bytesAvailable: Int {
-        storage.count - offset
+        max(storage.count - offset, 0)
     }
 
     // Calculated property for the length of the buffer
@@ -56,7 +56,7 @@ struct ByteBuffer {
 
     // Initialize the buffer with a specified size, filling it with zeros
     init(size: Int) {
-        storage = Data(repeating: 0x00, count: size)
+        storage = Data(repeating: 0x00, count: max(size, 0))
         offset = 0
     }
 
@@ -74,7 +74,7 @@ struct ByteBuffer {
 
     // Read a specified number of bytes from the buffer
     mutating func readBytes(_ length: Int) throws -> Data {
-        guard length <= bytesAvailable else {
+        guard length >= 0, length <= bytesAvailable, offset >= 0, offset <= storage.count else {
             throw ByteBuffer.Error.eof
         }
         offset += length
@@ -132,7 +132,7 @@ struct ByteBuffer {
     // Read an integer value from a specific index in the buffer
     func getInteger<T: FixedWidthInteger>(_ index: Int) throws -> T {
         let sizeOfInteger = MemoryLayout<T>.size
-        guard sizeOfInteger + index <= length else {
+        guard index >= 0, sizeOfInteger <= length - index else {
             throw ByteBuffer.Error.eof
         }
         return T(data: storage[index ..< index + sizeOfInteger]).bigEndian

@@ -60,8 +60,9 @@ final class AudioRendererContext {
     }
 
     func fillSilenceAudioBuffer() {
-        let count = Int(bufferContext.totalFrameCount * bufferContext.sizeInBytes)
-        memset(audioBuffer.mData, 0, count)
+        guard let data = audioBuffer.mData else { return }
+        let count = Int(bufferContext.totalFrameCount) * Int(bufferContext.sizeInBytes)
+        memset(data, 0, count)
     }
 
     /// Deallocates buffer resources
@@ -74,9 +75,13 @@ final class AudioRendererContext {
 
     /// Resets the `BufferContext`
     func resetBuffers() {
-        lock.lock(); defer { lock.unlock() }
-        bufferContext.frameStartIndex = 0
-        bufferContext.frameUsedCount = 0
+        lock.lock()
+        bufferContext.reset()
+        let wasWaiting = waiting.value
+        lock.unlock()
+        // Wake a writer blocked on a full ring: after a reset there is
+        // space (and its generation check will discard the stale batch).
+        if wasWaiting { packetsSemaphore.signal() }
     }
 }
 
