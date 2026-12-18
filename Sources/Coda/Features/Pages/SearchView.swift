@@ -932,7 +932,7 @@ private struct SearchResultsView: View {
         }
     }
 
-    private func artistCards(_ items: some Collection<ArtistSummary>) -> some View {
+    private func artistCards(_ items: some RandomAccessCollection<ArtistSummary>) -> some View {
         ForEach(items) { artist in
             // Use the shared route so pushed pages receive iPad clearance,
             // the back row, and navigation-path lifecycle handling.
@@ -953,7 +953,7 @@ private struct SearchResultsView: View {
         }
     }
 
-    private func albumCards(_ items: some Collection<AlbumSummary>) -> some View {
+    private func albumCards(_ items: some RandomAccessCollection<AlbumSummary>) -> some View {
         ForEach(items) { album in
             NavigationLink(value: Destination.album(album.id)) {
                 CoverCardBody(
@@ -967,7 +967,7 @@ private struct SearchResultsView: View {
         }
     }
 
-    private func playlistCards(_ items: some Collection<PlaylistSummary>) -> some View {
+    private func playlistCards(_ items: some RandomAccessCollection<PlaylistSummary>) -> some View {
         ForEach(items) { playlist in
             NavigationLink(value: Destination.playlist(playlist.id)) {
                 PlaylistCoverCard(playlist: playlist, badge: merged == nil ? nil : PlatformCatalogStore.shared.provider(ofID: playlist.id))

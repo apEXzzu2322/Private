@@ -704,7 +704,7 @@ struct AggregateLibrarySections: View {
                                  customNames: [String: String]) -> some View {
         // One grouping pass instead of a full filter per platform shelf.
         let byProvider = Dictionary(grouping: entries, by: \.provider)
-        VStack(alignment: .leading, spacing: Theme.Spacing.section) {
+        return VStack(alignment: .leading, spacing: Theme.Spacing.section) {
             // The aggregate group always leads and never moves in a reorder,
             // so it lives outside the animated subtree altogether (an
             // `.animation(nil)` inside was not enough: animating its card

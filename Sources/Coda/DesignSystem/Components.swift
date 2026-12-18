@@ -49,6 +49,10 @@ private struct SkeletonShimmer: View {
     }
 
     var body: some View {
+        // Group so the visibility observer stays attached (and can flip
+        // `pageVisible` back on) while the sweep itself is parked; a
+        // modifier chained straight onto the `if` does not type-check.
+        Group {
         if animating {
             GeometryReader { geo in
                 LinearGradient(colors: [.clear, .primary.opacity(0.08), .clear],
@@ -71,6 +75,7 @@ private struct SkeletonShimmer: View {
                 DispatchQueue.main.async { sweeping = true }
             }
             .allowsHitTesting(false)
+        }
         }
         .onPageVisibilityChange { pageVisible = $0 }
     }
