@@ -1631,9 +1631,9 @@ public struct IOSMainWindow: View {
 /// The two pages stack full-frame — no gap, no feathered strip,
 /// no background showing between them. Progress is signed
 /// travel toward the target over one page width, so it follows
-/// the finger 1:1, runs slightly past 1 on the settle spring's
-/// single overshoot, and slightly negative when a cancelled
-/// swipe rebounds past rest. As progress runs, the outgoing
+/// the finger 1:1; the settle spring is critically damped and
+/// every visual channel clamps progress to 0…1, so nothing
+/// overshoots or rebounds past rest. As progress runs, the outgoing
 /// page blurs into frosted glass, shrinks a touch, dims under
 /// the veil and drifts a parallax fraction of the finger's
 /// travel; the incoming page fades in behind the frost,
@@ -1690,8 +1690,8 @@ private enum TabSwipeMetrics {
     /// the sluggish, washed-out feel. Easing the exchange
     /// ahead of the finger (1.5x at first, settling to 0.5x)
     /// completes most of it within a natural swipe while
-    /// staying fully reversible mid-drag. Scale/offset keep
-    /// raw progress so the settle overshoot still rebounds.
+    /// staying fully reversible mid-drag. Scale/offset clamp
+    /// progress to 0…1 so the settle never draws past rest.
     static func eased(_ progress: CGFloat) -> CGFloat {
         let t = min(max(progress, 0), 1)
         return t * (1.5 - 0.5 * t)
@@ -1708,23 +1708,26 @@ private enum TabSwipeMetrics {
     /// colour hands over with the pages) plus a slight dimming
     /// pressing the outgoing page down in either theme.
     static func veilAlpha(_ progress: CGFloat) -> CGFloat {
-        frost(progress) * 0.12
+        // Middle of the exchange the frost is full: a strong
+        // system-background wash (white in light, black in
+        // dark) covers the hand-over so neither page's text
+        // ghosts through; gone at both rests.
+        frost(progress) * 0.5
     }
 
     static func dimAlpha(_ progress: CGFloat) -> CGFloat {
-        frost(progress) * 0.04
+        frost(progress) * 0.10
     }
 
-    // Layer alphas, sequenced so the titles never read at the
-    // same time while total presence never dips: the outgoing
-    // sharp layer is gone by 0.42, the incoming sharp layer
-    // only starts at 0.48, and between them the outgoing
-    // blurred layer is fully present under the peak veil. The
-    // incoming blurred layer is already present behind the
-    // frost from early on, so the outgoing layer fading out
-    // (0.52…0.92) reveals it, never bare background.
+    // Layer alphas, sequenced so text never ghosts: the
+    // outgoing sharp layer (its title) is gone by 0.38 and
+    // its blurred twin by 0.58; only then does the incoming
+    // sharp layer start (0.62). Between them the frost veil
+    // is at full strength, covering the hand-over — the dip
+    // in page presence reads as frosted glass, never as two
+    // titles overlapping or bare background.
     static func outgoingSharpAlpha(_ progress: CGFloat) -> CGFloat {
-        1 - ramp(eased(progress), from: 0, to: 0.42)
+        1 - ramp(eased(progress), from: 0, to: 0.38)
     }
 
     /// The blurred twin sits under its sharp layer, so it can
@@ -1732,30 +1735,30 @@ private enum TabSwipeMetrics {
     /// sharp layer out then mixes sharp -> frosted at constant
     /// total presence instead of dipping toward the background.
     static func outgoingBlurredAlpha(_ progress: CGFloat) -> CGFloat {
-        ramp(eased(progress), from: 0, to: 0.10)
-            * (1 - ramp(eased(progress), from: 0.52, to: 0.92))
+        ramp(eased(progress), from: 0, to: 0.08)
+            * (1 - ramp(eased(progress), from: 0.38, to: 0.58))
     }
 
     /// Custom pages have one live layer instead of sharp/blurred
     /// twins: its blur (below) takes the title away on the same
     /// schedule, and its total fade matches the blurred twin's.
     static func outgoingAlpha(_ progress: CGFloat) -> CGFloat {
-        1 - ramp(eased(progress), from: 0.52, to: 0.92)
+        1 - ramp(eased(progress), from: 0.38, to: 0.58)
     }
 
     static func incomingBlurredAlpha(_ progress: CGFloat) -> CGFloat {
-        ramp(eased(progress), from: 0.05, to: 0.50)
+        ramp(eased(progress), from: 0.48, to: 0.68)
     }
 
     static func incomingSharpAlpha(_ progress: CGFloat) -> CGFloat {
-        ramp(eased(progress), from: 0.48, to: 0.96)
+        ramp(eased(progress), from: 0.62, to: 1)
     }
 
     /// The incoming page's total presence, for the custom live
     /// page and the native real-page fallback before its
-    /// snapshot lands: fully present behind the frost before
-    /// the outgoing page starts fading, so capture landing
-    /// swaps it for its blurred twin at matching presence.
+    /// snapshot lands: rises behind the full frost only after
+    /// the outgoing page has gone, so capture landing swaps
+    /// it for its blurred twin at matching presence.
     static func incomingAlpha(_ progress: CGFloat) -> CGFloat {
         incomingBlurredAlpha(progress)
     }
@@ -1763,43 +1766,52 @@ private enum TabSwipeMetrics {
     /// Blur amount 0…1 for each side (custom pages), on the
     /// sharp layers' schedule above.
     static func outgoingBlur(_ progress: CGFloat) -> CGFloat {
-        ramp(eased(progress), from: 0, to: 0.42)
+        ramp(eased(progress), from: 0, to: 0.38)
     }
 
     static func incomingBlur(_ progress: CGFloat) -> CGFloat {
-        1 - ramp(eased(progress), from: 0.48, to: 0.96)
+        1 - ramp(eased(progress), from: 0.62, to: 1)
     }
 
     /// Reduce Motion: a plain opacity crossfade — no blur, no
     /// scale, no parallax, no veil, and the settle spring is
     /// critically damped so there is no overshoot either.
     static func outgoingReducedAlpha(_ progress: CGFloat) -> CGFloat {
-        1 - ramp(progress, from: 0.25, to: 0.75)
+        1 - ramp(progress, from: 0.1, to: 0.45)
     }
 
     static func incomingReducedAlpha(_ progress: CGFloat) -> CGFloat {
-        ramp(progress, from: 0.25, to: 0.75)
+        ramp(progress, from: 0.55, to: 0.9)
     }
 
     static func outgoingScaleValue(_ progress: CGFloat) -> CGFloat {
         1 - (1 - outgoingScale) * ramp(eased(progress), from: 0, to: 0.65)
     }
 
-    /// Linear in progress (not smoothstepped) so the settle
-    /// overshoot past 1 carries the scale a touch past rest
-    /// and back — the single slight rebound. Clamped so a
-    /// hard fling's overshoot cannot balloon it.
+    /// Linear in progress, clamped to 0…1: the scale settles
+    /// exactly to rest and never past it — no rebound, even
+    /// on a hard fling whose spring velocity is large.
     static func incomingScaleValue(_ progress: CGFloat, direction: Int) -> CGFloat {
         let start = direction > 0 ? incomingScaleForward : incomingScaleBackward
-        let t = min(max(progress, -0.1), 1.1)
+        let t = min(max(progress, 0), 1)
         return start + (1 - start) * t
     }
 
     /// Incoming offset from centre: starts toward its own side
-    /// and settles to 0, overshooting a touch with the spring.
+    /// and settles exactly to 0, clamped so it never crosses
+    /// centre and bounces back.
     static func incomingOffsetX(_ progress: CGFloat, direction: Int) -> CGFloat {
-        let t = min(max(progress, -0.1), 1.1)
+        let t = min(max(progress, 0), 1)
         return CGFloat(direction) * incomingTravel * (1 - t)
+    }
+
+    /// Outgoing parallax drift, clamped to the same 0…1
+    /// progress so a fast settle cannot drag the outgoing
+    /// page past its rest drift and rebound.
+    static func outgoingOffsetX(_ progress: CGFloat, direction: Int,
+                                pageDistance: CGFloat) -> CGFloat {
+        let t = min(max(progress, 0), 1)
+        return -CGFloat(direction) * pageDistance * t * outgoingParallax
     }
 }
 
@@ -1914,8 +1926,8 @@ private struct TabSwipePageEffect: ViewModifier {
         let isTarget = model.direction != 0 && tab == target
         let isOnScreen = isCurrent || leavingTab == tab
         // Signed travel toward the target over one page width:
-        // follows the finger, overshoots a touch with the
-        // settle spring, rebounds slightly negative on cancel.
+        // follows the finger; visual channels clamp it to
+        // 0…1, so the settle never draws past rest.
         let progress = (model.direction != 0 && width > 0)
             ? -model.offset * CGFloat(model.direction) / width : 0
         let moving = model.direction != 0 && target != nil
@@ -1925,7 +1937,10 @@ private struct TabSwipePageEffect: ViewModifier {
             : target == nil
             ? (isCurrent ? model.offset : side * width)
             : isCurrent
-            ? (reduceMotion ? 0 : model.offset * TabSwipeMetrics.outgoingParallax)
+            ? (reduceMotion ? 0
+               : TabSwipeMetrics.outgoingOffsetX(
+                    progress, direction: model.direction,
+                    pageDistance: width))
             : isTarget
             ? (reduceMotion ? 0
                : TabSwipeMetrics.incomingOffsetX(progress, direction: model.direction))
@@ -1971,8 +1986,8 @@ private struct TabSwipePageEffect: ViewModifier {
 /// under a veil that peaks mid-swipe, while the incoming page
 /// fades in behind the frost and sharpens as it settles to
 /// full size — no gap, no hard edge, no background strip
-/// between them. On release a spring (one slight overshoot,
-/// release velocity carried) snaps the new page home or
+/// between them. On release a critically damped spring
+/// (release velocity carried) snaps the new page home or
 /// returns the old one. Grabbing mid-settle takes over from
 /// the visual position.
 ///
@@ -3071,14 +3086,16 @@ private struct TabSwipeGestureView: UIViewRepresentable {
             currentOffset = offset
             guard pageDistance > 0 else { return }
             // Signed travel toward the target: follows the
-            // finger, overshoots a touch with the settle
-            // spring, rebounds slightly negative on cancel.
+            // finger; visual channels clamp it to 0…1, so
+            // the settle never draws past rest.
             let progress = direction == 0 ? 0
                 : -offset * CGFloat(direction) / pageDistance
             if usesNativePages {
                 if hasTarget, let snapshot {
                     let outgoingX = reduceMotion ? 0
-                        : offset * TabSwipeMetrics.outgoingParallax
+                        : TabSwipeMetrics.outgoingOffsetX(
+                            progress, direction: direction,
+                            pageDistance: pageDistance)
                     let outgoingScale = reduceMotion ? 1
                         : TabSwipeMetrics.outgoingScaleValue(progress)
                     let incomingX = reduceMotion ? 0
@@ -3281,7 +3298,7 @@ private struct TabSwipeGestureView: UIViewRepresentable {
         private func beginSettle(commit: Bool, velocity: CGFloat) {
             phase = .settling(commit: commit)
             settleTarget = commit ? -CGFloat(direction) * pageDistance : 0
-            settleVelocity = min(max(velocity, -2400), 2400)
+            settleVelocity = min(max(velocity, -1600), 1600)
             if abs(currentOffset - settleTarget) < 0.6, abs(settleVelocity) < 14 {
                 finishSettle(commit: commit)
                 return
@@ -3319,13 +3336,15 @@ private struct TabSwipeGestureView: UIViewRepresentable {
             let now = CACurrentMediaTime()
             let dt = min(max(now - lastTick, 0.001), 0.05)
             lastTick = now
-            // Response ~0.34, damping ratio ~0.79: snaps home
-            // promptly with one slight overshoot/rebound past
-            // the target (the incoming page settles a touch past
-            // centre and comes back), release velocity carried,
-            // no bounce train and no long ghosting tail.
+            // Critically damped (damping = 2·√stiffness ≈ 37):
+            // snaps home promptly and stops exactly at the
+            // target — no overshoot, no rebound back past
+            // centre, release velocity carried (capped in
+            // `beginSettle`), no long ghosting tail. Visual
+            // channels also clamp progress to 0…1, so even a
+            // hard fling never draws past rest.
             let stiffness: CGFloat = 340
-            let damping: CGFloat = reduceMotion ? 37 : 29
+            let damping: CGFloat = 37
             let acceleration = -stiffness * (currentOffset - settleTarget)
                 - damping * settleVelocity
             settleVelocity += acceleration * CGFloat(dt)
