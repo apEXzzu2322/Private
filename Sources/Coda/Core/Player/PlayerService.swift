@@ -196,6 +196,112 @@ final class PlayerService: ObservableObject {
     /// `isPlaying` is false while playback is still wanted, so a remote
     /// pause must act (and a remote play must not toggle into a pause).
     var playbackIntent: Bool { wantsPlayback }
+    /// What the play/pause affordances show (button icon, cover scale,
+    /// mini bar — one shared source, never a per-view copy). It flips
+    /// the moment the user taps, before the engine confirms: resuming
+    /// after a pause can spend up to ~1s reactivating the session /
+    /// restarting the engine, and the UI must not wait for that. It
+    /// reconciles with the engine afterwards — a failed start rolls it
+    /// back to the real state instead of pretending to play — while
+    /// `isPlaying` stays the engine-confirmed state every other
+    /// consumer (reporting, lyrics, supervisor, failure handling)
+    /// already reads.
+    @Published private(set) var displayIsPlaying = false
+    /// Sequence number of the latest play/pause intent. Engine work for
+    /// an older intent that lands late (or a state change it causes)
+    /// must never flip the UI back: only the latest intent reconciles.
+    private var intentGeneration = 0
+    /// The optimistic intent not yet reconciled with the engine, if any.
+    private var optimisticIntent: (generation: Int, playing: Bool)?
+    /// The latest intent whose engine work has not been dispatched yet.
+    /// Rapid taps overwrite it, so only the final intent is dispatched;
+    /// intermediate taps are merged away, never queued one by one.
+    private var pendingEngineIntent: (generation: Int, playing: Bool)?
+    /// Serializes dispatched engine intents: a tap that lands while an
+    /// earlier intent is still starting/pausing the engine waits in
+    /// `pendingEngineIntent` (latest only) instead of racing it.
+    private var engineIntentWorker: Task<Void, Never>?
+
+    /// A newer source of truth (a new song, a paused selection, an
+    /// interruption, a settings-driven restart) supersedes any
+    /// optimistic intent: its engine work is dropped if not yet
+    /// dispatched, and ignored on completion if already in flight.
+    private func supersedeOptimisticIntent(displayPlaying: Bool) {
+        intentGeneration += 1
+        optimisticIntent = nil
+        pendingEngineIntent = nil
+        displayIsPlaying = displayPlaying
+    }
+
+    /// Dispatches play/pause intents to the engine off the main thread,
+    /// latest intent only. The yield lets the tap's UI commit (and a
+    /// same-turn second tap merge) before any engine work is sent.
+    private func scheduleEngineIntent(playing: Bool, generation: Int) {
+        pendingEngineIntent = (generation, playing)
+        guard engineIntentWorker == nil else { return }
+        engineIntentWorker = Task { @MainActor [weak self] in
+            await Task.yield()
+            while let self, let pending = self.pendingEngineIntent {
+                self.pendingEngineIntent = nil
+                guard pending.generation == self.intentGeneration else { continue }
+                if pending.playing {
+                    // The intent ended before dispatch (a terminal
+                    // failure cleared it, the engine was cleared):
+                    // dispatching now would resurrect the old song.
+                    guard self.wantsPlayback, self.engine.hasCurrentItem else {
+                        self.rollbackOptimisticPlay(generation: pending.generation, toast: false)
+                        continue
+                    }
+                    let started = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                        self.engine.playAsync { continuation.resume(returning: $0) }
+                    }
+                    guard pending.generation == self.intentGeneration else { continue }
+                    if started, !self.wantsPlayback {
+                        // A terminal failure ended the intent while the
+                        // engine was starting; do not let the old song
+                        // sound under a cleared intent.
+                        self.rollbackOptimisticPlay(generation: pending.generation, toast: false)
+                        self.engine.pauseAsync {}
+                    } else if started {
+                        self.isPlaying = self.engine.state == .playing || self.engine.state == .loading
+                        if self.isPlaying { self.scrobbleStartIfNeeded() }
+                        self.optimisticIntent = nil
+                        self.displayIsPlaying = self.isPlaying || self.wantsPlayback
+                        NowPlayingManager.shared.updateElapsed(
+                            self.progress, rate: self.displayIsPlaying ? 1 : 0)
+                    } else {
+                        self.rollbackOptimisticPlay(generation: pending.generation, toast: true)
+                    }
+                } else {
+                    await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                        self.engine.pauseAsync { continuation.resume() }
+                    }
+                    guard pending.generation == self.intentGeneration else { continue }
+                    self.isPlaying = false
+                    self.optimisticIntent = nil
+                    self.displayIsPlaying = false
+                    NowPlayingManager.shared.updateElapsed(self.progress, rate: 0)
+                }
+            }
+            self?.engineIntentWorker = nil
+        }
+    }
+
+    /// The engine refused to start: the UI returns to the real (paused)
+    /// state and the intent ends, so nothing keeps pretending to play
+    /// and the supervisor does not retry behind the user's back.
+    private func rollbackOptimisticPlay(generation: Int, toast: Bool) {
+        guard generation == intentGeneration else { return }
+        wantsPlayback = false
+        optimisticIntent = nil
+        isPlaying = false
+        displayIsPlaying = false
+        NowPlayingManager.shared.updateElapsed(progress, rate: 0)
+        persistState()
+        if toast {
+            ToastCenter.shared.show(String(localized: "播放失败，请重试"))
+        }
+    }
     #if os(iOS)
     private var isAudioInterrupted = false
     #endif
@@ -203,6 +309,22 @@ final class PlayerService: ObservableObject {
     private var qishuiPrefetch: (trackID: String, quality: AudioQuality, task: Task<Void, Never>)?
     @Published private(set) var isPlaying = false {
         didSet {
+            // Keep the affordances in step with the engine-confirmed
+            // state, except while an optimistic intent is unresolved:
+            // its display already shows the tap, and a late engine
+            // state must not flip it back. An intent that ended
+            // externally (terminal failure, queue end) clears here.
+            if let optimistic = optimisticIntent {
+                if !isPlaying, !wantsPlayback {
+                    optimisticIntent = nil
+                    displayIsPlaying = false
+                } else if isPlaying, wantsPlayback, !optimistic.playing {
+                    optimisticIntent = nil
+                    displayIsPlaying = true
+                }
+            } else {
+                displayIsPlaying = isPlaying
+            }
             if oldValue != isPlaying {
                 PlaybackDiagnostics.note("isPlaying \(isPlaying) engine=\(engine.state) at=\(Int(progress)) "
                     + "app=\(Self.appStateName)")
@@ -594,7 +716,12 @@ final class PlayerService: ObservableObject {
         // Changing the policy can reroute the output: stop the hardware first
         // and let the resume reactivate the session and restart the engine.
         let resumes = engine.state == .playing
-        if resumes { engine.pause() }
+        if resumes {
+            // This restart owns the engine now; a tap intent still in
+            // flight must not land on top of it afterwards.
+            supersedeOptimisticIntent(displayPlaying: displayIsPlaying)
+            engine.pause()
+        }
         do {
             try setSessionCategory(mixing: mixing)
             sessionMixesWithOthers = mixing
@@ -614,7 +741,7 @@ final class PlayerService: ObservableObject {
         PlaybackDiagnostics.note("media services reset playing=\(isPlaying)")
         try? setSessionCategory(mixing: sessionMixesWithOthers)
         try? AVAudioSession.sharedInstance().setActive(true)
-        guard isPlaying, let track = currentTrack else { return }
+        guard isPlaying || displayIsPlaying, let track = currentTrack else { return }
         startPlaying(track, resumeAt: progress)
     }
 
@@ -635,6 +762,7 @@ final class PlayerService: ObservableObject {
             // is still wanted; restart the output instead of pausing.
             guard isPlaying || wantsPlayback else { return }
             if engine.isReady {
+                supersedeOptimisticIntent(displayPlaying: true)
                 engine.pause()
                 engine.play()
             }
@@ -648,6 +776,11 @@ final class PlayerService: ObservableObject {
             }
             isAudioInterrupted = true
             if isPlaying || wantsPlayback {
+                // The affordances show paused for the interruption
+                // (the intent itself is kept for the resume), and an
+                // optimistic tap still starting the engine must not
+                // flip them back when it lands.
+                supersedeOptimisticIntent(displayPlaying: false)
                 // Freeze decoding too, so resume can restart the hardware after
                 // the system releases our audio session. Intent alone counts:
                 // in a loading gap the engine may already hold the old song.
@@ -672,6 +805,7 @@ final class PlayerService: ObservableObject {
                 // user started during the interruption (not playing
                 // before it) keeps its intent.
                 if wasPlaying, wantsPlayback {
+                    supersedeOptimisticIntent(displayPlaying: false)
                     wantsPlayback = false
                     engine.pause()
                     isPlaying = false
@@ -680,6 +814,7 @@ final class PlayerService: ObservableObject {
                 }
                 return
             }
+            supersedeOptimisticIntent(displayPlaying: fmLoadID == nil && !isLoadingQishuiFeed && offlineScan == nil)
             if fmLoadID != nil || isLoadingQishuiFeed || offlineScan != nil {
                 // A refill/scan owns the next song; the engine still holds
                 // the old one, and playing it here would resurrect it.
@@ -788,17 +923,22 @@ final class PlayerService: ObservableObject {
     }
 
     func togglePlayPause() {
-        RunLog.info(.playback, isPlaying ? "点击暂停" : "点击播放 \(currentTrack.map(PlaybackDiagnostics.name) ?? "（无歌曲）")")
+        // Decide from the latest intent, not the engine-confirmed
+        // state: during the optimistic window `isPlaying` still shows
+        // the previous state, and a rapid second tap must reverse the
+        // first tap, not repeat it.
+        RunLog.info(.playback, displayIsPlaying ? "点击暂停" : "点击播放 \(currentTrack.map(PlaybackDiagnostics.name) ?? "（无歌曲）")")
         if isLoadingQishuiFeed || fmLoadID != nil {
             pause()
             return
         }
         guard let track = currentTrack else { return }
-        if !isPlaying, !wantsPlayback, qishuiFeedDrained, source.qishuiFeed?.hasMore == true {
+        if !displayIsPlaying, !isPlaying, !wantsPlayback, qishuiFeedDrained,
+           source.qishuiFeed?.hasMore == true {
             advanceToNext(userInitiated: true)
             return
         }
-        if isPlaying {
+        if displayIsPlaying || isPlaying {
             pause()
             return
         } else if wantsPlayback, trackResolution != nil || offlineScan != nil || isBuffering {
@@ -811,20 +951,39 @@ final class PlayerService: ObservableObject {
             // Restored session: re-resolve the source.
             startPlaying(track, resumeAt: progress)
             return
-        } else {
-            wantsPlayback = true
-            engine.play()
-            zzTrace("toggle engine.play state=\(engine.state) t=\(String(describing: engine.currentPlaybackTime)) progress=\(progress)")
-            isPlaying = engine.state == .playing || engine.state == .loading
-            if isPlaying { scrobbleStartIfNeeded() }
         }
-        NowPlayingManager.shared.updateElapsed(progress, rate: isPlaying ? 1 : 0)
+        // Optimistic play: flip every affordance now, start the engine
+        // off the main thread, reconcile (or roll back) on completion.
+        intentGeneration += 1
+        let generation = intentGeneration
+        optimisticIntent = (generation, true)
+        wantsPlayback = true
+        displayIsPlaying = true
+        NowPlayingManager.shared.updateElapsed(progress, rate: 1)
+        #if os(iOS)
+        if isAudioInterrupted {
+            // The session belongs to the interruption; dispatching now
+            // would only fail and roll the tap back. The intent stands:
+            // the interruption's end (or the supervisor after it)
+            // starts playback, and a denied resume clears the display
+            // through the `isPlaying` reconciliation.
+            return
+        }
+        #endif
+        scheduleEngineIntent(playing: true, generation: generation)
     }
 
     /// - Parameter keepingIntent: internal loading gaps (feed/FM refill)
     ///   pause the engine without cancelling the user's playback intent.
     func pause(keepingIntent: Bool = false) {
         if isPlaying { RunLog.info(.playback, "暂停 \(currentTrack?.id ?? 0) at=\(Int(progress))") }
+        // Optimistic pause, same contract as the play tap: affordances
+        // flip now, the engine pauses off the main thread, and this
+        // intent supersedes any play still starting up.
+        intentGeneration += 1
+        let generation = intentGeneration
+        optimisticIntent = (generation, false)
+        displayIsPlaying = false
         if !keepingIntent {
             wantsPlayback = false
             #if os(iOS)
@@ -843,8 +1002,8 @@ final class PlayerService: ObservableObject {
             clearEngine()
             releaseCurrentPlaybackResources()
         }
-        engine.pause()
         isPlaying = false
+        scheduleEngineIntent(playing: false, generation: generation)
         AudioSpectrum.shared.reset()
         NowPlayingManager.shared.updateElapsed(progress, rate: 0)
         persistState()
@@ -1537,7 +1696,8 @@ final class PlayerService: ObservableObject {
         #endif
         if wantsPlayback, !interrupted, currentTrack != nil, engine.state == .paused,
            trackResolution == nil, offlineScan == nil, fmLoadID == nil, !isLoadingQishuiFeed,
-           pendingSeek == nil, !isScrubbing, !isSwitchingAudioQuality {
+           pendingSeek == nil, !isScrubbing, !isSwitchingAudioQuality,
+           pendingEngineIntent == nil, engineIntentWorker == nil {
             engine.play()
             isPlaying = engine.state == .playing || engine.state == .loading
         }
@@ -1958,6 +2118,7 @@ final class PlayerService: ObservableObject {
         lyricsSourcesWithoutLyrics = []
         lyricsLoadFailed = false
         for reporter in platformReporters { reporter.restart() }
+        supersedeOptimisticIntent(displayPlaying: false)
         wantsPlayback = false
         isPlaying = false
         lyricsCursor.activeIndex = nil
@@ -2006,6 +2167,7 @@ final class PlayerService: ObservableObject {
         lyricsSourcesWithoutLyrics = []
         lyricsLoadFailed = false
         for reporter in platformReporters { reporter.restart() }
+        supersedeOptimisticIntent(displayPlaying: true)
         wantsPlayback = true
         isPlaying = true
         lyricsCursor.activeIndex = nil
@@ -2461,7 +2623,8 @@ final class PlayerService: ObservableObject {
             // A pause/clear racing the load can leave the deck paused even
             // though playback is still wanted; resume instead of stranding
             // the song on a manual play tap.
-            if wantsPlayback, engine.state == .paused {
+            if wantsPlayback, engine.state == .paused, pendingEngineIntent?.playing != true,
+               engineIntentWorker == nil {
                 #if os(iOS)
                 if !isAudioInterrupted { engine.play() }
                 #else
@@ -2494,6 +2657,14 @@ final class PlayerService: ObservableObject {
                 PlaybackDiagnostics.note("engine \(self.engine.state) at=\(Int(self.livePlaybackTime)) app=\(Self.appStateName)")
             }
             self.isBuffering = self.engine.state == .loading
+            // A late "playing" from the engine confirms the intent
+            // (e.g. a seek resumed it while a tap was still starting);
+            // never let it override a pause intent.
+            if self.wantsPlayback, self.engine.state == .playing, !self.isPlaying,
+               self.optimisticIntent?.playing != false,
+               self.pendingEngineIntent?.playing != false {
+                self.isPlaying = true
+            }
             self.updateLyricsCursor(at: self.livePlaybackTime)
             NowPlayingManager.shared.updateElapsed(self.livePlaybackTime, rate: Double(self.engine.rate))
         }

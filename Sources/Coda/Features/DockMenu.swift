@@ -20,7 +20,7 @@ final class DockMenu: NSObject, NSMenuDelegate {
         menu.autoenablesItems = false
 
         add(to: menu,
-            title: player.isPlaying ? String(localized: "暂停") : String(localized: "播放"),
+            title: player.displayIsPlaying ? String(localized: "暂停") : String(localized: "播放"),
             action: #selector(togglePlayPause),
             enabled: player.hasCurrentTrack)
         menu.addItem(.separator())

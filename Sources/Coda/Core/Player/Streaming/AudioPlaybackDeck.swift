@@ -153,6 +153,57 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
 
     func play(atRate rate: Float) { self.rate = rate }
 
+    /// `play()` for the user's play tap: session activation / engine
+    /// start run on the player's serialization queue instead of blocking
+    /// the main thread, and the completion (main actor) reports whether
+    /// playback actually started or is on its way. A completion for a
+    /// song that has since been replaced never touches the new song's
+    /// deck state (`itemID` guard).
+    func playAsync(completion: @escaping @MainActor (Bool) -> Void) {
+        wantsPlayback = true
+        guard let player else { completion(false); return }
+        let itemID = itemID
+        if player.state == .stopped {
+            // Finished item: the restart `play()` gives it via
+            // `seek(to: 0)`, with the engine start off the main thread.
+            guard let source else { completion(false); return }
+            cancelGaplessQueue()
+            isSeeking = true
+            finishedPosition = nil
+            player.setRenderGain(0, rampDuration: 0.010)
+            transition(to: .loading)
+            initialSeek = 0
+            currentEntryID = nil
+            player.playAsync(url: source) { [weak self] started in
+                MainActor.assumeIsolated {
+                    guard let self, self.itemID == itemID else { completion(false); return }
+                    if !started, self.hasCurrentItem { self.transition(to: .paused) }
+                    completion(started)
+                }
+            }
+            return
+        }
+        player.resumeAsync { [weak self] started in
+            MainActor.assumeIsolated {
+                guard let self, self.itemID == itemID else { completion(false); return }
+                if started {
+                    if self.isReady, self.player?.state != .paused {
+                        self.transition(to: .playing)
+                    }
+                } else if self.hasCurrentItem {
+                    self.transition(to: .paused)
+                }
+                completion(started)
+            }
+        }
+    }
+
+    func playAsync(atRate rate: Float, completion: @escaping @MainActor (Bool) -> Void) {
+        playbackRate = rate
+        player?.rate = rate
+        playAsync(completion: completion)
+    }
+
     /// Sample-accurate render-level fade-out (click-free compared to stepped mixer volume).
     func fadeOut(duration: TimeInterval) {
         player?.setRenderGain(0, rampDuration: duration)
@@ -185,6 +236,29 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
         if !isSeeking, loadContinuation == nil {
             player?.pause()
             if hasCurrentItem { transition(to: .paused) }
+        }
+    }
+
+    /// `pause()` for the user's pause tap, off the main thread like
+    /// `playAsync`; ordered against it on the player's serialization
+    /// queue. The deck reports paused once the pause is accepted (the
+    /// short gain fade finishes behind it, as with `pause()`).
+    func pauseAsync(completion: @escaping @MainActor () -> Void) {
+        wantsPlayback = false
+        // A muted initial load or seek keeps decoding until it can settle
+        // at the requested sample, exactly as in `pause()`.
+        guard !isSeeking, loadContinuation == nil, let player else {
+            completion()
+            return
+        }
+        let itemID = itemID
+        player.pauseAsync { [weak self] in
+            MainActor.assumeIsolated {
+                if let self, self.itemID == itemID, self.hasCurrentItem {
+                    self.transition(to: .paused)
+                }
+                completion()
+            }
         }
     }
 

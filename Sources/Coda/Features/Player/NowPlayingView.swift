@@ -31,6 +31,15 @@ private enum PortraitPageMotion {
         // No-bounce spring fallback for the physical iPad on iPadOS 16.
         return .spring(response: duration, dampingFraction: 1)
     }
+
+    /// Pause shrink / play grow of the cover: same 0.48s and the same
+    /// landing as `smooth(duration: 0.48)`, but front-loaded so the
+    /// card visibly answers the tap in the first frames instead of
+    /// easing in slowly. Amplitude (0.74) and the bounce landing
+    /// feedback are unchanged.
+    static var playPauseScale: Animation {
+        .timingCurve(0.22, 1, 0.36, 1, duration: 0.48)
+    }
 }
 #endif
 
@@ -1096,7 +1105,7 @@ struct NowPlayingView: View {
         if expandedFrame.width > 0 {
             let miniSize = Self.portraitMiniArtworkSize
             let frame = expanded ? expandedFrame : CGRect(x: headerLeading, y: 0, width: miniSize, height: miniSize)
-            let pausedInset = expanded && !player.isPlaying ? frame.width * (1 - 0.74) / 2 : 0
+            let pausedInset = expanded && !player.displayIsPlaying ? frame.width * (1 - 0.74) / 2 : 0
             let displayedFrame = frame.insetBy(dx: pausedInset, dy: pausedInset)
             let motionReady = motionCover.isReady(for: player.currentTrack)
             // Known motion cover still loading: hold the square
@@ -1142,7 +1151,7 @@ struct NowPlayingView: View {
             ZStack {
                 PortraitSwipeableArtwork(model: artworkSwipeOffset, image: artworkImage,
                                          identityKey: player.currentTrack?.identityKey,
-                                         isArtworkPage: expanded, isPlaying: player.isPlaying,
+                                         isArtworkPage: expanded, isPlaying: player.displayIsPlaying,
                                          cardWidth: frame.width,
                                          motionReady: expanded && motionReady,
                                          suppressStill: expanded && suppressStill,
@@ -1158,12 +1167,12 @@ struct NowPlayingView: View {
                     ButtonSkipArtworkOverlay(
                         model: buttonSkipTransition, cardSize: frame.width,
                         cornerRadius: 12,
-                        shadowOpacity: player.isPlaying ? 0.34 : 0.18,
+                        shadowOpacity: player.displayIsPlaying ? 0.34 : 0.18,
                         shadowRadius: 26, shadowY: 15,
-                        baseScale: player.isPlaying ? 1 : 0.74)
+                        baseScale: player.displayIsPlaying ? 1 : 0.74)
                         .animation(reducePlayerMotion ? nil
-                                   : PortraitPageMotion.smooth(duration: 0.48),
-                                   value: player.isPlaying)
+                                   : PortraitPageMotion.playPauseScale,
+                                   value: player.displayIsPlaying)
                 }
             }
                 .frame(width: displayedFrame.width, height: displayedFrame.height)
@@ -1200,7 +1209,7 @@ struct NowPlayingView: View {
             // the shared overlay and follows via `artworkSwipeOffset`.
             // Paused, the overlay card shrinks to 0.74 — the gesture
             // surface and page width match the card actually seen.
-            let effectiveSize = player.isPlaying ? size : size * 0.74
+            let effectiveSize = player.displayIsPlaying ? size : size * 0.74
             NowPlayingArtworkSwipe(
                 cardWidth: effectiveSize,
                 canGoPrevious: canSwipeToPrevious,
@@ -1852,7 +1861,7 @@ struct NowPlayingView: View {
             onPrevious: { player.previous() },
             onNext: { player.next() },
             offsetModel: artworkSwipeOffset,
-            surfaceScale: player.isPlaying ? 1 : 0.95
+            surfaceScale: player.displayIsPlaying ? 1 : 0.95
         ) {
             ArtworkSwipeCardsLayer(
                 model: artworkSwipeOffset,
@@ -1861,7 +1870,7 @@ struct NowPlayingView: View {
                 shadowOpacity: 0.45,
                 shadowRadius: 36,
                 shadowY: 18,
-                neighborBaseScale: player.isPlaying ? 1 : 0.95,
+                neighborBaseScale: player.displayIsPlaying ? 1 : 0.95,
                 liveImage: artworkImage,
                 liveIdentityKey: player.currentTrack?.identityKey
             ) { displayed, _ in
@@ -1876,8 +1885,8 @@ struct NowPlayingView: View {
                 model: buttonSkipTransition, cardSize: size,
                 cornerRadius: cornerRadius ?? min(18, max(6, size * 18 / 340)),
                 shadowOpacity: 0.45, shadowRadius: 36, shadowY: 18,
-                baseScale: player.isPlaying ? 1 : 0.95)
-                .animation(AppAnimation.bouncy, value: player.isPlaying)
+                baseScale: player.displayIsPlaying ? 1 : 0.95)
+                .animation(AppAnimation.bouncy, value: player.displayIsPlaying)
         }
         .accessibilityLabel("收起正在播放")
         .accessibilityHint("左右滑动切换上一首或下一首")
@@ -1918,8 +1927,8 @@ struct NowPlayingView: View {
             .modifier(PlayerArtworkFrame(size: size, style: .detail, cornerRadius: cornerRadius))
         .shadow(color: .black.opacity(0.45), radius: 36, y: 18)
         .animation(.easeIn(duration: 0.25), value: artworkImage != nil)
-        .scaleEffect(player.isPlaying ? 1 : 0.95)
-        .animation(AppAnimation.bouncy, value: player.isPlaying)
+        .scaleEffect(player.displayIsPlaying ? 1 : 0.95)
+        .animation(AppAnimation.bouncy, value: player.displayIsPlaying)
     }
 
     // MARK: - Lyrics column
@@ -3322,7 +3331,7 @@ private struct PortraitSwipeableArtwork: View {
                                           mountBouncePeak: followsFrozen ? 1.02 : nil)
             }
             .animation(.easeInOut(duration: 0.35), value: motionReady || suppressStill)
-            .animation(reduceMotion ? nil : PortraitPageMotion.smooth(duration: 0.48),
+            .animation(reduceMotion ? nil : PortraitPageMotion.playPauseScale,
                        value: isPlaying)
         } else {
             NowPlayingPortraitArtwork(image: image, isArtworkPage: false,

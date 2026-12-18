@@ -81,7 +81,7 @@ struct CoverFlowPlayButton: View {
     let side: CGFloat
     let onPlay: () -> Void
     @ObservedObject private var playback = CoverFlowPlayback.shared
-    @State private var isPlaying = PlayerService.shared.isPlaying
+    @State private var isPlaying = PlayerService.shared.displayIsPlaying
     @State private var source = PlayerService.shared.source
     @State private var trackID = PlayerService.shared.currentTrack?.id
 
@@ -113,7 +113,7 @@ struct CoverFlowPlayButton: View {
         .buttonStyle(.plain)
         .accessibilityLabel(pauses ? "暂停" : "播放")
         .accessibilityIdentifier("coverFlowPlay")
-        .onReceive(PlayerService.shared.$isPlaying.removeDuplicates()) { isPlaying = $0 }
+        .onReceive(PlayerService.shared.$displayIsPlaying.removeDuplicates()) { isPlaying = $0 }
         .onReceive(PlayerService.shared.$source.removeDuplicates()) { source = $0 }
         .onReceive(PlayerService.shared.$currentTrack.map { $0?.id }.removeDuplicates()) { trackID = $0 }
     }

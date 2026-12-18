@@ -123,6 +123,32 @@ final class AudioPlaybackEngine {
         stopClock()
     }
 
+    /// `play()` for the user's play tap: the active deck (and an
+    /// AutoMix incoming deck) resume off the main thread. The
+    /// completion reports whether the active deck actually started.
+    func playAsync(completion: @escaping @MainActor (Bool) -> Void) {
+        wantsPlayback = true
+        var remaining = 2
+        var activeStarted = false
+        let done = {
+            remaining -= 1
+            if remaining == 0 { completion(activeStarted) }
+        }
+        activeDeck.playAsync { started in
+            activeStarted = started
+            done()
+        }
+        controller.resumeIncomingIfNeededAsync { done() }
+        if controller.hasPreparedTransition { startClock() }
+    }
+
+    /// `pause()` for the user's pause tap, off the main thread.
+    func pauseAsync(completion: @escaping @MainActor () -> Void) {
+        wantsPlayback = false
+        stopClock()
+        controller.pauseAllAsync(completion: completion)
+    }
+
     func setSpectrumTapEnabled(_ enabled: Bool) {
         for deck in decks { deck.setSpectrumTapEnabled(enabled) }
     }

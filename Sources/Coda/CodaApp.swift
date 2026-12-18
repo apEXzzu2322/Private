@@ -52,7 +52,7 @@ public struct CodaApp: App {
             }
 
             CommandMenu("播放") {
-                Button(player.isPlaying ? String(localized: "暂停") : String(localized: "播放")) {
+                Button(player.displayIsPlaying ? String(localized: "暂停") : String(localized: "播放")) {
                     player.togglePlayPause()
                 }
                 .disabled(!player.hasCurrentTrack)

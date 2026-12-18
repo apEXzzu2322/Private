@@ -306,7 +306,7 @@ struct IOSMiniPlayerBar: View {
                     .transition(.identity)
             }
 
-            PlayerPlayPauseButton(isPlaying: player.isPlaying, isLoading: player.showsPlaybackLoading,
+            PlayerPlayPauseButton(isPlaying: player.displayIsPlaying, isLoading: player.showsPlaybackLoading,
                                   size: controlIconSize, width: controlSize, tint: ink ?? PlayerControlAppearance.barTint,
                                   height: controlSize, action: player.togglePlayPause)
 

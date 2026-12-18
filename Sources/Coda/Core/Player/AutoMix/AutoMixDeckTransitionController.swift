@@ -227,6 +227,45 @@ final class AutoMixDeckTransitionController {
         )
     }
 
+    /// `pauseAll()` with both decks pausing off the main thread.
+    func pauseAllAsync(completion: @escaping @MainActor () -> Void) {
+        wantsPlayback = false
+        var remaining = decks.count
+        guard remaining > 0 else { completion(); return }
+        for deck in decks {
+            deck.pauseAsync {
+                remaining -= 1
+                if remaining == 0 { completion() }
+            }
+        }
+    }
+
+    /// `resumeIncomingIfNeeded()` with both decks resuming off the main
+    /// thread; the outgoing deck's rate goes through the same async
+    /// path instead of the synchronous `rate` setter (which plays).
+    func resumeIncomingIfNeededAsync(completion: @escaping @MainActor () -> Void) {
+        wantsPlayback = true
+        guard let activeTransition, !activeTransition.plan.isGapless else {
+            completion()
+            return
+        }
+        let progress = currentProgress(for: activeTransition)
+        var remaining = 2
+        let done = {
+            remaining -= 1
+            if remaining == 0 { completion() }
+        }
+        let outgoing = decks[activeTransition.outgoingDeckIndex]
+        let outRate = outgoingRate(for: activeTransition, progress: progress)
+        if outRate == 0 {
+            outgoing.pauseAsync { done() }
+        } else {
+            outgoing.playAsync(atRate: outRate) { _ in done() }
+        }
+        decks[activeTransition.incomingDeckIndex]
+            .playAsync(atRate: incomingRate(for: activeTransition, progress: progress)) { _ in done() }
+    }
+
     /// True during the final 1.5s before a prepared transition so the engine clock
     /// can tighten its polling interval for accurate gapless wake-up.
     var isNearPreparedStart: Bool {

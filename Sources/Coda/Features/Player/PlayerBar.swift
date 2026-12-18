@@ -113,7 +113,7 @@ struct AdaptiveCapsulePlayerBar: View {
                                   width: 32, tint: .primary, height: 36,
                                   disabled: !player.hasCurrentTrack || player.isFMMode,
                                   action: player.previous)
-            PlayerPlayPauseButton(isPlaying: player.isPlaying, isLoading: player.showsPlaybackLoading,
+            PlayerPlayPauseButton(isPlaying: player.displayIsPlaying, isLoading: player.showsPlaybackLoading,
                                   size: 21, width: 34, tint: .primary, height: 36,
                                   action: player.togglePlayPause)
                 .disabled(!player.hasCurrentTrack)
@@ -331,7 +331,7 @@ struct AdaptiveCapsulePlayerBar: View {
                                   width: 32, tint: .primary, height: 36,
                                   disabled: !player.hasCurrentTrack || player.isFMMode,
                                   action: player.previous)
-            PlayerPlayPauseButton(isPlaying: player.isPlaying, isLoading: player.showsPlaybackLoading,
+            PlayerPlayPauseButton(isPlaying: player.displayIsPlaying, isLoading: player.showsPlaybackLoading,
                                   size: 19, width: 32, tint: .primary, height: 36,
                                   action: player.togglePlayPause)
                 .disabled(!player.hasCurrentTrack)
@@ -622,7 +622,7 @@ private struct DockedPlayerBar: View {
             PlayerTransportButton(icon: "backward.fill", label: "上一首", size: 24,
                                   width: 44, tint: .primary, height: 44,
                                   disabled: player.isFMMode, action: player.previous)
-            PlayerPlayPauseButton(isPlaying: player.isPlaying, isLoading: player.showsPlaybackLoading,
+            PlayerPlayPauseButton(isPlaying: player.displayIsPlaying, isLoading: player.showsPlaybackLoading,
                                   size: 26, width: 44, tint: .primary, height: 44,
                                   action: player.togglePlayPause)
                 .accessibilityIdentifier("iPadPlayPauseButton")
@@ -1044,7 +1044,7 @@ struct PlayerTransportControls: View {
             PlayerTransportButton(icon: "backward.fill", label: "上一首", size: 28 * glyphScale,
                                   width: width / 5, height: height, disabled: player.isFMMode,
                                   action: onPrevious ?? player.previous)
-            PlayerPlayPauseButton(isPlaying: player.isPlaying, isLoading: player.showsPlaybackLoading,
+            PlayerPlayPauseButton(isPlaying: player.displayIsPlaying, isLoading: player.showsPlaybackLoading,
                                   size: 40 * glyphScale, width: width / 5, height: height,
                                   action: player.togglePlayPause)
                 .accessibilityIdentifier("iPadPlayPauseButton")

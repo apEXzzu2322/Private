@@ -670,7 +670,7 @@ final class NowPlayingManager {
         applyLockScreenLyricFields(line)
         // Keep elapsed time fresh so reassigning nowPlayingInfo never jumps the lock-screen scrubber.
         let elapsed = player.livePlaybackTime
-        let rate = player.isPlaying ? 1.0 : 0.0
+        let rate = player.displayIsPlaying ? 1.0 : 0.0
         info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = elapsed
         info[MPNowPlayingInfoPropertyPlaybackRate] = rate
         elapsedAnchor = (elapsed, rate, ProcessInfo.processInfo.systemUptime)

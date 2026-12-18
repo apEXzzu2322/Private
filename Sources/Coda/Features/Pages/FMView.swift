@@ -80,8 +80,8 @@ struct FMView: View {
                             )
                     }
                 }
-                .scaleEffect(player.isPlaying && player.isFMMode ? 1 : 0.94)
-                .animation(AppAnimation.bouncy, value: player.isPlaying && player.isFMMode)
+                .scaleEffect(player.displayIsPlaying && player.isFMMode ? 1 : 0.94)
+                .animation(AppAnimation.bouncy, value: player.displayIsPlaying && player.isFMMode)
 
                 VStack(spacing: Theme.Spacing.small) {
                     HStack(spacing: Theme.Spacing.small) {
@@ -149,10 +149,10 @@ struct FMView: View {
                     if player.showsPlaybackLoading {
                         ProgressView().tint(.white)
                     } else {
-                        Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
+                        Image(systemName: player.displayIsPlaying ? "pause.fill" : "play.fill")
                             .font(.system(size: 24, weight: .bold))
                             .foregroundStyle(.white)
-                            .modifier(PlayerSymbolTransition(symbol: player.isPlaying ? "pause.fill" : "play.fill"))
+                            .modifier(PlayerSymbolTransition(symbol: player.displayIsPlaying ? "pause.fill" : "play.fill"))
                     }
                 }
             }

@@ -277,22 +277,45 @@ open class AudioPlayer {
         audioEntry.delegate = self
 
         checkRenderWaitingAndNotifyIfNeeded()
-        serializationQueue.sync {
-            isPendingPause = false
-            pauseGeneration &+= 1
-            clearQueue()
-            entriesQueue.enqueue(item: audioEntry, type: .upcoming)
-            playerContext.setInternalState(to: .pendingNext)
-            do {
-                try self.startEngineIfNeeded()
-            } catch {
-                self.raiseUnexpected(error: .audioSystemError(.engineFailure))
-            }
-        }
+        serializationQueue.sync { _ = playOnSerializationQueue(audioEntry: audioEntry) }
 
         sourceQueue.async { [weak self] in
             guard let self = self else { return }
             self.processSource()
+        }
+    }
+
+    /// `play(url:)` without blocking the caller on engine start: the same
+    /// work runs on `serializationQueue`, so it stays ordered against
+    /// pause/resume, and the completion lands on the main queue.
+    func playAsync(url: URL, completion: @escaping (Bool) -> Void) {
+        let audioEntry = entryProvider.provideAudioEntry(url: url, headers: [:])
+        audioEntry.delegate = self
+        checkRenderWaitingAndNotifyIfNeeded()
+        serializationQueue.async { [weak self] in
+            guard let self else {
+                DispatchQueue.main.async { completion(false) }
+                return
+            }
+            let started = self.playOnSerializationQueue(audioEntry: audioEntry)
+            self.sourceQueue.async { [weak self] in self?.processSource() }
+            DispatchQueue.main.async { completion(started) }
+        }
+    }
+
+    /// Must run on `serializationQueue`.
+    private func playOnSerializationQueue(audioEntry: AudioEntry) -> Bool {
+        isPendingPause = false
+        pauseGeneration &+= 1
+        clearQueue()
+        entriesQueue.enqueue(item: audioEntry, type: .upcoming)
+        playerContext.setInternalState(to: .pendingNext)
+        do {
+            try startEngineIfNeeded()
+            return true
+        } catch {
+            raiseUnexpected(error: .audioSystemError(.engineFailure))
+            return false
         }
     }
 
@@ -514,39 +537,7 @@ open class AudioPlayer {
     /// Pauses the audio playback
     public func pause() {
         var didPauseImmediately = false
-        serializationQueue.sync {
-            guard playerContext.internalState != .paused,
-                  !isPendingPause,
-                  playerContext.internalState.contains(.running) else {
-                return
-            }
-            if !isEngineRunning || playerContext.internalState != .playing {
-                stateBeforePaused = playerContext.internalState
-                playerContext.setInternalState(to: .paused)
-                pauseEngine()
-                didPauseImmediately = true
-            } else {
-                stateBeforePaused = playerContext.internalState
-                isPendingPause = true
-                pauseGeneration &+= 1
-                let gen = pauseGeneration
-                let finishPause = { [weak self] in
-                    guard let self else { return }
-                    self.serializationQueue.async {
-                        guard self.isPendingPause, self.pauseGeneration == gen else { return }
-                        self.isPendingPause = false
-                        self.playerContext.setInternalState(to: .paused)
-                        self.pauseEngine()
-                        self.playerContext.audioPlayingEntry?.suspend()
-                        self.sourceQueue.async { [weak self] in
-                            self?.processSource()
-                        }
-                    }
-                }
-                playerRenderProcessor.setGain(0, rampDuration: 0.015, completion: finishPause)
-                serializationQueue.asyncAfter(deadline: .now() + .milliseconds(60), execute: finishPause)
-            }
-        }
+        serializationQueue.sync { didPauseImmediately = pauseOnSerializationQueue() }
         if didPauseImmediately {
             playerContext.audioPlayingEntry?.suspend()
             sourceQueue.async { [weak self] in
@@ -555,43 +546,124 @@ open class AudioPlayer {
         }
     }
 
+    /// `pause()` without blocking the caller: ordered on the same
+    /// `serializationQueue` as resume, completion on the main queue.
+    func pauseAsync(completion: @escaping () -> Void) {
+        serializationQueue.async { [weak self] in
+            guard let self else {
+                DispatchQueue.main.async { completion() }
+                return
+            }
+            if self.pauseOnSerializationQueue() {
+                self.playerContext.audioPlayingEntry?.suspend()
+                self.sourceQueue.async { [weak self] in self?.processSource() }
+            }
+            DispatchQueue.main.async { completion() }
+        }
+    }
+
+    /// Must run on `serializationQueue`. Returns whether the pause landed
+    /// immediately (rather than as a pending fade-out pause).
+    private func pauseOnSerializationQueue() -> Bool {
+        guard playerContext.internalState != .paused,
+              !isPendingPause,
+              playerContext.internalState.contains(.running) else {
+            return false
+        }
+        if !isEngineRunning || playerContext.internalState != .playing {
+            stateBeforePaused = playerContext.internalState
+            playerContext.setInternalState(to: .paused)
+            pauseEngine()
+            return true
+        }
+        stateBeforePaused = playerContext.internalState
+        isPendingPause = true
+        pauseGeneration &+= 1
+        let gen = pauseGeneration
+        let finishPause = { [weak self] in
+            guard let self else { return }
+            self.serializationQueue.async {
+                guard self.isPendingPause, self.pauseGeneration == gen else { return }
+                self.isPendingPause = false
+                self.playerContext.setInternalState(to: .paused)
+                self.pauseEngine()
+                self.playerContext.audioPlayingEntry?.suspend()
+                self.sourceQueue.async { [weak self] in
+                    self?.processSource()
+                }
+            }
+        }
+        playerRenderProcessor.setGain(0, rampDuration: 0.015, completion: finishPause)
+        serializationQueue.asyncAfter(deadline: .now() + .milliseconds(60), execute: finishPause)
+        return false
+    }
+
     /// Resumes the audio playback, if previous paused
     public func resume() {
         var shouldProcessSource = false
-        serializationQueue.sync {
-            if isPendingPause {
-                isPendingPause = false
-                pauseGeneration &+= 1
-                playerRenderProcessor.setGain(1, rampDuration: 0.012)
-                return
-            }
-            guard playerContext.internalState == .paused else { return }
-            do {
-                #if os(iOS)
-                // A suspended app may have lost its session while paused.
-                try AVAudioSession.sharedInstance().setActive(true)
-                #endif
-                try startEngine()
-            } catch {
-                // Keep .paused so another resume can retry when hardware is available.
-                StreamingLogger.debug("resuming audio engine failed: %@", category: .generic, args: error.localizedDescription)
-                return
-            }
-            playerContext.setInternalState(to: stateBeforePaused)
-            if let playingEntry = playerContext.audioReadingEntry {
-                if playingEntry.seekRequest.requested {
-                    rendererContext.resetBuffers()
-                }
-                playingEntry.resume()
-            }
-            playerRenderProcessor.setGain(0, rampDuration: 0)
-            playerRenderProcessor.setGain(1, rampDuration: 0.025)
-            startPlayer(resetBuffers: false)
-            shouldProcessSource = true
-        }
+        serializationQueue.sync { shouldProcessSource = resumeOnSerializationQueue().shouldProcessSource }
         if shouldProcessSource {
             sourceQueue.async { [weak self] in self?.processSource() }
         }
+    }
+
+    /// `resume()` without blocking the caller on session activation /
+    /// engine start (which can take up to ~1s after a pause): the same
+    /// work runs on `serializationQueue`, ordered against pause, and the
+    /// completion reports on the main queue whether playback is actually
+    /// running or on its way (false when the session/engine refused and
+    /// the player stayed paused, so the caller can roll its UI back).
+    func resumeAsync(completion: @escaping (Bool) -> Void) {
+        serializationQueue.async { [weak self] in
+            guard let self else {
+                DispatchQueue.main.async { completion(false) }
+                return
+            }
+            let result = self.resumeOnSerializationQueue()
+            if result.shouldProcessSource {
+                self.sourceQueue.async { [weak self] in self?.processSource() }
+            }
+            DispatchQueue.main.async { completion(result.success) }
+        }
+    }
+
+    /// Must run on `serializationQueue`.
+    private func resumeOnSerializationQueue() -> (success: Bool, shouldProcessSource: Bool) {
+        if isPendingPause {
+            isPendingPause = false
+            pauseGeneration &+= 1
+            playerRenderProcessor.setGain(1, rampDuration: 0.012)
+            return (true, false)
+        }
+        guard playerContext.internalState == .paused else {
+            // Already running/buffering counts as success; stopped,
+            // errored or never-started does not.
+            let state = playerContext.internalState
+            return (state.contains(.running) || state == .pendingNext, false)
+        }
+        do {
+            #if os(iOS)
+            // A suspended app may have lost its session while paused.
+            try AVAudioSession.sharedInstance().setActive(true)
+            #endif
+            try startEngine()
+        } catch {
+            // Keep .paused so another resume can retry when hardware is available.
+            StreamingLogger.debug("resuming audio engine failed: %@", category: .generic, args: error.localizedDescription)
+            return (false, false)
+        }
+        playerContext.setInternalState(to: stateBeforePaused)
+        if let playingEntry = playerContext.audioReadingEntry {
+            if playingEntry.seekRequest.requested {
+                rendererContext.resetBuffers()
+            }
+            playingEntry.resume()
+        }
+        playerRenderProcessor.setGain(0, rampDuration: 0)
+        playerRenderProcessor.setGain(1, rampDuration: 0.025)
+        startPlayer(resetBuffers: false)
+        let state = playerContext.internalState
+        return (state.contains(.running) || state == .pendingNext, true)
     }
 
     /// Seeks the audio to the specified time.
