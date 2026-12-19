@@ -490,7 +490,7 @@ final class ScriptQRLogin: PlatformQRLogin {
 
     override func sendSmsCode(phone: String) async throws -> Int {
         let result = try await form("sendSmsCode", .object(["phone": .string(phone), "countryCode": .string("86")]))
-        return min(max(result["resendSeconds"]?.int ?? 60, 0), 3600)
+        return Int(result["resendSeconds"]?.double ?? 60)
     }
     override func signIn(phone: String, smsCode: String) async throws -> Confirmed {
         try confirmed(await form("smsLogin", .object(["phone": .string(phone), "countryCode": .string("86"), "code": .string(smsCode)])))

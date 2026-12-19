@@ -179,13 +179,12 @@ final class PluginRuntime: @unchecked Sendable {
 
     /// A file the app picked, as a `coda.files` handle (cloud uploads).
     func registerFile(_ url: URL) -> String {
-        // Lock, not queue.sync: a plugin stuck in synchronous JS blocks
-        // its queue, and callers here run on the main thread — sync
-        // would freeze the UI until the watchdog kills the app.
-        let handle = UUID().uuidString
-        _ = url.startAccessingSecurityScopedResource()
-        callsLock.withLock { files[handle] = url }
-        return handle
+        queue.sync {
+            let handle = UUID().uuidString
+            _ = url.startAccessingSecurityScopedResource()
+            files[handle] = url
+            return handle
+        }
     }
 
     // MARK: - Lifecycle
@@ -238,14 +237,10 @@ final class PluginRuntime: @unchecked Sendable {
         queue.async { [self] in
             if let context { context.objectForKeyedSubscript("__coda_deactivate__")?.call(withArguments: []) }
             context = nil
-            let (registeredFiles, open) = callsLock.withLock { () -> ([URL], [any PluginPage]) in
-                let registeredFiles = Array(files.values)
-                files.removeAll()
-                let open = Array(pages.values)
-                pages.removeAll()
-                return (registeredFiles, open)
-            }
-            for url in registeredFiles { url.stopAccessingSecurityScopedResource() }
+            for url in files.values { url.stopAccessingSecurityScopedResource() }
+            files.removeAll()
+            let open = Array(pages.values)
+            pages.removeAll()
             if !open.isEmpty { Task { @MainActor in open.forEach { $0.close() } } }
         }
     }
@@ -259,7 +254,7 @@ final class PluginRuntime: @unchecked Sendable {
                 timeout: TimeInterval? = nil) async throws -> JSONValue {
         let argumentsJSON = String(decoding: (try? JSONEncoder().encode(arguments)) ?? Data("[]".utf8), as: UTF8.self)
         return try await run(timeout: timeout ?? Self.callTimeout) { [self] id in
-            guard let context, !callsLock.withLock({ isClosed }) else { throw PluginError.notRunning }
+            guard let context, !isClosed else { throw PluginError.notRunning }
             context.objectForKeyedSubscript("__coda_invoke__")?.call(withArguments: [id, source, capability, member, argumentsJSON])
             if let error = takeException(context) { throw PluginError.host("script", error) }
         }
@@ -276,29 +271,25 @@ final class PluginRuntime: @unchecked Sendable {
         let box = CallBox()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<JSONValue, Error>) in
-                // Register and arm the timeout BEFORE entering the plugin
-                // queue: if an earlier JS call is stuck, this call must
-                // still time out / cancel instead of hanging forever
-                // behind the blocked queue.
-                let id: Int = callsLock.withLock {
-                    let id = nextCall
-                    nextCall += 1
-                    calls[id] = { result in continuation.resume(with: result.mapError { $0 as Error }) }
-                    return id
-                }
-                if box.register(id) {
-                    finish(id, .failure(.host("cancelled", "cancelled")))
-                    return
-                }
-                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + timeout) { [weak self] in
-                    self?.finish(id, .failure(.timedOut))
-                }
                 queue.async { [self] in
-                    // Already settled by timeout/cancel while queued:
-                    // never invoke the plugin for a dead call.
-                    guard callsLock.withLock({ calls[id] != nil }) else { return }
+                    let id: Int = callsLock.withLock {
+                        let id = nextCall
+                        nextCall += 1
+                        calls[id] = { result in continuation.resume(with: result.mapError { $0 as Error }) }
+                        return id
+                    }
+                    // Cancelled before the call even started: settle now
+                    // instead of invoking the plugin and hanging to timeout.
+                    if box.register(id) {
+                        finish(id, .failure(.host("cancelled", "cancelled")))
+                        return
+                    }
                     do { try start(id) } catch {
                         finish(id, .failure(error as? PluginError ?? .host("script", error.localizedDescription)))
+                        return
+                    }
+                    DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + timeout) { [weak self] in
+                        self?.finish(id, .failure(.timedOut))
                     }
                 }
             }
@@ -480,7 +471,7 @@ final class PluginRuntime: @unchecked Sendable {
             let rawDelay = arg(1)?.toDouble() ?? 0
             let delay = rawDelay.isFinite ? max(0, min(rawDelay, 24 * 3600 * 1000)) : 0
             queue.asyncAfter(deadline: .now() + .milliseconds(Int(delay))) { [weak self] in
-                guard let self, let context = self.context, !self.callsLock.withLock({ self.isClosed }) else { return }
+                guard let self, let context = self.context, !self.isClosed else { return }
                 context.objectForKeyedSubscript("__coda_timer__")?.call(withArguments: [id])
             }
             return JSValue(undefinedIn: context)
@@ -658,7 +649,7 @@ final class PluginRuntime: @unchecked Sendable {
     private func handleAsync(_ name: String, _ id: Int, _ args: [JSValue], _ context: JSContext) {
         let settle: @Sendable (Result<Any, PluginError>) -> Void = { [weak self] result in
             self?.queue.async { [weak self] in
-                guard let self, let context = self.context, !self.callsLock.withLock({ self.isClosed }),
+                guard let self, let context = self.context, !self.isClosed,
                       let function = context.objectForKeyedSubscript("__coda_settle__") else { return }
                 switch result {
                 case .success(let value):
@@ -689,7 +680,7 @@ final class PluginRuntime: @unchecked Sendable {
                 try requirePermission("net")
                 var request = try netRequest(args.first)
                 let options = args.first?.toDictionary() as? [String: Any] ?? [:]
-                guard let handle = options["file"] as? String, let file = callsLock.withLock({ files[handle] }) else {
+                guard let handle = options["file"] as? String, let file = files[handle] else {
                     throw HostFailure("invalid-argument", "Unknown file handle")
                 }
                 let offset = (options["offset"] as? NSNumber)?.uint64Value ?? 0
@@ -709,21 +700,24 @@ final class PluginRuntime: @unchecked Sendable {
                     do {
                         guard let url = try await services.pickFile(types: types, plugin: manifest) else { settle(.success(NSNull())); return }
                         guard let self else { return }
-                        let handle = UUID().uuidString
-                        _ = url.startAccessingSecurityScopedResource()
-                        self.callsLock.withLock { self.files[handle] = url }
+                        let handle = self.queue.sync { () -> String in
+                            let handle = UUID().uuidString
+                            _ = url.startAccessingSecurityScopedResource()
+                            self.files[handle] = url
+                            return handle
+                        }
                         settle(.success(handle))
                     } catch { settle(.failure(.host("cancelled", error.localizedDescription))) }
                 }
             case "files.describe":
-                guard let handle = args.first?.toString(), let file = callsLock.withLock({ files[handle] }) else { throw HostFailure("invalid-argument", "Unknown file handle") }
+                guard let handle = args.first?.toString(), let file = files[handle] else { throw HostFailure("invalid-argument", "Unknown file handle") }
                 Task.detached {
                     do { settle(.success(try await PluginFileInfo.describe(file))) } catch {
                         settle(.failure(.host("file", error.localizedDescription)))
                     }
                 }
             case "files.read":
-                guard let handle = args.first?.toString(), let file = callsLock.withLock({ files[handle] }) else { throw HostFailure("invalid-argument", "Unknown file handle") }
+                guard let handle = args.first?.toString(), let file = files[handle] else { throw HostFailure("invalid-argument", "Unknown file handle") }
                 let rawOffset = args.count > 1 ? args[1].toDouble() : 0
                 let offset = UInt64(rawOffset.isFinite ? min(max(rawOffset, 0), 9_007_199_254_740_992) : 0)
                 let requested = args.count > 2 ? args[2].toDouble() : -1
@@ -786,9 +780,8 @@ final class PluginRuntime: @unchecked Sendable {
                     }
                 }
             case "page.load", "page.evaluate", "page.runScript", "page.cookies", "page.show", "page.hide", "page.close":
-                guard let handle = args.first?.toString(),
-                      let page = callsLock.withLock({ pages[handle] }) else { throw HostFailure("cancelled", "The page is closed") }
-                if name == "page.close" { callsLock.withLock { pages[handle] = nil } }
+                guard let handle = args.first?.toString(), let page = pages[handle] else { throw HostFailure("cancelled", "The page is closed") }
+                if name == "page.close" { pages[handle] = nil }
                 let text = args.count > 1 && args[1].isString ? args[1].toString() : nil
                 var arguments: [String: JSONValue] = [:]
                 if name == "page.evaluate", args.count > 2, case .object(let object) = JSONValue(any: args[2].toObject()) { arguments = object }
@@ -828,8 +821,7 @@ final class PluginRuntime: @unchecked Sendable {
 
     /// Keeps an opened page for later calls; nil when the plugin has stopped.
     private func register(_ page: any PluginPage) -> String? {
-        // Lock, not queue.sync (main-thread caller, possibly stuck JS).
-        callsLock.withLock {
+        queue.sync {
             guard !isClosed else { return nil }
             let handle = UUID().uuidString
             pages[handle] = page

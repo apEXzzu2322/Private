@@ -800,7 +800,7 @@ extension ScriptPlatform: PlatformCloudChanges {
         }
         cloudEntries = entries
         return CloudPage(data: items, hasMore: value["hasMore"]?.bool ?? false,
-                         size: value["size"]?.int.map(Int64.init), maxSize: value["maxSize"]?.int.map(Int64.init))
+                         size: value["size"]?.double.map { Int64($0) }, maxSize: value["maxSize"]?.double.map { Int64($0) })
     }
 
     func uploadToCloud(fileAt url: URL) async throws {
