@@ -119,6 +119,8 @@ struct AggregateRadioCard: View {
 }
 
 /// Configuration sheet for the aggregate radio (「聚合电台」).
+/// Black-and-white liquid-glass grouped cards, compact density; the red
+/// accent is reserved for the primary action and the switches.
 struct AggregateRadioConfigSheet: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var roaming = AggregateRoamingService.shared
@@ -127,115 +129,26 @@ struct AggregateRadioConfigSheet: View {
 
     var body: some View {
         NavigationStack {
-            List {
-                Section {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("每个平台可同时勾选多个来源并设置出现频率，跨平台自动去重混合；播放中改配置只替换未播的队列尾部，队列快播完时自动续播。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        HStack(spacing: 10) {
-                            Button {
-                                Task {
-                                    await roaming.startRoaming(in: player)
-                                    dismiss()
-                                }
-                            } label: {
-                                Label(roaming.isLoading ? "正在混合曲库…" : "立即开始聚合电台", systemImage: "play.fill")
-                                    .font(.subheadline.weight(.semibold))
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 10)
-                                    .background(Theme.accent, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                    .foregroundStyle(.white)
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(roaming.isLoading)
-
-                            if roaming.isActiveSession {
-                                Button {
-                                    Task { await roaming.appendMore(to: player) }
-                                } label: {
-                                    Label("续播一批", systemImage: "plus.circle")
-                                        .font(.subheadline.weight(.semibold))
-                                        .padding(.horizontal, 12)
-                                        .padding(.vertical, 10)
-                                        .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                        .foregroundStyle(.primary)
-                                }
-                                .buttonStyle(.plain)
-                                .disabled(roaming.isLoading)
-                            }
-                        }
-                        .padding(.top, 4)
-                    }
-                    .padding(.vertical, 4)
-                }
-
-                Section("参与电台的平台与模式") {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    headerCard
+                    Text("参与电台的平台与模式")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 4)
+                        .padding(.top, 2)
                     if mode.browsingProviders.isEmpty {
-                        Text("当前没有启用的音乐平台，请先在设置中登录或启用音乐平台。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                        emptyCard
                     } else {
                         ForEach(mode.browsingProviders, id: \.rawValue) { provider in
-                            VStack(alignment: .leading, spacing: 4) {
-                                HStack(spacing: 8) {
-                                    Text(provider.name)
-                                        .font(.subheadline.weight(.semibold))
-                                    if mode.userID(of: provider) != nil {
-                                        Text("已登录")
-                                            .font(.caption2)
-                                            .foregroundStyle(.green)
-                                    }
-                                    Spacer()
-                                    Toggle("", isOn: Binding(
-                                        get: { roaming.isProviderSelected(provider) },
-                                        set: { roaming.setProvider(provider, selected: $0) }
-                                    ))
-                                    .labelsHidden()
-                                    .tint(Theme.accent)
-                                }
-                                .frame(minHeight: 36)
-
-                                if roaming.isProviderSelected(provider) {
-                                    ForEach(PlatformRoamingMode.laneModes) { item in
-                                        HStack(spacing: 10) {
-                                            Text(item.displayName)
-                                                .font(.caption)
-                                                .lineLimit(1)
-                                            Spacer()
-                                            if roaming.isModeSelected(item, for: provider) {
-                                                Text("频率 \(roaming.laneWeight(item, for: provider))")
-                                                    .font(.caption)
-                                                    .foregroundStyle(.secondary)
-                                                    .monospacedDigit()
-                                                Stepper(
-                                                    "",
-                                                    value: Binding(
-                                                        get: { roaming.laneWeight(item, for: provider) },
-                                                        set: { roaming.setLaneWeight($0, mode: item, for: provider) }
-                                                    ),
-                                                    in: 1...3
-                                                )
-                                                .labelsHidden()
-                                                .fixedSize()
-                                            }
-                                            Toggle("", isOn: Binding(
-                                                get: { roaming.isModeSelected(item, for: provider) },
-                                                set: { roaming.setMode(item, selected: $0, for: provider) }
-                                            ))
-                                            .labelsHidden()
-                                            .tint(Theme.accent)
-                                        }
-                                        .frame(minHeight: 36)
-                                        .padding(.leading, 12)
-                                    }
-                                }
-                            }
-                            .controlSize(.regular)
-                            .padding(.vertical, 2)
+                            providerCard(provider)
                         }
                     }
                 }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+                .frame(maxWidth: 560)
+                .frame(maxWidth: .infinity)
             }
             .navigationTitle("聚合电台")
             #if os(iOS)
@@ -244,11 +157,157 @@ struct AggregateRadioConfigSheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("完成") { dismiss() }
+                        .foregroundStyle(.primary)
                 }
             }
         }
         #if os(macOS)
         .frame(minWidth: 460, minHeight: 460)
         #endif
+    }
+
+    // MARK: - Cards
+
+    private var headerCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("每个平台可同时勾选多个来源并设置出现频率，跨平台自动去重混合；播放中改配置只替换未播的队列尾部，队列快播完时自动续播。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 10) {
+                Button {
+                    Task {
+                        await roaming.startRoaming(in: player)
+                        dismiss()
+                    }
+                } label: {
+                    Label(roaming.isLoading ? "正在混合曲库…" : "立即开始聚合电台", systemImage: "play.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 40)
+                        .background(Theme.accent, in: Capsule())
+                        .foregroundStyle(.white)
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(roaming.isLoading)
+                .opacity(roaming.isLoading ? 0.55 : 1)
+
+                if roaming.isActiveSession {
+                    Button {
+                        Task { await roaming.appendMore(to: player) }
+                    } label: {
+                        Label("续播一批", systemImage: "plus.circle")
+                            .font(.subheadline.weight(.semibold))
+                            .padding(.horizontal, 14)
+                            .frame(height: 40)
+                            .compatGlass(interactive: true, in: Capsule())
+                            .foregroundStyle(.primary)
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(roaming.isLoading)
+                    .opacity(roaming.isLoading ? 0.55 : 1)
+                }
+            }
+        }
+        .padding(14)
+        .compatGlass(in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+    }
+
+    private var emptyCard: some View {
+        Text("当前没有启用的音乐平台，请先在设置中登录或启用音乐平台。")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(14)
+            .compatGlass(in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+    }
+
+    private func providerCard(_ provider: MusicProvider) -> some View {
+        let selected = roaming.isProviderSelected(provider)
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                PlatformMark(provider: provider, size: 18)
+                    .foregroundStyle(.primary)
+                Text(provider.name)
+                    .font(.subheadline.weight(.semibold))
+                if mode.userID(of: provider) != nil {
+                    Text("已登录")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Color.primary.opacity(0.07), in: Capsule())
+                }
+                Spacer()
+                Toggle("", isOn: Binding(
+                    get: { roaming.isProviderSelected(provider) },
+                    set: { roaming.setProvider(provider, selected: $0) }
+                ))
+                .labelsHidden()
+                .tint(Theme.accent)
+            }
+            .frame(minHeight: 36)
+
+            if selected {
+                Divider()
+                    .padding(.vertical, 6)
+                ForEach(Array(PlatformRoamingMode.laneModes.enumerated()), id: \.element.id) { index, item in
+                    laneRow(item, provider: provider)
+                    if index < PlatformRoamingMode.laneModes.count - 1 {
+                        Divider()
+                            .padding(.leading, 12)
+                    }
+                }
+            }
+        }
+        .controlSize(.regular)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .compatGlass(in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .animation(.easeInOut(duration: 0.22), value: selected)
+    }
+
+    private func laneRow(_ item: PlatformRoamingMode, provider: MusicProvider) -> some View {
+        let isOn = roaming.isModeSelected(item, for: provider)
+        return HStack(spacing: 10) {
+            Text(item.displayName)
+                .font(.subheadline)
+                .foregroundStyle(isOn ? .primary : .secondary)
+                .lineLimit(1)
+            Spacer()
+            if isOn {
+                HStack(spacing: 6) {
+                    Text("频率")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text("\(roaming.laneWeight(item, for: provider))")
+                        .font(.caption.weight(.semibold))
+                        .monospacedDigit()
+                        .frame(minWidth: 12)
+                    Stepper(
+                        "",
+                        value: Binding(
+                            get: { roaming.laneWeight(item, for: provider) },
+                            set: { roaming.setLaneWeight($0, mode: item, for: provider) }
+                        ),
+                        in: 1...3
+                    )
+                    .labelsHidden()
+                    .fixedSize()
+                }
+                .transition(.opacity)
+            }
+            Toggle("", isOn: Binding(
+                get: { roaming.isModeSelected(item, for: provider) },
+                set: { roaming.setMode(item, selected: $0, for: provider) }
+            ))
+            .labelsHidden()
+            .tint(Theme.accent)
+        }
+        .frame(minHeight: 40)
+        .padding(.leading, 12)
+        .animation(.easeInOut(duration: 0.2), value: isOn)
     }
 }
