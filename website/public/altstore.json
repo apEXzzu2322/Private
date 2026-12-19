@@ -1,0 +1,85 @@
+{
+  "name": "Yingxia 映匣",
+  "identifier": "com.jo32.yingxia.source",
+  "subtitle": "Free, native TVBox player",
+  "description": "免费的原生 TVBox 播放器：直播频道、点播片库，以及一次搜索所有片源。\n\nFree, native TVBox player for iPhone and iPad. Live channels, on-demand catalogs and one search across all your sources.",
+  "iconURL": "https://yingxia.getmegaportal.com/assets/icon-512.png",
+  "website": "https://yingxia.getmegaportal.com",
+  "featuredApps": [
+    "com.jo32.yingxia.ios"
+  ],
+  "apps": [
+    {
+      "name": "Yingxia 映匣",
+      "bundleIdentifier": "com.jo32.yingxia.ios",
+      "developerName": "jo32",
+      "subtitle": "Free, native TVBox player",
+      "localizedDescription": "免费的原生 TVBox 播放器：直播频道、点播片库，以及一次搜索所有片源。\n\nFree, native TVBox player for iPhone and iPad. Live channels, on-demand catalogs and one search across all your sources.\n\nhttps://github.com/jo32/tvbox-silicon",
+      "iconURL": "https://yingxia.getmegaportal.com/assets/icon-512.png",
+      "category": "entertainment",
+      "versions": [
+        {
+          "version": "1.8.56",
+          "buildVersion": "95",
+          "date": "2026-12-19",
+          "localizedDescription": "• 影片推荐语和全新推荐页\n• “现在观看”显示 TMDB 横幅\n• 更省内存，更少闪退\n• 点播源页面不再卡死\n• mpv 和 AetherEngine 也能播 HLS 和 MP4\n• 每个用户有自己的漫画\n• 网盘\n• 刷新 B 站推荐\n• 播放修复\n• 音乐：前往歌手和专辑\n• 其他修复\n\n• Notes on a Title and a New Recommend Page\n• Watch Now Shows TMDB Art\n• Less Memory, Fewer Quits\n• Sources Page No Longer Freezes\n• mpv and AetherEngine Play HLS and MP4\n• Comics for Each Profile\n• Cloud Drives\n• Refresh Bilibili Recommendations\n• Playback Fixes\n• Music: Go to Artist and Album\n• Other Fixes",
+          "downloadURL": "https://download.getmegaportal.com/yingxia/1.8.56/Yingxia-1.8.56-ios.ipa",
+          "size": 250201118,
+          "sha256": "f459d8e5569e732cd3229f69573d9c556f4ce6c0214cb86bea66d11f20e6ba7e",
+          "minOSVersion": "17.0"
+        },
+        {
+          "version": "1.8.55",
+          "buildVersion": "94",
+          "date": "2026-12-18",
+          "localizedDescription": "• 把设置一键搬到 Apple TV\n• 用拼音查找点播源\n• 收藏：搜索、排序、置顶和收藏夹\n• Emby 和 Jellyfin 媒体库\n• “网盘文件”支持阿里云盘和迅雷\n• 已看剧集标记和按画质排序\n• 预缓冲和网速显示\n• 直播：合并频道和检测线路\n• 翻译内嵌字幕和简介\n• 歌手页面和歌曲缓存\n• 书架和朗读\n• 离线缓存和快捷指令\n• 其他修复\n\n• Copy Your Setup to Apple TV\n• Find Sources by Pinyin\n• Favorites: Search, Sort, Pins and Folders\n• Emby and Jellyfin Libraries\n• Aliyun Drive and Xunlei in Cloud Files\n• Watched Episodes and Sort by Quality\n• Buffer Ahead and Network Speed\n• Live TV: Merge Channels and Check Lines\n• Translate Built-in Subtitles and Synopses\n• Artist Pages and Song Cache\n• Bookshelf and Read Aloud\n• Offline Cache and Shortcuts\n• Other Fixes",
+          "downloadURL": "https://download.getmegaportal.com/yingxia/1.8.55/Yingxia-1.8.55-ios.ipa",
+          "size": 249832869,
+          "sha256": "d546e34a69671771d9d2c9a7dfa07a4739c63f2eb956c6f8428898779f77b4ae",
+          "minOSVersion": "17.0"
+        },
+        {
+          "version": "1.8.54",
+          "buildVersion": "93",
+          "date": "2026-12-17",
+          "localizedDescription": "• 「发现」打开即显示\n• 画中画与 AetherEngine 修复\n• 完整杜比视界（FEL）\n• 夸克和 UC 网盘原画播放\n• 自己命名的来源分组\n• 字幕与声音同步\n• 字幕语言与字幕样式\n• 全屏方向与自动播放\n• 音乐：音源与播放顺序\n• 播放器、直播与内存\n• 其他修复\n\n• Discover Opens Instantly\n• Picture in Picture and AetherEngine Fixes\n• Full Dolby Vision (FEL)\n• Original Quality from Quark and UC\n• Source Groups You Name\n• Subtitle & Sound Sync\n• Subtitle Languages and Style\n• Full Screen Orientation and Play Automatically\n• Music: Audio Source and Play Order\n• Player, Live TV and Memory\n• Other Fixes",
+          "downloadURL": "https://download.getmegaportal.com/yingxia/1.8.54/Yingxia-1.8.54-ios.ipa",
+          "size": 248719673,
+          "sha256": "00d95029abfc06137ffe5ce4ab86f1f425b6ae817eaeaedb556d50fba38dd9f8",
+          "minOSVersion": "17.0"
+        },
+        {
+          "version": "1.8.53",
+          "buildVersion": "92",
+          "date": "2026-12-16",
+          "localizedDescription": "• 新增 AetherEngine 播放内核\n• 积分排行榜\n• 所有版本都能通过 Apple 登录\n• 画中画保留字幕和弹幕\n• 发现、收藏和观看记录\n• 播放器、直播和搜索\n• 音乐和小说\n• 其他修复\n\n• AetherEngine Joins the Player Engines\n• Points Leaderboard\n• Sign in with Apple Everywhere\n• Picture in Picture Keeps Subtitles\n• Discover, Favorites and History\n• Player, Live TV and Search\n• Music and Novels\n• Other Fixes",
+          "downloadURL": "https://download.getmegaportal.com/yingxia/1.8.53/Yingxia-1.8.53-ios.ipa",
+          "size": 247477722,
+          "sha256": "fb5748097bbda1ee6dfa51d232e2500d953f15266b2247796f31b2cdea74a170",
+          "minOSVersion": "17.0"
+        },
+        {
+          "version": "1.8.52",
+          "buildVersion": "91",
+          "date": "2026-12-15",
+          "localizedDescription": "• 选择全局搜索要问哪些源\n• RSS 移入点播源\n• 菜单使用 Kubai 图标\n• 播放更顺畅\n• 直播与字幕\n• 点播源、选集与发现\n• 小说与音乐\n• 脚本与人机验证\n• 其他修复\n\n• Choose What Global Search Asks\n• RSS Moves into Sources\n• Kubai Icons in Menus\n• Smoother Playback\n• Live TV and Subtitles\n• Sources, Episodes and Discover\n• Novels and Music\n• Scripts and Human Checks\n• Other Fixes",
+          "downloadURL": "https://download.getmegaportal.com/yingxia/1.8.52/Yingxia-1.8.52-ios.ipa",
+          "size": 237041429,
+          "sha256": "111bb591985ac0ea4e4ff4e1f8d6cca5e921f361bf47a3898b2dce51f03f6f9e",
+          "minOSVersion": "17.0"
+        }
+      ],
+      "appPermissions": {
+        "entitlements": [],
+        "privacy": {
+          "NSFaceIDUsageDescription": "Unlocks Yingxia and its locked profiles.",
+          "NSLocalNetworkUsageDescription": "Connect to the local media and subscription services you configure, find Yingxia on your other devices, and receive links you send from a phone.",
+          "NSMicrophoneUsageDescription": "Lets you speak to the assistant instead of typing.",
+          "NSPhotoLibraryAddUsageDescription": "Adds frames you save from videos, and sign-in codes, to Photos.",
+          "NSSpeechRecognitionUsageDescription": "Turns what you say to the assistant into text."
+        }
+      }
+    }
+  ],
+  "news": []
+}

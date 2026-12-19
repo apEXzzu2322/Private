@@ -1,0 +1,177 @@
+# Build an unsigned iOS IPA of the entry-only Coda-style Yingxia for sideload signing
+# (AltStore/SideStore). Manual trigger only.
+#
+# Why Debug: a Release build hard-fails without the private-script key vault
+# (pre-build phase "Require the private-script key vault"), whose generator and
+# keys live outside this repo (Docs/PRIVATE_SCRIPTS.md). Debug skips that check;
+# the build then simply can't open release-sealed private scripts. Debug also
+# tolerates a failed Node.js-mobile download (Release stops instead).
+#
+# The native libraries under Vendor/ are symlinks into build/ (git-ignored),
+# so the prep scripts below must run before xcodebuild, in the order
+# Docs/DEVELOPMENT.md and Docs/on-device-runtime-status.md prescribe.
+name: Build Yingxia IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [yingxia-entry-only]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-yingxia-ipa
+  cancel-in-progress: false
+
+jobs:
+  build:
+    # The code uses iOS 26 SDK symbols (Liquid Glass, #available(iOS 26, *)),
+    # so this needs the Xcode 26 image, not macos-15.
+    runs-on: macos-26
+    timeout-minutes: 350
+    env:
+      # Only the iOS slice of libmpv; the scripts otherwise build every
+      # platform (macOS/iOS/tvOS + simulators), which CI doesn't need.
+      MPV_SLICES: ios
+      # Same for FFmpeg/libass/sherpa-onnx/Aether: device slice only.
+      TVBOX_APPLE_PLATFORM: ios
+      # AetherEngine's PerFrameBenchmark.swift trips the Release whole-module
+      # type-checker on the CI Xcode; the app is Debug anyway.
+      AETHER_CONFIGURATION: Debug
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select newest Xcode
+        run: |
+          XCODE=$(ls -d /Applications/Xcode*.app | sort -V | tail -1)
+          sudo xcode-select -s "$XCODE"
+          xcodebuild -version
+
+      # build-java-host.sh wants JDK 19+ (JAVA_HOME wins over java_home -v 19);
+      # package-apple-runtime.sh downloads its own boot JDK for the JVM build.
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+
+      # build-apple-python.sh needs a host Python matching the embedded 3.14.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+
+      # sherpa-onnx's CMake toolchain probes `from distutils.sysconfig import
+      # get_python_lib`; Python 3.14 dropped distutils, setuptools ships it.
+      - name: Install setuptools (distutils for sherpa-onnx's CMake probe)
+        run: python -m pip install setuptools
+
+      - name: Install build tools
+        run: brew install xcodegen maven cmake autoconf automake libtool pkg-config
+
+      # The prep scripts cache their native builds under
+      # ~/Library/Caches/tvbox-* keyed by recipe; build/apple-runtime holds
+      # the OpenJDK-mobile build (the slowest part). Cache all of it, plus
+      # the SPM checkouts, so reruns skip straight to linking.
+      # Split restore/save so a failed run still saves what it built (the
+      # native libraries take most of an hour); actions/cache alone only
+      # saves on success.
+      - name: Restore native builds and SPM cache
+        id: native-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/Library/Caches/tvbox-ffmpeg
+            ~/Library/Caches/tvbox-libass
+            ~/Library/Caches/tvbox-sherpa-onnx
+            ~/Library/Caches/tvbox-mpv
+            ~/Library/Caches/tvbox-aether
+            ~/Library/Caches/tvbox-nodejs-mobile
+            build/apple-runtime
+            build/apple-python
+            build/SourcePackages
+          key: yingxia-ios-${{ hashFiles('Scripts/build-apple-*.sh', 'Scripts/package-apple-runtime.sh', 'Package.swift', 'project.yml') }}
+          restore-keys: |
+            yingxia-ios-
+
+      - name: Build Java host
+        run: Scripts/build-java-host.sh
+
+      - name: Package embedded JVM runtime (iOS device)
+        run: Scripts/package-apple-runtime.sh ios
+
+      - name: Build native libraries
+        run: |
+          Scripts/build-apple-ffmpeg.sh
+          Scripts/build-apple-libass.sh
+          Scripts/build-apple-sherpa-onnx.sh
+          Scripts/build-apple-mpv.sh
+          Scripts/build-apple-aether.sh
+
+      - name: Build embedded Python runtime (iOS device)
+        run: Scripts/build-apple-python.sh ios
+
+      - name: Generate Xcode project
+        run: |
+          mkdir -p build/ScriptHost build/PythonHost
+          xcodegen generate
+
+      # No shared scheme is committed (project.yml defines none), so build the
+      # target directly; its dependencies (widget extension, TVCore) follow.
+      - name: Build iOS app (unsigned)
+        run: |
+          set +e
+          xcodebuild -project TVBox.xcodeproj -target TVBox-iOS \
+            -configuration Debug -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            SYMROOT=$PWD/build/Products OBJROOT=$PWD/build/Intermediates \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            build > build/xcodebuild.log 2>&1
+          status=$?
+          tail -50 build/xcodebuild.log
+          if [ "$status" -ne 0 ]; then
+            echo "--- all errors ---"
+            grep -a "error:" build/xcodebuild.log || true
+            exit "$status"
+          fi
+
+      - name: Package IPA
+        run: |
+          APP=build/Products/Debug-iphoneos/TVBox-iOS.app
+          test -d "$APP"
+          rm -rf build/Payload build/Yingxia-unsigned.ipa
+          mkdir -p build/Payload
+          cp -R "$APP" build/Payload/
+          (cd build && zip -qry Yingxia-unsigned.ipa Payload)
+          ls -lh build/Yingxia-unsigned.ipa
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: Yingxia-unsigned-ipa
+          path: build/Yingxia-unsigned.ipa
+          if-no-files-found: error
+
+      - name: Save native builds and SPM cache
+        if: always() && steps.native-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/Library/Caches/tvbox-ffmpeg
+            ~/Library/Caches/tvbox-libass
+            ~/Library/Caches/tvbox-sherpa-onnx
+            ~/Library/Caches/tvbox-mpv
+            ~/Library/Caches/tvbox-aether
+            ~/Library/Caches/tvbox-nodejs-mobile
+            build/apple-runtime
+            build/apple-python
+            build/SourcePackages
+          key: ${{ steps.native-cache.outputs.cache-primary-key }}
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcodebuild-log
+          path: build/xcodebuild.log
+          if-no-files-found: ignore
