@@ -177,51 +177,61 @@ struct AggregateRadioConfigSheet: View {
                             .foregroundStyle(.secondary)
                     } else {
                         ForEach(mode.browsingProviders, id: \.rawValue) { provider in
-                            VStack(alignment: .leading, spacing: 8) {
-                                Toggle(isOn: Binding(
-                                    get: { roaming.isProviderSelected(provider) },
-                                    set: { roaming.setProvider(provider, selected: $0) }
-                                )) {
-                                    HStack(spacing: 8) {
-                                        Text(provider.name)
-                                            .font(.subheadline.weight(.semibold))
-                                        if mode.userID(of: provider) != nil {
-                                            Text("已登录")
-                                                .font(.caption2)
-                                                .foregroundStyle(.green)
-                                        }
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(spacing: 8) {
+                                    Text(provider.name)
+                                        .font(.subheadline.weight(.semibold))
+                                    if mode.userID(of: provider) != nil {
+                                        Text("已登录")
+                                            .font(.caption2)
+                                            .foregroundStyle(.green)
                                     }
+                                    Spacer()
+                                    Toggle("", isOn: Binding(
+                                        get: { roaming.isProviderSelected(provider) },
+                                        set: { roaming.setProvider(provider, selected: $0) }
+                                    ))
+                                    .labelsHidden()
+                                    .tint(Theme.accent)
                                 }
-                                .tint(Theme.accent)
+                                .frame(minHeight: 36)
 
                                 if roaming.isProviderSelected(provider) {
                                     ForEach(PlatformRoamingMode.laneModes) { item in
-                                        HStack(spacing: 8) {
-                                            Toggle(isOn: Binding(
-                                                get: { roaming.isModeSelected(item, for: provider) },
-                                                set: { roaming.setMode(item, selected: $0, for: provider) }
-                                            )) {
-                                                Text(item.displayName)
-                                                    .font(.caption)
-                                            }
-                                            .tint(Theme.accent)
+                                        HStack(spacing: 10) {
+                                            Text(item.displayName)
+                                                .font(.caption)
+                                                .lineLimit(1)
+                                            Spacer()
                                             if roaming.isModeSelected(item, for: provider) {
+                                                Text("频率 \(roaming.laneWeight(item, for: provider))")
+                                                    .font(.caption)
+                                                    .foregroundStyle(.secondary)
+                                                    .monospacedDigit()
                                                 Stepper(
-                                                    "频率 \(roaming.laneWeight(item, for: provider))",
+                                                    "",
                                                     value: Binding(
                                                         get: { roaming.laneWeight(item, for: provider) },
                                                         set: { roaming.setLaneWeight($0, mode: item, for: provider) }
                                                     ),
                                                     in: 1...3
                                                 )
-                                                .font(.caption)
+                                                .labelsHidden()
                                                 .fixedSize()
                                             }
+                                            Toggle("", isOn: Binding(
+                                                get: { roaming.isModeSelected(item, for: provider) },
+                                                set: { roaming.setMode(item, selected: $0, for: provider) }
+                                            ))
+                                            .labelsHidden()
+                                            .tint(Theme.accent)
                                         }
+                                        .frame(minHeight: 36)
                                         .padding(.leading, 12)
                                     }
                                 }
                             }
+                            .controlSize(.regular)
                             .padding(.vertical, 2)
                         }
                     }
