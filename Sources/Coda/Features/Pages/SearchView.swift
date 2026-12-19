@@ -337,6 +337,11 @@ final class SearchSession: ObservableObject {
     }
 }
 
+/// 听歌识曲胶囊入口标识（BottomCapsulePresentation 需要 Hashable item）。
+enum RecognitionCapsuleItem: Hashable {
+    case recognition
+}
+
 struct SearchView: View {
     private var phoneLayout = PhonePageLayout()
     @StateObject private var session: SearchSession
@@ -359,6 +364,8 @@ struct SearchView: View {
     /// entry instead of invoking the (possibly just-updated) plugin
     /// from a hidden page on every re-registration.
     @State private var keywordReloadPending = false
+    /// 听歌识曲胶囊是否打开（原生底部 sheet，与设置同款）。
+    @State private var recognitionPresented: RecognitionCapsuleItem?
     @FocusState private var searchFocused: Bool
     @Binding private var focusRequested: Bool
     /// Bumped by the tab bar each time the search tab is entered from another
@@ -422,6 +429,15 @@ struct SearchView: View {
         // Fixed title: appending the query made the large title overlap the
         // search field / chips while typing. The query is already in the field.
         .appTabRootNavigationTitle(String(localized: "搜索"))
+        .modifier(BottomCapsulePresentation(
+            item: $recognitionPresented,
+            title: { _ in "听歌识曲" },
+            heightFraction: { _ in 0.88 },
+            minHeight: { _ in 520 },
+            accessibilityID: { _ in "songRecognition" }
+        ) { _ in
+            SongRecognitionCapsuleView()
+        })
         .onChange(of: mode.searchProviders) { session.platformsChanged(to: $0) }
         .onReceive(NotificationCenter.default.publisher(for: PlatformRegistry.didChange)) { _ in
             // Plugin updates unregister/re-register every source; the
@@ -547,9 +563,25 @@ struct SearchView: View {
                 .buttonStyle(.pressable)
                 .accessibilityLabel("清除搜索")
             }
+            // 听歌识曲：细线麦克风图标，点按动画与设置按钮同款
+            // pressable；先收键盘再开胶囊，点按不被整胶囊的
+            // 聚焦手势吞掉（按钮优先于 onTapGesture）。
+            Button {
+                searchFocused = false
+                recognitionPresented = .recognition
+            } label: {
+                Image(systemName: "mic")
+                    .font(.system(size: 19, weight: .light))
+                    .foregroundStyle(.primary)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.pressable)
+            .accessibilityLabel("听歌识曲")
+            .accessibilityIdentifier("songRecognitionButton")
         }
         .padding(.leading, 20)
-        .padding(.trailing, searchText.isEmpty ? 20 : 8)
+        .padding(.trailing, 8)
         .frame(minHeight: 54)
         .compatGlass(in: Capsule())
         .contentShape(Capsule())

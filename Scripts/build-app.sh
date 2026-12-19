@@ -170,6 +170,9 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
     <key>NSHumanReadableCopyright</key><string>© 2026 Coda contributors; based on Kumone © 2026 missuo</string>
     <key>NSPrincipalClass</key><string>NSApplication</string>
     <key>NSHighResolutionCapable</key><true/>
+    <key>NSMicrophoneUsageDescription</key><string>用于听歌识曲时收听周围播放的音乐并识别歌曲。</string>
+    <key>NSPhotoLibraryUsageDescription</key><string>用于选择录屏或视频文件进行听歌识曲。</string>
+    <key>NSScreenCaptureUsageDescription</key><string>用于听歌识曲时内录本机正在播放的声音。</string>
     <key>NSAppTransportSecurity</key>
     <dict>
         <key>NSAllowsArbitraryLoads</key><true/>

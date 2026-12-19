@@ -710,6 +710,18 @@ final class PlayerService: ObservableObject {
             options: mixing ? .mixWithOthers : [])
     }
 
+    /// Restore the playback category after song recognition borrowed the
+    /// session for recording. Honours the current 与其他应用同播 setting
+    /// (the recogniser must not hard-code longFormAudio over it) and
+    /// refreshes the lock-screen elapsed state; playback itself stays
+    /// paused exactly as recognition left it.
+    func restorePlaybackAudioSession() {
+        sessionMixesWithOthers = SettingsManager.shared.mixWithOtherApps
+        try? setSessionCategory(mixing: sessionMixesWithOthers)
+        try? AVAudioSession.sharedInstance().setActive(true)
+        NowPlayingManager.shared.updateElapsed(progress, rate: isPlaying ? 1 : 0)
+    }
+
     private func applyMixSetting() {
         let mixing = SettingsManager.shared.mixWithOtherApps
         guard mixing != sessionMixesWithOthers else { return }
