@@ -374,15 +374,16 @@ open class AudioPlayer {
     }
 
     public func removeFromQueue(url: URL) {
+        // stop() syncs on serializationQueue itself; calling it inside
+        // this sync block would self-deadlock on the serial queue.
+        var shouldStop = false
         serializationQueue.sync {
             if let item = entriesQueue.items(type: .upcoming).first(where: { $0.id.id == url.absoluteString }) {
                 entriesQueue.remove(item: item, type: .upcoming)
-
-                if playerContext.audioPlayingEntry?.id.id == item.id.id {
-                    stop(clearQueue: false)
-                }
+                shouldStop = playerContext.audioPlayingEntry?.id.id == item.id.id
             }
         }
+        if shouldStop { stop(clearQueue: false) }
         checkRenderWaitingAndNotifyIfNeeded()
         sourceQueue.async { [weak self] in
             self?.processSource()

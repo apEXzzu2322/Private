@@ -440,7 +440,7 @@ enum AlternativeLyricsAPI {
             let lines = LyricsParser.parseYRC(yrc)
             guard lines.contains(where: { $0.words?.isEmpty == false }) else { throw Failure.invalidResponse }
             let generatedLRC = lines.map { line in
-                let milliseconds = Int((line.time * 1000).rounded())
+                let milliseconds = line.time.isFinite ? min(max(Int((min(max(line.time, 0), 86_400) * 1000).rounded()), 0), 86_400_000) : 0
                 return String(format: "[%02d:%02d.%03d]%@", milliseconds / 60000,
                               milliseconds / 1000 % 60, milliseconds % 1000, line.text)
             }.joined(separator: "\n")

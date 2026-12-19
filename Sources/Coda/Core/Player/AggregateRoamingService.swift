@@ -447,6 +447,12 @@ final class AggregateRoamingService: ObservableObject {
             limit: room)
         guard !fresh.isEmpty else { return }
         register(fresh)
+        if automatic {
+            // A batch that only just tops the tail back up re-fires the
+            // queue sink at once; without a pause, tiny batches chain
+            // back-to-back fetches. The next track change re-triggers.
+            refillCooldownUntil = Date().addingTimeInterval(10)
+        }
         player.appendToQueueTail(fresh)
         persistSession()
     }

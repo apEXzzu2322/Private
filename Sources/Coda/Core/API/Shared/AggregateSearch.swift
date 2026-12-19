@@ -259,9 +259,16 @@ final class AggregateFeed<Item: Identifiable> where Item.ID == Int {
 
     /// The total is known only once every platform has run out of results.
     func page(limit: Int, offset: Int) async throws -> (items: [Item], total: Int?) {
-        while groups.count < offset + limit, canContinue, !isCancelled {
+        // Bounded: a platform reporting a huge total while every new
+        // item merges into an existing group must not page forever.
+        var rounds = 0
+        var stagnantRounds = 0
+        while groups.count < offset + limit, canContinue, !isCancelled, rounds < 6, stagnantRounds < 2 {
+            let before = groups.count
             if round == nil { round = Task { await self.runRound() } }
             await round?.value
+            rounds += 1
+            stagnantRounds = groups.count > before ? 0 : stagnantRounds + 1
         }
         if isCancelled { throw CancellationError() }
         if groups.isEmpty, failed.count == providers.count, let lastError {

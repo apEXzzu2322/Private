@@ -120,10 +120,10 @@ enum AMLLLyricsAPI {
         let lines = TTMLLyricParser.parse(root: root)
         guard !lines.isEmpty else { throw AlternativeLyricsAPI.Failure.noMatch }
         func stamp(_ time: TimeInterval) -> String {
-            let milliseconds = max(0, Int((time * 1000).rounded()))
+            let milliseconds = time.isFinite ? min(max(Int((min(max(time, 0), 86_400) * 1000).rounded()), 0), 86_400_000) : 0
             return String(format: "[%02d:%02d.%03d]", milliseconds / 60000, milliseconds / 1000 % 60, milliseconds % 1000)
         }
-        func ms(_ time: TimeInterval) -> Int { max(0, Int((time * 1000).rounded())) }
+        func ms(_ time: TimeInterval) -> Int { time.isFinite ? min(max(Int((min(max(time, 0), 86_400) * 1000).rounded()), 0), 86_400_000) : 0 }
         let lrc = lines.map { stamp($0.time) + $0.text }.joined(separator: "\n")
         let yrc = lines.filter(\.isSyllableSynced).map { line in
             let words = line.syllables.map { "(\(ms($0.startTime)),\(ms($0.endTime) - ms($0.startTime)),0)\($0.text)" }

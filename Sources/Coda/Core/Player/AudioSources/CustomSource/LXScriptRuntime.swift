@@ -57,6 +57,13 @@ final class LXScriptRuntime: @unchecked Sendable {
     private var calls: [String: CheckedContinuation<String, Error>] = [:]
     private var tasks: [String: URLSessionTask] = [:]
     private var isClosed = false
+    /// Guards continuations/`isClosed`/`tasks` so timeout, cancellation
+    /// and close settle off the JS queue: a script stuck in synchronous
+    /// JS blocks that queue and must not wedge every later call.
+    private let stateLock = NSLock()
+    /// Cancellation that arrived before registration (see load/musicURL).
+    private var initCancelled = false
+    private var cancelledCallIDs: Set<String> = []
 
     init(name: String) {
         self.name = name
@@ -76,10 +83,21 @@ final class LXScriptRuntime: @unchecked Sendable {
 
     /// Evaluates the script and waits for its `inited` event.
     func load(script: String, info: [String: String]) async throws -> Capabilities {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Capabilities, Error>) in
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Capabilities, Error>) in
+            // Register + arm timeout before the JS queue (see stateLock).
+            let alreadyCancelled = stateLock.withLock { () -> Bool in
+                initContinuation = continuation
+                return initCancelled
+            }
+            if alreadyCancelled { finishInit(.failure(CancellationError())); return }
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + Self.initTimeout) { [weak self] in
+                self?.finishInit(.failure(RuntimeError.initTimedOut))
+            }
             queue.async { [self] in
+                guard stateLock.withLock({ initContinuation != nil }) else { return }
                 guard let context = JSContext(virtualMachine: JSVirtualMachine()) else {
-                    continuation.resume(throwing: RuntimeError.unavailable)
+                    finishInit(.failure(RuntimeError.unavailable))
                     return
                 }
                 context.name = "Coda custom source: \(name)"
@@ -89,7 +107,6 @@ final class LXScriptRuntime: @unchecked Sendable {
                     Self.log.error("script=\(name, privacy: .public) exception=\(exception?.toString() ?? "", privacy: .public)")
                 }
                 self.context = context
-                initContinuation = continuation
                 installHost(in: context)
                 context.evaluateScript(LXHostPreload.script)
                 context.objectForKeyedSubscript("__coda_setup__")?.call(withArguments: [key, info])
@@ -102,10 +119,11 @@ final class LXScriptRuntime: @unchecked Sendable {
                     finishInit(.failure(RuntimeError.script(String(localized: "脚本错误：\(error)"))))
                     return
                 }
-                queue.asyncAfter(deadline: .now() + Self.initTimeout) { [weak self] in
-                    self?.finishInit(.failure(RuntimeError.initTimedOut))
-                }
             }
+            }
+        } onCancel: {
+            stateLock.withLock { initCancelled = true }
+            finishInit(.failure(CancellationError()))
         }
     }
 
@@ -118,46 +136,67 @@ final class LXScriptRuntime: @unchecked Sendable {
         ]
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<String, Error>) in
+                let alreadyCancelled = stateLock.withLock { () -> Bool in
+                    calls[id] = continuation
+                    return cancelledCallIDs.contains(id)
+                }
+                if alreadyCancelled { finishCall(id, .failure(CancellationError())); return }
+                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + Self.callTimeout) { [weak self] in
+                    self?.finishCall(id, .failure(RuntimeError.requestTimedOut))
+                }
                 queue.async { [self] in
-                    guard context != nil, !isClosed else {
-                        continuation.resume(throwing: RuntimeError.notLoaded)
+                    guard stateLock.withLock({ calls[id] != nil }) else { return }
+                    guard context != nil, !stateLock.withLock({ isClosed }) else {
+                        finishCall(id, .failure(RuntimeError.notLoaded))
                         return
                     }
-                    calls[id] = continuation
                     callJS("call", payload)
-                    queue.asyncAfter(deadline: .now() + Self.callTimeout) { [weak self] in
-                        self?.finishCall(id, .failure(RuntimeError.requestTimedOut))
-                    }
                 }
             }
         } onCancel: {
-            queue.async { [weak self] in self?.finishCall(id, .failure(CancellationError())) }
+            stateLock.withLock { _ = cancelledCallIDs.insert(id) }
+            finishCall(id, .failure(CancellationError()))
         }
     }
 
     /// Stops every request and releases the context.
     func close() {
-        queue.async { [self] in
+        // Settle everything now, off the JS queue; only releasing the
+        // context waits for the queue (it owns the JSContext).
+        let (pendingTasks, pendingIDs): ([URLSessionTask], [String]) = stateLock.withLock {
             isClosed = true
-            tasks.values.forEach { $0.cancel() }
+            let pendingTasks = Array(tasks.values)
             tasks.removeAll()
-            finishInit(.failure(RuntimeError.notLoaded))
-            for id in Array(calls.keys) { finishCall(id, .failure(RuntimeError.notLoaded)) }
-            context = nil
+            return (pendingTasks, Array(calls.keys))
         }
+        pendingTasks.forEach { $0.cancel() }
+        finishInit(.failure(RuntimeError.notLoaded))
+        for id in pendingIDs { finishCall(id, .failure(RuntimeError.notLoaded)) }
+        queue.async { [self] in context = nil }
     }
 
     // MARK: - Queue-confined helpers
 
     private func finishInit(_ result: Result<Capabilities, Error>) {
-        guard let continuation = initContinuation else { return }
-        initContinuation = nil
-        if case .failure = result { context = nil }
+        let continuation = stateLock.withLock { () -> CheckedContinuation<Capabilities, Error>? in
+            defer { initContinuation = nil }
+            return initContinuation
+        }
+        guard let continuation else { return }
+        if case .failure = result {
+            // Context is queue-confined; release it there, never from a
+            // timeout/cancel thread.
+            queue.async { [weak self] in self?.context = nil }
+        }
         continuation.resume(with: result)
     }
 
     private func finishCall(_ id: String, _ result: Result<String, Error>) {
-        calls.removeValue(forKey: id)?.resume(with: result)
+        let continuation = stateLock.withLock { () -> CheckedContinuation<String, Error>? in
+            cancelledCallIDs.remove(id)
+            return calls.removeValue(forKey: id)
+        }
+        continuation?.resume(with: result)
     }
 
     private func takeException(_ context: JSContext) -> String? {
@@ -167,7 +206,7 @@ final class LXScriptRuntime: @unchecked Sendable {
     }
 
     private func callJS(_ action: String, _ payload: Any) {
-        guard let context, !isClosed,
+        guard let context, !stateLock.withLock({ isClosed }),
               let function = context.objectForKeyedSubscript("__coda_native__"), !function.isUndefined,
               let json = Self.json(payload) else { return }
         function.call(withArguments: [key, action, json])
@@ -245,7 +284,7 @@ final class LXScriptRuntime: @unchecked Sendable {
         case "request":
             perform(data)
         case "cancel":
-            if let id = data["id"] as? String { tasks.removeValue(forKey: id)?.cancel() }
+            if let id = data["id"] as? String { stateLock.withLock { tasks.removeValue(forKey: id) }?.cancel() }
         case "updateAlert":
             let notice = UpdateNotice(log: data["log"] as? String ?? "",
                                       url: (data["updateUrl"] as? String).flatMap(URL.init(string:)))
@@ -293,7 +332,7 @@ final class LXScriptRuntime: @unchecked Sendable {
         let binary = data["binary"] as? Bool == true
         let task = session.dataTask(with: request) { [weak self] body, response, error in
             self?.queue.async { [weak self] in
-                guard let self, self.tasks.removeValue(forKey: id) != nil else { return }
+                guard let self, self.stateLock.withLock({ self.tasks.removeValue(forKey: id) }) != nil else { return }
                 if let error {
                     self.callJS("response", ["id": id, "error": error.localizedDescription])
                     return
@@ -317,7 +356,7 @@ final class LXScriptRuntime: @unchecked Sendable {
                 self.callJS("response", ["id": id, "response": payload])
             }
         }
-        tasks[id] = task
+        stateLock.withLock { tasks[id] = task }
         task.resume()
     }
 

@@ -108,7 +108,9 @@ final class LyricsCursor: ObservableObject {
             while !Task.isCancelled {
                 guard let remaining = self?.nextTransitionDelay() else { return }
                 guard remaining > 0 else {
-                    await Task.yield()
+                    // Never busy-spin if a malformed timeline keeps
+                    // reporting a due transition.
+                    try? await Task.sleep(for: .milliseconds(5))
                     continue
                 }
                 do { try await Task.sleep(for: .seconds(remaining)) }

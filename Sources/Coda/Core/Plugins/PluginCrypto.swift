@@ -280,7 +280,8 @@ enum PluginCrypto {
         var output = Data()
         let chunk = 64 * 1024
         var buffer = [UInt8](repeating: 0, count: chunk)
-        let limit = 256 * 1024 * 1024
+        // Plugin-reachable: cap well below jetsam territory.
+        let limit = 32 * 1024 * 1024
         var status: Int32 = Z_OK
         try data.withUnsafeBytes { (input: UnsafeRawBufferPointer) in
             // Empty input: point at a dummy byte so zlib never sees nil.

@@ -37,7 +37,7 @@ enum PluginFileInfo {
         }
         if let duration = try? await asset.load(.duration) {
             let seconds = CMTimeGetSeconds(duration)
-            if seconds.isFinite, seconds > 0 { info["durationMs"] = Int(seconds * 1000) }
+            if seconds.isFinite, seconds > 0 { info["durationMs"] = Int(min(seconds, 86_400) * 1000) }
         }
         return info
     }
