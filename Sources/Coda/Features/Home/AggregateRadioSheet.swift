@@ -273,28 +273,31 @@ struct AggregateRadioConfigSheet: View {
                 .foregroundStyle(isOn ? .primary : .secondary)
                 .lineLimit(1)
             Spacer()
-            if isOn {
-                HStack(spacing: 6) {
-                    Text("频率")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Text("\(roaming.laneWeight(item, for: provider))")
-                        .font(.caption.weight(.semibold))
-                        .monospacedDigit()
-                        .frame(minWidth: 12)
-                    Stepper(
-                        "",
-                        value: Binding(
-                            get: { roaming.laneWeight(item, for: provider) },
-                            set: { roaming.setLaneWeight($0, mode: item, for: provider) }
-                        ),
-                        in: 1...3
-                    )
-                    .labelsHidden()
-                    .fixedSize()
-                }
-                .transition(.opacity)
+            // Always laid out (faded out when the lane is off) so the
+            // frequency group keeps its width and the switch stays in
+            // place instead of jumping to the row's trailing edge.
+            HStack(spacing: 6) {
+                Text("频率")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Text("\(roaming.laneWeight(item, for: provider))")
+                    .font(.caption.weight(.semibold))
+                    .monospacedDigit()
+                    .frame(minWidth: 12)
+                Stepper(
+                    "",
+                    value: Binding(
+                        get: { roaming.laneWeight(item, for: provider) },
+                        set: { roaming.setLaneWeight($0, mode: item, for: provider) }
+                    ),
+                    in: 1...3
+                )
+                .labelsHidden()
+                .fixedSize()
             }
+            .opacity(isOn ? 1 : 0)
+            .allowsHitTesting(isOn)
+            .accessibilityHidden(!isOn)
             Toggle("", isOn: Binding(
                 get: { roaming.isModeSelected(item, for: provider) },
                 set: { roaming.setMode(item, selected: $0, for: provider) }
