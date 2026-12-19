@@ -125,6 +125,9 @@ struct AggregateRadioConfigSheet: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var roaming = AggregateRoamingService.shared
     @ObservedObject private var mode = AggregateMode.shared
+    /// Fixed slot for the frequency digit (scaled with Dynamic Type):
+    /// the digit itself must never change the row's layout width.
+    @ScaledMetric(relativeTo: .caption) private var weightDigitWidth: CGFloat = 18
     private let player = PlayerService.shared
 
     var body: some View {
@@ -267,6 +270,7 @@ struct AggregateRadioConfigSheet: View {
 
     private func laneRow(_ item: PlatformRoamingMode, provider: MusicProvider) -> some View {
         let isOn = roaming.isModeSelected(item, for: provider)
+        let weight = roaming.laneWeight(item, for: provider)
         return HStack(spacing: 10) {
             Text(item.displayName)
                 .font(.subheadline)
@@ -276,14 +280,19 @@ struct AggregateRadioConfigSheet: View {
             // Always laid out (faded out when the lane is off) so the
             // frequency group keeps its width and the switch stays in
             // place instead of jumping to the row's trailing edge.
+            // Every part of this group has a fixed layout width — the
+            // digit sits in a fixed-width slot in a monospaced-digit
+            // font and the stepper reserves a fixed frame — so tapping
+            // +/- can never widen or narrow the group and shove the
+            // stepper or the switch sideways.
             HStack(spacing: 6) {
                 Text("频率")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                Text("\(roaming.laneWeight(item, for: provider))")
-                    .font(.caption.weight(.semibold))
-                    .monospacedDigit()
-                    .frame(minWidth: 12)
+                    .fixedSize()
+                Text("\(weight)")
+                    .font(.caption.weight(.semibold).monospacedDigit())
+                    .frame(width: weightDigitWidth, alignment: .center)
                 Stepper(
                     "",
                     value: Binding(
@@ -294,15 +303,20 @@ struct AggregateRadioConfigSheet: View {
                 )
                 .labelsHidden()
                 .fixedSize()
+                .frame(width: 94, alignment: .center)
             }
             .opacity(isOn ? 1 : 0)
             .allowsHitTesting(isOn)
             .accessibilityHidden(!isOn)
+            // No layout animation when the weight changes: the digit
+            // swaps in place and nothing else in the row moves.
+            .animation(nil, value: weight)
             Toggle("", isOn: Binding(
                 get: { roaming.isModeSelected(item, for: provider) },
                 set: { roaming.setMode(item, selected: $0, for: provider) }
             ))
             .labelsHidden()
+            .fixedSize()
             .tint(Theme.accent)
         }
         .frame(minHeight: 40)
