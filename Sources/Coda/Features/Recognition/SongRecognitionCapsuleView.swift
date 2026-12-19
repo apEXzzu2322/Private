@@ -186,10 +186,7 @@ struct SongRecognitionCapsuleView: View {
     private var waveform: some View {
         HStack(spacing: 4) {
             ForEach(0..<17, id: \.self) { index in
-                let center = 1 - abs(Double(index) - 8) / 9
-                let height = isListening
-                    ? 5 + CGFloat(level) * 30 * CGFloat(center) * CGFloat(0.55 + 0.45 * sin(Double(index) * 1.7))
-                    : 5
+                let height: CGFloat = barHeight(index: index)
                 Capsule()
                     .fill(isListening ? Theme.accent : Color.secondary.opacity(0.4))
                     .frame(width: 3.5, height: max(5, height))
@@ -198,6 +195,13 @@ struct SongRecognitionCapsuleView: View {
         .frame(height: 38)
         .animation(.easeOut(duration: 0.16), value: level)
         .accessibilityHidden(true)
+    }
+
+    private func barHeight(index: Int) -> CGFloat {
+        guard isListening else { return 5 }
+        let center: Double = 1 - abs(Double(index) - 8) / 9
+        let wave: Double = 0.55 + 0.45 * sin(Double(index) * 1.7)
+        return 5 + CGFloat(level) * 30 * CGFloat(center) * CGFloat(wave)
     }
 
     // MARK: - Options
