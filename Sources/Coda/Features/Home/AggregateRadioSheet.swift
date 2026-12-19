@@ -170,10 +170,6 @@ struct AggregateRadioConfigSheet: View {
 
     private var headerCard: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("每个平台可同时勾选多个来源并设置出现频率，跨平台自动去重混合；播放中改配置只替换未播的队列尾部，队列快播完时自动续播。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 10) {
                 Button {
                     Task {
