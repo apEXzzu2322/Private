@@ -366,6 +366,10 @@ struct SearchView: View {
     @State private var keywordReloadPending = false
     /// 听歌识曲胶囊是否打开（原生底部 sheet，与设置同款）。
     @State private var recognitionPresented: RecognitionCapsuleItem?
+    /// 识曲胶囊目标高度，由内容实测回传（见
+    /// SongRecognitionCapsuleView.sheetHeight）：高度按内容
+    /// 自适应，聆听态不再固定 0.88 屏高留底部空白。
+    @State private var recognitionSheetHeight = SongRecognitionCapsuleView.defaultSheetHeight
     @FocusState private var searchFocused: Bool
     @Binding private var focusRequested: Bool
     /// Bumped by the tab bar each time the search tab is entered from another
@@ -432,11 +436,15 @@ struct SearchView: View {
         .modifier(BottomCapsulePresentation(
             item: $recognitionPresented,
             title: { _ in "听歌识曲" },
-            heightFraction: { _ in 0.88 },
-            minHeight: { _ in 520 },
+            // 比例只留地板，真实高度走内容实测的 minHeight：
+            // 呈现层取两者大者换算 detent，单档不变，下滑
+            // 直接关闭与原来一致；结果/历史展开时 minHeight
+            // 随内容长高，呈现层动画切档。
+            heightFraction: { _ in 0.25 },
+            minHeight: { _ in recognitionSheetHeight },
             accessibilityID: { _ in "songRecognition" }
         ) { _ in
-            SongRecognitionCapsuleView()
+            SongRecognitionCapsuleView(sheetHeight: $recognitionSheetHeight)
         })
         .onChange(of: mode.searchProviders) { session.platformsChanged(to: $0) }
         .onReceive(NotificationCenter.default.publisher(for: PlatformRegistry.didChange)) { _ in
@@ -568,6 +576,10 @@ struct SearchView: View {
             // 聚焦手势吞掉（按钮优先于 onTapGesture）。
             Button {
                 searchFocused = false
+                // 每次打开都是聆听态（关闭时 stop 回 idle）：
+                // 高度先回聆听态估值，避免上次结果/历史展开的
+                // 高胶囊先升起再缩回；实测随后微调。
+                recognitionSheetHeight = SongRecognitionCapsuleView.defaultSheetHeight
                 recognitionPresented = .recognition
             } label: {
                 Image(systemName: "mic")

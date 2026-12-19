@@ -9,6 +9,18 @@ import PhotosUI
 /// （与设置同款弹出/下滑关闭），本视图只管内容；下滑关闭或点关闭
 /// 都会 onDisappear -> service.stop()，麦克风不常亮。
 struct SongRecognitionCapsuleView: View {
+    /// 胶囊目标高度（内容实测 + 标题栏），回传给呈现层做
+    /// minHeight：聆听态只占内容所需高度，不再固定 0.88 屏高
+    /// 留大片底部空白；识别结果/历史展开时随内容长高，超出
+    /// 上限后在胶囊内滚动。只影响识曲胶囊，不动共享呈现层。
+    @Binding var sheetHeight: CGFloat
+    /// 聆听态初始高度估值，实测回传后即被真实内容高度取代。
+    static let defaultSheetHeight: CGFloat = 525
+
+    init(sheetHeight: Binding<CGFloat> = .constant(SongRecognitionCapsuleView.defaultSheetHeight)) {
+        _sheetHeight = sheetHeight
+    }
+
     @ObservedObject private var service = SongRecognitionService.shared
     @ObservedObject private var history = SongRecognitionHistoryStore.shared
     @Environment(\.colorScheme) private var colorScheme
@@ -40,6 +52,17 @@ struct SongRecognitionCapsuleView: View {
         .padding(.horizontal, 20)
         .padding(.top, 8)
         .padding(.bottom, 28)
+        // 实测内容高度驱动胶囊高度：背景 GeometryReader 只读
+        // VStack 的固有高度（无弹性 spacer，胶囊变高不会反过来
+        // 撑大内容，无反馈环）；量化到 4pt 且变化不足 4pt 不回传，
+        // 电平律动/状态文案微调不触发胶囊反复 resize。
+        .background {
+            GeometryReader { proxy in
+                Color.clear
+                    .onAppear { reportContentHeight(proxy.size.height) }
+                    .onChange(of: proxy.size.height) { reportContentHeight($0) }
+            }
+        }
         .onAppear {
             if case .idle = service.phase {
                 service.startListening()
@@ -78,6 +101,17 @@ struct SongRecognitionCapsuleView: View {
             }
         }
         #endif
+    }
+
+    /// 内容高度 + 抓手/标题栏约 68pt = 胶囊目标高度；钳在
+    /// 520...900：下限保证聆听态不挤，上限后结果/历史在
+    /// 胶囊内滚动（呈现层另有 0.95 屏高钳制，小屏/横屏不溢出）。
+    private func reportContentHeight(_ contentHeight: CGFloat) {
+        guard contentHeight > 0 else { return }
+        let needed = min(max(((contentHeight + 68) / 4).rounded(.up) * 4, 520), 900)
+        if abs(needed - sheetHeight) >= 4 {
+            sheetHeight = needed
+        }
     }
 
     // MARK: - Stage
